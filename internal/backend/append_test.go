@@ -141,6 +141,21 @@ func TestGetJobAndTaskByPrefix(t *testing.T) {
 	if v, _ := m.GetTask(ctx, rows[0].ID); v.LastOutputAt == nil || *v.LastOutputAt != 1700000000 {
 		t.Fatalf("last_output_at = %v", v.LastOutputAt)
 	}
+	// A remote version's step lives only in the ingest observation; runq
+	// wait --until 'step>=N' reads it from there.
+	step := 119.0
+	if err := st.ObserveSource(ctx, rows[0].ID, &step, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := m.GetTask(ctx, rows[0].ID); v.CurrentStep == nil || *v.CurrentStep != 119 || v.LastOutputAt == nil {
+		t.Fatalf("current_step = %v, last_output_at = %v", v.CurrentStep, v.LastOutputAt)
+	}
+	d, _ := m.GetJob(ctx, rows[0].JobID)
+	for _, tv := range d.Tasks {
+		if tv.ID == rows[0].ID && (tv.CurrentStep == nil || *tv.CurrentStep != 119) {
+			t.Fatalf("job detail current_step = %v", tv.CurrentStep)
+		}
+	}
 }
 
 func ptr64(v int64) *int64 { return &v }

@@ -27,10 +27,10 @@ func (s *Store) SourceObservation(ctx context.Context, id string) (Observation, 
 	return o, err
 }
 
-// LastOutputTimes maps task id → when its log last grew (as last observed
-// by ingest); tasks without an observation are absent.
-func (s *Store) LastOutputTimes(ctx context.Context, ids []string) (map[string]int64, error) {
-	out := make(map[string]int64, len(ids))
+// Observations maps task id → what ingest last observed of it (log growth,
+// the latest reported step); tasks without an observation are absent.
+func (s *Store) Observations(ctx context.Context, ids []string) (map[string]Observation, error) {
+	out := make(map[string]Observation, len(ids))
 	for start := 0; start < len(ids); start += 500 {
 		chunk := ids[start:min(start+500, len(ids))]
 		args := make([]any, len(chunk))
@@ -38,18 +38,18 @@ func (s *Store) LastOutputTimes(ctx context.Context, ids []string) (map[string]i
 		for i, id := range chunk {
 			args[i], marks[i] = id, "?"
 		}
-		rows, err := s.db.QueryContext(ctx, `SELECT source_id, last_output_at FROM source_observations WHERE last_output_at IS NOT NULL AND source_id IN (`+strings.Join(marks, ",")+`)`, args...)
+		rows, err := s.db.QueryContext(ctx, `SELECT source_id, observed_at, step, last_output_at, last_heartbeat_at FROM source_observations WHERE source_id IN (`+strings.Join(marks, ",")+`)`, args...)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var id string
-			var at int64
-			if err := rows.Scan(&id, &at); err != nil {
+			var o Observation
+			if err := rows.Scan(&id, &o.ObservedAt, &o.Step, &o.LastOutputAt, &o.LastHeartbeatAt); err != nil {
 				rows.Close()
 				return nil, err
 			}
-			out[id] = at
+			out[id] = o
 		}
 		rows.Close()
 	}

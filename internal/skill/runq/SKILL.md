@@ -36,8 +36,8 @@ ls project.yaml job*.yaml .rsync 2>/dev/null
 
 If `runq serve status` says "stopped", run `runq serve -d`. A socket error
 (`dial unix … no such file`, `connection refused`) points at the local service, so
-start or restart it before looking at the cluster. On a scheduled heartbeat
-(`<heartbeat>`, `/loop`, a cron agent), read `references/heartbeat.md` first.
+start or restart it before looking at the cluster. When you look after a run
+while the researcher is away, read "Waiting and long runs" below first.
 
 ## Commands
 
@@ -49,7 +49,7 @@ start or restart it before looking at the cluster. On a scheduled heartbeat
 | More cells, or a cell again (seeds, a missing row, a failed cell, a re-eval) | `runq draft job.yaml --into <ex…> [--rerun <cell>]` → read new / new_version / skipped, then `runq submit dr…` |
 | Experiments / one experiment's versions | `runq ps --json` · `runq ps <ex…> --json` (`--fresh` probes the scheduler first) |
 | Params, commands, replaced versions, scheduler fields | add `--detail` to any `--json` command (one version: `runq show tk… --detail`) |
-| Wait for a change (instead of sleep loops) | `runq ps <ex…> --wait --json` — returns on a state change or when all finish, at most 30m (`--wait=2h` for longer) |
+| Wait for a point (instead of sleep loops or polling over ssh) | `runq wait <ex…\|tk…> --until 'tk….step>=N' --max 8h --json` — returns when a condition holds, a version fails, all finish, or at `--max` (default 30m); without `--until`, also at any status change |
 | One experiment / version / project | `runq show <ex…\|ex…/<cell>[@vN]\|tk…\|pj…>` |
 | Log tail / matching lines | `runq logs <ex…/<cell>[@vN] \| tk…> -n 200` · `runq logs <ex…/<cell>> --grep 'loss\|step' -n 20` |
 | Result rows | `runq view --experiment <ex…>` (`--spec` for editable YAML, `--json`, `--format csv`) |
@@ -129,17 +129,81 @@ The researcher reads your reports between other work, so keep them short.
 8. Keep secrets in `<working_dir>/.env`.
 9. Preview `runq clean` with `--show` and confirm with the researcher; deletion is irreversible.
 
+## Waiting and long runs
+
+When the next step depends on a run reaching a point — a step, a checkpoint, the
+end — wait with one call:
+
+```bash
+runq wait ex3e2b --until 'tk63b3.step>=119' --until 'tk693a.step>=10' --max 8h --json
+```
+
+It prints why it returned (`outcome`: `until`, `failed`, `finished`, `changed`,
+`timeout`), the versions behind it with status and step, and counts by status.
+It reads the local runq service, so the cluster sees no extra SSH and your
+context gets a few lines.
+
+- Write conditions on `step` and `status`, for one version (`tk…` prefix or cell
+  name) or for any watched one (`step>=119`). When you wait for a file the run
+  writes (an eval at step 119), wait on the step that produces it. `step` is the
+  last `runq.log(..., step=)`; a version that logs no step can start doing so.
+- A version that fails or is killed during the wait always ends it, so you can
+  wait on the mainline cell and still hear about the others.
+- Run it in the background where your tool can (Claude Code: `run_in_background`,
+  which wakes you when it exits); otherwise pick a `--max` below your command
+  timeout and call again after a `timeout`. Each call costs one short reply.
+
+### While the researcher is away
+
+Agree on these once, before a long unattended stretch, and keep the answers
+with the live state (a slotledger version, or the experiment's `description:`):
+
+- **Goal and stop**: what counts as done, the deadline (reservation end, date),
+  and whether healthy versions keep running after it.
+- **Exploration**: whether you may go beyond the plan (extra cells, other
+  hyperparameters, more resources). Without a yes, stay on the plan and keep the
+  ideas for the report.
+- **Failed artifacts**: keep everything, small files only (log, params, config,
+  metrics, status, a few samples), or one report file. That answer is the
+  confirmation `runq clean` needs for failed versions in this run.
+
+Then work by priority. **Compute first**: allocated GPUs and reservation hours are
+paid for whether they work or idle, so when a version ends or fails, have the next
+approved step queued right away and plan saves and evaluation before the walltime
+ends. **The researcher's attention next**: notify on completion, a fault fixed,
+a deviation that needs a decision, or compute you cannot keep busy; stay quiet
+otherwise. **Tokens last**: a quiet check is one `runq wait` or `runq ps <ex…> --json`.
+
+- **Fault** — the plan cannot run as written (crash, OOM, quota, wrong weights,
+  corrupted outputs, a bug in the driver or the evaluation). Fix it without asking:
+  kill the broken version, fix in its own commit, check on a small run, run the cell
+  again `--into` from the last clean checkpoint, record cause and evidence. If the
+  same fix fails twice, notify with what you tried.
+- **Deviation** — the run would answer a different question (recipe, data, model,
+  metrics, stop rule, other resources, unapproved exploration). Report and wait;
+  meanwhile keep compute on what is approved. A scientific stop rule that triggers
+  is neither: stop as the rule says and report.
+- **After a transition, read content.** Right after a checkpoint save, a resume, an
+  eval switch or a new stage, decode 2–3 samples and check language, reward and
+  loss; counts and log tails alone let a broken step run on unnoticed.
+- **Keep commands bounded.** Hand long work (verification, statistics, data prep)
+  to a runq experiment or a detached command that writes a log, then read the
+  result later. Where the site has a free interactive node, use its detached form
+  (TSUBAME: `iqrsh` with a command; others: `references/hpc.md`).
+- **Keep the runq service outside your shell.** On `connection refused`, run
+  `runq serve -d` once; if it does not stay up (sandboxes may reap background
+  children), ask the researcher to start it from a terminal.
+
 ## Curves and results
 
 Use `runq.log` for training curves and `runq.result` for the rows a table shows;
 `runq.link("wandb", run)` right after `wandb.init(**ctx.wandb_like_cfg)`. Declare a
-view once, then read `runq view <name>` on heartbeat.
+view once, then read `runq view <name>` at each check.
 
 ## References
 
 - Experiments: model, planning the table, parameters, reading a draft, repository habits → `references/experiments.md`
 - Setup: wrapper lines → runq config, code freshness and `.rsync` → `references/setup.md`
-- Heartbeats: priorities, fault vs deviation, quiet ticks → `references/heartbeat.md`
 - HPC targets, templates, SSH, reservations → `references/hpc.md`
 - Views, paper tables, charts, scoring scripts → `references/views.md`
 - SDK: params, `runq.log`, `runq.result`, `runq.stats`, directories, W&B → `references/sdk.md`

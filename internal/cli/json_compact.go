@@ -136,12 +136,11 @@ type jobDetailJSON struct {
 	MetricKeys []string          `json:"metric_keys,omitempty"`
 	Batches    []batchJSON       `json:"batches,omitempty"`
 	Pinned     map[string]string `json:"pinned,omitempty"`
-	Wait       *waitResult       `json:"wait,omitempty"`
 }
 
-func compactJobDetail(d *backend.JobDetail, wait *waitResult) jobDetailJSON {
+func compactJobDetail(d *backend.JobDetail) jobDetailJSON {
 	out := jobDetailJSON{Job: compactJob(d.Job), Tasks: compactTasks(d.Tasks), MetricKeys: d.MetricKeys,
-		Pinned: d.Pinned, Wait: wait}
+		Pinned: d.Pinned}
 	for _, b := range d.Batches {
 		out.Batches = append(out.Batches, batchJSON{Seq: b.Seq, SubmittedAt: b.SubmittedAt,
 			TaskCount: b.TaskCount, DraftID: b.DraftID, Note: b.Note})

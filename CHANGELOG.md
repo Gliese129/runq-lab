@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Waiting is its own command: `runq wait <ex…|tk…> [--until 'tk….step>=N'] [--max 30m]`
+  blocks until a condition on a version's step or status holds, a watched
+  version fails or is killed, everything finishes, or the max passes, then
+  prints why in one line plus the versions behind it. It reads the local
+  service, so an agent can wait for "step 119" without polling the cluster
+  over ssh. The global `--wait` on `ps`/`show` is removed and points at
+  `runq wait`.
+- The skill's heartbeat reference is folded into SKILL.md ("Waiting and long
+  runs"): unattended runs now wait with `runq wait` instead of scheduled ticks.
+
 ## v0.7.3 — 2026-11-07
 
 ### Added

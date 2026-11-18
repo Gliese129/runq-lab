@@ -6,7 +6,9 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -17,144 +19,519 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// ── global --wait[=max] (approach/wait-global-flag) ──
+// ── runq wait (approach/wait-global-flag v2) ──
 //
-// Instead of `runq ps` → sleep → `runq ps` loops (each one re-reading the
-// whole table into an agent's context), ps and show can block until what
-// they would show changes, everything shown has finished, or the max is
-// reached — then print their normal output once. The wait polls the local
-// runq service, which answers from its store; the service keeps polling the
-// scheduler on its own cadence, so waiting adds no SSH traffic.
+// Waiting is its own command, not a mode of ps/show: an agent waiting for
+// "step 119" or "something failed" wants the reason it woke up, not the
+// whole table again. The wait polls the local runq service, which answers
+// from its store; the service keeps polling the scheduler on its own
+// cadence, so waiting adds no SSH traffic. Conditions are written on what
+// runq already knows (status, step) — never on remote files.
 
 const (
-	waitDefault  = "30m"
+	waitDefault  = 30 * time.Minute
 	waitInterval = 5 * time.Second
-	// waitAnnotation marks the commands that accept --wait.
-	waitAnnotation = "runq/wait"
 )
 
-var errWaitUnsupported = fmt.Errorf("--wait works with `runq ps`, `runq ps <jb…>` and `runq show <jb…|tk…>`")
+var waitCmd = &cobra.Command{
+	Use:   "wait <ex… | tk… | ex…/cell>...",
+	Short: "Block until a version reaches a condition, one fails, or all finish",
+	Long: `Block until what you name reaches a point, then print why in one line.
 
-// waitSnapshot is what one poll saw: a fingerprint of the statuses the
-// command would show, whether all of it has finished, and the scheduler
-// poll time the data carries (nil when the data carries none).
-type waitSnapshot struct {
-	Fingerprint string
-	Terminal    bool
-	RefreshedAt *int64
+Returns when any --until condition holds, a watched version turns failed or
+killed, every watched version has finished, or --max passes. Without --until
+it also returns at any status change. An experiment (ex…) watches its
+current versions; versions added by --into while waiting join the watch.
+
+A condition is [version.]field op value:
+  step>=119                 any watched version reaches step 119
+  tk63b36ff5.step>=119      that version (an id prefix is enough)
+  a1-base.status==success   the cell named a1-base
+Fields: step (the step the version last reported), status. Ops: >= > <= < == !=
+(status takes == and != only).
+
+It reads the local runq service, so waiting costs the cluster nothing.`,
+	Example: `  runq wait jb7817                           # next status change, a failure, or all done (max 30m)
+  runq wait jb7817 --until 'step>=119' --max 8h --json
+  runq wait tk63b36ff5 tk693acc28 --until 'tk63b36ff5.step>=119' --until 'tk693acc28.step>=10'`,
+	Args: cobra.MinimumNArgs(1),
+	RunE: runWaitCmd,
 }
 
-// waitResult is how a wait ended; --json output carries it as "wait".
+func init() {
+	waitCmd.Flags().StringArray("until", nil, "return when this holds (repeatable; any one is enough), e.g. 'step>=119', 'tk63b3.status==success'")
+	waitCmd.Flags().Duration("max", waitDefault, "give up after this long")
+	addJSONFlags(waitCmd, "output JSON: outcome, the versions behind it, counts by status")
+	waitCmd.GroupID = groupCore
+	rootCmd.AddCommand(waitCmd)
+}
+
+// ── conditions ──
+
+type waitCond struct {
+	Expr   string
+	Target string // "" = any watched version; "tk…" = id prefix; else a cell (run name)
+	Field  string // "step" | "status"
+	Op     string
+	Num    float64
+	Str    string
+}
+
+var condRe = regexp.MustCompile(`^(?:(.+)\.)?(step|status)\s*(>=|<=|==|!=|>|<|=)\s*(\S+)$`)
+
+var taskStatuses = map[string]bool{"pending": true, "submitting": true, "submitted": true, "running": true,
+	"success": true, "failed": true, "killed": true, "unknown": true, "lost": true, "paused": true}
+
+func parseCond(expr string) (waitCond, error) {
+	m := condRe.FindStringSubmatch(strings.TrimSpace(expr))
+	if m == nil {
+		return waitCond{}, fmt.Errorf("--until %q: want [version.]field op value, e.g. 'step>=119' or 'tk63b3.status==success' (fields: step, status)", expr)
+	}
+	c := waitCond{Expr: strings.TrimSpace(expr), Target: m[1], Field: m[2], Op: m[3]}
+	if c.Op == "=" {
+		c.Op = "=="
+	}
+	switch c.Field {
+	case "step":
+		n, err := strconv.ParseFloat(m[4], 64)
+		if err != nil {
+			return waitCond{}, fmt.Errorf("--until %q: step wants a number, got %q", expr, m[4])
+		}
+		c.Num = n
+	case "status":
+		if c.Op != "==" && c.Op != "!=" {
+			return waitCond{}, fmt.Errorf("--until %q: status takes == or !=", expr)
+		}
+		if !taskStatuses[m[4]] {
+			return waitCond{}, fmt.Errorf("--until %q: unknown status %q (pending, running, success, failed, killed, …)", expr, m[4])
+		}
+		c.Str = m[4]
+	}
+	return c, nil
+}
+
+func (c waitCond) targets(t backend.TaskView) bool {
+	switch {
+	case c.Target == "":
+		return true
+	case strings.HasPrefix(c.Target, "tk"):
+		return strings.HasPrefix(t.ID, c.Target)
+	}
+	return t.RunName == c.Target
+}
+
+func (c waitCond) holds(t backend.TaskView) bool {
+	if c.Field == "status" {
+		return (t.Status == c.Str) == (c.Op == "==")
+	}
+	if t.CurrentStep == nil {
+		return false
+	}
+	v := float64(*t.CurrentStep)
+	switch c.Op {
+	case ">=":
+		return v >= c.Num
+	case ">":
+		return v > c.Num
+	case "<=":
+		return v <= c.Num
+	case "<":
+		return v < c.Num
+	case "==":
+		return v == c.Num
+	}
+	return v != c.Num
+}
+
+// ── the wait loop ──
+
+// waitResult is how a wait ended.
 type waitResult struct {
-	// Outcome: "finished" (everything shown is terminal), "changed" or
-	// "timeout" (nothing changed within the max).
-	Outcome     string `json:"outcome"`
-	WaitedSec   int64  `json:"waited_seconds"`
-	LastRefresh int64  `json:"last_refresh"` // unix; the service's last scheduler poll
+	// Outcome: "until" (a condition holds), "failed" (a watched version
+	// turned failed/killed), "finished" (all watched versions are done),
+	// "changed" (a status changed; only without --until) or "timeout".
+	// "finished" also covers the versions an --until names all ending
+	// without it; tasks then lists them.
+	Outcome     string         `json:"outcome"`
+	Matched     []string       `json:"matched,omitempty"` // the --until conditions that hold
+	WaitedSec   int64          `json:"waited_seconds"`
+	LastRefresh int64          `json:"last_refresh"`    // unix; the service's last scheduler poll
+	Tasks       []waitTaskJSON `json:"tasks,omitempty"` // the versions behind the outcome
+	Counts      map[string]int `json:"counts"`          // watched versions by status
 	max         time.Duration
+	all         []waitTaskJSON
 }
 
-// waiter polls fetch until the snapshot changes, turns terminal, or max
-// passes. now/after are injectable so tests run on a fake clock.
+type waitTaskJSON struct {
+	ID      string `json:"id"`
+	RunName string `json:"run_name,omitempty"`
+	Status  string `json:"status"`
+	Step    *int   `json:"step,omitempty"`
+}
+
+// waiter polls fetch until an outcome or max passes. now/after are
+// injectable so tests run on a fake clock.
 type waiter struct {
 	max      time.Duration
 	interval time.Duration
+	conds    []waitCond
 	now      func() time.Time
 	after    func(time.Duration) <-chan time.Time
 }
 
-func newWaiter(max time.Duration) waiter {
-	return waiter{max: max, interval: waitInterval, now: time.Now, after: time.After}
+func newWaiter(max time.Duration, conds []waitCond) waiter {
+	return waiter{max: max, interval: waitInterval, conds: conds, now: time.Now, after: time.After}
 }
 
-func (w waiter) wait(ctx context.Context, fetch func(context.Context) (waitSnapshot, error)) (*waitResult, error) {
+func (w waiter) wait(ctx context.Context, fetch func(context.Context) ([]backend.TaskView, error)) (*waitResult, error) {
 	start := w.now()
-	res := &waitResult{max: w.max}
-	finish := func(outcome string, s waitSnapshot, at time.Time) (*waitResult, error) {
-		res.Outcome = outcome
-		res.WaitedSec = int64(at.Sub(start).Round(time.Second) / time.Second)
-		res.LastRefresh = at.Unix()
-		if s.RefreshedAt != nil {
-			res.LastRefresh = *s.RefreshedAt
-		}
-		return res, nil
-	}
 	first, err := fetch(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if first.Terminal {
-		return finish("finished", first, start)
+	for _, c := range w.conds {
+		if c.Target == "" {
+			continue
+		}
+		found := false
+		for _, t := range first {
+			found = found || c.targets(t)
+		}
+		if !found {
+			return nil, fmt.Errorf("--until %q: no watched version matches %q (use a tk… id prefix or a cell name)", c.Expr, c.Target)
+		}
+	}
+	initial := statusByID(first)
+	finish := func(outcome string, cur []backend.TaskView, hit []backend.TaskView, matched []string) (*waitResult, error) {
+		at := w.now()
+		res := &waitResult{Outcome: outcome, Matched: matched, max: w.max, Counts: map[string]int{},
+			WaitedSec: int64(at.Sub(start).Round(time.Second) / time.Second), LastRefresh: at.Unix()}
+		if r := refreshOf(cur); r != nil {
+			res.LastRefresh = *r
+		}
+		for _, t := range cur {
+			res.Counts[t.Status]++
+		}
+		for _, t := range hit {
+			res.Tasks = append(res.Tasks, waitTaskJSON{ID: t.ID, RunName: t.RunName, Status: t.Status, Step: t.CurrentStep})
+		}
+		for _, t := range cur {
+			res.all = append(res.all, waitTaskJSON{ID: t.ID, RunName: t.RunName, Status: t.Status, Step: t.CurrentStep})
+		}
+		return res, nil
 	}
 	deadline := start.Add(w.max)
-	last := first
+	cur := first
 	for {
+		if out, hit, matched := w.judge(initial, cur); out != "" {
+			return finish(out, cur, hit, matched)
+		}
 		remaining := deadline.Sub(w.now())
 		if remaining <= 0 {
-			return finish("timeout", last, w.now())
+			return finish("timeout", cur, w.progress(cur), nil)
 		}
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("--wait interrupted")
+			return nil, fmt.Errorf("wait interrupted")
 		case <-w.after(min(w.interval, remaining)):
 		}
-		s, err := fetch(ctx)
+		next, err := fetch(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, fmt.Errorf("--wait interrupted")
+				return nil, fmt.Errorf("wait interrupted")
 			}
 			return nil, err
 		}
-		last = s
-		switch {
-		case s.Terminal:
-			return finish("finished", s, w.now())
-		case s.Fingerprint != first.Fingerprint:
-			return finish("changed", s, w.now())
+		cur = next
+	}
+}
+
+// judge decides whether cur ends the wait, against the statuses seen at
+// the start. A version that had already failed then does not end it.
+func (w waiter) judge(initial map[string]string, cur []backend.TaskView) (string, []backend.TaskView, []string) {
+	var hit []backend.TaskView
+	var matched []string
+	for _, c := range w.conds {
+		ok := false
+		for _, t := range cur {
+			if c.targets(t) && c.holds(t) {
+				ok = true
+				hit = appendTask(hit, t)
+			}
+		}
+		if ok {
+			matched = append(matched, c.Expr)
 		}
 	}
+	if len(matched) > 0 {
+		return "until", hit, matched
+	}
+	for _, t := range cur {
+		if (t.Status == "failed" || t.Status == "killed") && initial[t.ID] != t.Status {
+			hit = append(hit, t)
+		}
+	}
+	if len(hit) > 0 {
+		return "failed", hit, nil
+	}
+	// Every condition can no longer come true: the versions it names have
+	// all finished without it. Waiting on would only run into --max.
+	if len(w.conds) > 0 {
+		settled := true
+		for _, c := range w.conds {
+			for _, t := range cur {
+				if c.targets(t) {
+					settled = settled && store.IsTerminalTaskStatus(t.Status)
+				}
+			}
+		}
+		if settled {
+			return "finished", w.progress(cur), nil
+		}
+	}
+	done := true
+	for _, t := range cur {
+		done = done && store.IsTerminalTaskStatus(t.Status)
+	}
+	if done {
+		return "finished", nil, nil
+	}
+	if len(w.conds) == 0 {
+		for _, t := range cur {
+			if initial[t.ID] != t.Status {
+				hit = append(hit, t)
+			}
+		}
+		if len(hit) > 0 {
+			return "changed", hit, nil
+		}
+	}
+	return "", nil, nil
 }
 
-// waitMax reads the global --wait flag: 0 when it was not given.
-func waitMax(cmd *cobra.Command) (time.Duration, error) {
-	f := cmd.Root().PersistentFlags().Lookup("wait")
-	if f == nil || !f.Changed {
-		return 0, nil
+// progress is what a timeout shows: the versions the conditions name, so
+// the agent sees how far they got.
+func (w waiter) progress(cur []backend.TaskView) []backend.TaskView {
+	var out []backend.TaskView
+	for _, c := range w.conds {
+		if c.Target == "" {
+			continue
+		}
+		for _, t := range cur {
+			if c.targets(t) {
+				out = appendTask(out, t)
+			}
+		}
 	}
-	d, err := time.ParseDuration(f.Value.String())
-	if err != nil || d <= 0 {
-		return 0, fmt.Errorf("--wait=%s: want a duration like 10m or 2h", f.Value.String())
-	}
-	return d, nil
+	return out
 }
 
-// checkWaitSupported is the root pre-run: --wait on any command other than
-// ps / show is an error naming the ones that take it.
-func checkWaitSupported(cmd *cobra.Command, _ []string) error {
-	if f := cmd.Root().PersistentFlags().Lookup("wait"); f == nil || !f.Changed {
+func appendTask(ts []backend.TaskView, t backend.TaskView) []backend.TaskView {
+	for _, x := range ts {
+		if x.ID == t.ID {
+			return ts
+		}
+	}
+	return append(ts, t)
+}
+
+func statusByID(ts []backend.TaskView) map[string]string {
+	m := make(map[string]string, len(ts))
+	for _, t := range ts {
+		m[t.ID] = t.Status
+	}
+	return m
+}
+
+// refreshOf is the honest freshness of a set: the oldest poll among
+// unfinished versions (finished ones are no longer polled), else among all.
+func refreshOf(ts []backend.TaskView) *int64 {
+	var live, all []*int64
+	for _, t := range ts {
+		all = append(all, t.RefreshedAt)
+		if !store.IsTerminalTaskStatus(t.Status) {
+			live = append(live, t.RefreshedAt)
+		}
+	}
+	for _, set := range [][]*int64{live, all} {
+		var oldest *int64
+		for _, at := range set {
+			if at != nil && (oldest == nil || *at < *oldest) {
+				oldest = at
+			}
+		}
+		if oldest != nil {
+			return oldest
+		}
+	}
+	return nil
+}
+
+// ── command ──
+
+func runWaitCmd(cmd *cobra.Command, args []string) error {
+	max, _ := cmd.Flags().GetDuration("max")
+	if max <= 0 {
+		return fmt.Errorf("--max wants a positive duration like 10m or 8h")
+	}
+	exprs, _ := cmd.Flags().GetStringArray("until")
+	var conds []waitCond
+	for _, e := range exprs {
+		c, err := parseCond(e)
+		if err != nil {
+			return err
+		}
+		conds = append(conds, c)
+	}
+	jsonOut, _ := cmd.Flags().GetBool("json")
+	return withBackend(cmd, func(be backend.Backend) error {
+		var jobs, versions []string
+		for _, ref := range args {
+			switch {
+			case isExperimentRef(ref):
+				id, err := resolveJobRef(cmd.Context(), be, ref)
+				if err != nil {
+					return err
+				}
+				jobs = append(jobs, id)
+			case isVersionRef(ref):
+				versions = append(versions, ref)
+			default:
+				return fmt.Errorf("runq wait takes experiments (ex…) and versions (tk…, ex…/cell), got %q", ref)
+			}
+		}
+		fetch := func(ctx context.Context) ([]backend.TaskView, error) {
+			var out []backend.TaskView
+			for _, id := range jobs {
+				d, err := be.GetJob(ctx, id)
+				if err != nil {
+					return nil, err
+				}
+				for _, t := range d.Tasks {
+					if t.SupersededBy == "" { // history no longer counts
+						out = appendTask(out, t)
+					}
+				}
+			}
+			for _, ref := range versions {
+				t, err := be.GetTask(ctx, ref)
+				if err != nil {
+					return nil, err
+				}
+				out = appendTask(out, *t)
+			}
+			sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+			return out, nil
+		}
+		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		res, err := newWaiter(max, conds).wait(ctx, fetch)
+		if err != nil {
+			return err
+		}
+		if jsonOut && wantDetail(cmd) {
+			res.Tasks = res.all // --detail: every watched version, not just the ones behind the outcome
+		}
+		if jsonOut {
+			printJSON(res)
+			return nil
+		}
+		res.print(os.Stdout)
 		return nil
-	}
-	if cmd.Annotations[waitAnnotation] == "" {
-		return errWaitUnsupported
-	}
-	_, err := waitMax(cmd)
-	return err
+	})
 }
 
-// runWait blocks per --wait before a command prints; nil result = no --wait.
-// Ctrl-C (or SIGTERM) ends the wait with an error.
-func runWait(cmd *cobra.Command, fetch func(context.Context) (waitSnapshot, error)) (*waitResult, error) {
-	max, err := waitMax(cmd)
-	if err != nil || max == 0 {
-		return nil, err
+// ── output ──
+
+func (r *waitResult) print(w io.Writer) {
+	for _, t := range r.Tasks {
+		line := utils.IDColor(t.ID)
+		if t.RunName != "" {
+			line += " " + t.RunName
+		}
+		line += " " + utils.StatusColor(t.Status)
+		if t.Step != nil {
+			line += fmt.Sprintf(" step %d", *t.Step)
+		}
+		fmt.Fprintln(w, line)
 	}
-	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	return newWaiter(max).wait(ctx, fetch)
+	fmt.Fprintln(w, r.line())
+}
+
+// line is the one-line summary: why the wait ended, how long it took,
+// what the watched versions are doing, and how fresh that is.
+func (r *waitResult) line() string {
+	waited := shortDuration(time.Duration(r.WaitedSec) * time.Second)
+	var head string
+	switch r.Outcome {
+	case "until":
+		head = fmt.Sprintf("%s after %s", strings.Join(r.Matched, ", "), waited)
+	case "failed":
+		head = fmt.Sprintf("%d version(s) failed after %s", len(r.Tasks), waited)
+	case "finished":
+		head = fmt.Sprintf("finished after %s", waited)
+		if len(r.Tasks) > 0 {
+			head = fmt.Sprintf("finished without reaching the condition after %s", waited)
+		}
+	case "changed":
+		head = fmt.Sprintf("status changed after %s", waited)
+	default:
+		head = fmt.Sprintf("nothing yet in %s", shortDuration(r.max))
+	}
+	return fmt.Sprintf("%s · %s · last refresh %s", head, countsLine(r.Counts), formatRefresh(time.Unix(r.LastRefresh, 0), time.Now()))
+}
+
+func countsLine(c map[string]int) string {
+	keys := make([]string, 0, len(c))
+	for k := range c {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, len(keys))
+	for i, k := range keys {
+		parts[i] = fmt.Sprintf("%d %s", c[k], k)
+	}
+	if len(parts) == 0 {
+		return "nothing watched"
+	}
+	return strings.Join(parts, ", ")
+}
+
+// shortDuration renders 30m0s as 30m and 2h0m0s as 2h.
+func shortDuration(d time.Duration) string {
+	s := d.Round(time.Second).String()
+	if strings.HasSuffix(s, "m0s") {
+		s = strings.TrimSuffix(s, "0s")
+	}
+	if strings.HasSuffix(s, "h0m") {
+		s = strings.TrimSuffix(s, "0m")
+	}
+	return s
+}
+
+func formatRefresh(t, now time.Time) string {
+	if y, m, d := t.Date(); y == now.Year() && m == now.Month() && d == now.Day() {
+		return t.Format("15:04:05")
+	}
+	return t.Format("2006-01-02 15:04:05")
+}
+
+// ── the retired global --wait ──
+
+// The old global --wait[=max] on ps/show stays parseable but hidden, so
+// old habits get a one-line fix instead of "unknown flag".
+const waitReplacement = "use `runq wait <ex…|tk…> [--until 'step>=N'] [--max 30m]`"
+
+func checkWaitRetired(cmd *cobra.Command, _ []string) error {
+	if f := cmd.Root().PersistentFlags().Lookup("wait"); f != nil && f.Changed {
+		return fmt.Errorf("`--wait` was removed — %s", waitReplacement)
+	}
+	return nil
 }
 
 // joinWaitValue lets `--wait 10m` mean `--wait=10m`: with an optional
-// value pflag would otherwise read 10m as a positional argument (a job id).
+// value pflag would otherwise read 10m as a positional argument and fail
+// on the argument count before the retirement message.
 func joinWaitValue(args []string) []string {
 	out := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
@@ -171,106 +548,4 @@ func joinWaitValue(args []string) []string {
 		out = append(out, args[i])
 	}
 	return out
-}
-
-// line is the one-line wait summary printed after the normal output.
-func (r *waitResult) line() string {
-	refresh := formatRefresh(time.Unix(r.LastRefresh, 0), time.Now())
-	switch r.Outcome {
-	case "timeout":
-		return fmt.Sprintf("no change in %s (last refresh %s)", shortDuration(r.max), refresh)
-	case "changed":
-		return fmt.Sprintf("changed after %s (last refresh %s)", shortDuration(time.Duration(r.WaitedSec)*time.Second), refresh)
-	}
-	return fmt.Sprintf("all finished (last refresh %s)", refresh)
-}
-
-func (r *waitResult) print(w io.Writer) {
-	if r != nil {
-		fmt.Fprintln(w, utils.Dimf("%s", r.line()))
-	}
-}
-
-func formatRefresh(t, now time.Time) string {
-	if y, m, d := t.Date(); y == now.Year() && m == now.Month() && d == now.Day() {
-		return t.Format("15:04:05")
-	}
-	return t.Format("2006-01-02 15:04:05")
-}
-
-// shortDuration renders 30m0s as 30m and 2h0m0s as 2h.
-func shortDuration(d time.Duration) string {
-	s := d.Round(time.Second).String()
-	if strings.HasSuffix(s, "m0s") {
-		s = strings.TrimSuffix(s, "0s")
-	}
-	if strings.HasSuffix(s, "h0m") {
-		s = strings.TrimSuffix(s, "0m")
-	}
-	return s
-}
-
-// ── fingerprints: what each command shows ──
-
-func jobsSnapshot(jobs []backend.JobSummary) waitSnapshot {
-	parts := make([]string, len(jobs))
-	terminal := true
-	var live, all []*int64
-	for i, j := range jobs {
-		c := j.Tasks
-		parts[i] = fmt.Sprintf("%s=%s:%d/%d/%d/%d/%d/%d", j.ID, j.Status, c.Total, c.Pending, c.Running, c.Completed, c.Failed, c.Unknown)
-		all = append(all, j.RefreshedAt)
-		if !store.IsTerminalJobStatus(j.Status) {
-			terminal = false
-			live = append(live, j.RefreshedAt)
-		}
-	}
-	return waitSnapshot{Fingerprint: joinSorted(parts), Terminal: terminal, RefreshedAt: oldestRefresh(live, all)}
-}
-
-func tasksSnapshot(tasks []backend.TaskView) waitSnapshot {
-	parts := make([]string, len(tasks))
-	terminal := true
-	var live, all []*int64
-	for i, t := range tasks {
-		parts[i] = t.ID + "=" + t.Status
-		all = append(all, t.RefreshedAt)
-		if !store.IsTerminalTaskStatus(t.Status) {
-			terminal = false
-			live = append(live, t.RefreshedAt)
-		}
-	}
-	return waitSnapshot{Fingerprint: joinSorted(parts), Terminal: terminal, RefreshedAt: oldestRefresh(live, all)}
-}
-
-func jobDetailSnapshot(d *backend.JobDetail) waitSnapshot {
-	s := tasksSnapshot(d.Tasks)
-	j := jobsSnapshot([]backend.JobSummary{d.Job})
-	return waitSnapshot{Fingerprint: j.Fingerprint + "|" + s.Fingerprint, Terminal: j.Terminal, RefreshedAt: j.RefreshedAt}
-}
-
-func taskSnapshot(t *backend.TaskView) waitSnapshot {
-	return tasksSnapshot([]backend.TaskView{*t})
-}
-
-func joinSorted(parts []string) string {
-	sort.Strings(parts)
-	return strings.Join(parts, ",")
-}
-
-// oldestRefresh is the honest freshness of a set: the oldest poll among
-// unfinished items (finished ones are no longer polled), else among all.
-func oldestRefresh(live, all []*int64) *int64 {
-	for _, set := range [][]*int64{live, all} {
-		var oldest *int64
-		for _, at := range set {
-			if at != nil && (oldest == nil || *at < *oldest) {
-				oldest = at
-			}
-		}
-		if oldest != nil {
-			return oldest
-		}
-	}
-	return nil
 }
