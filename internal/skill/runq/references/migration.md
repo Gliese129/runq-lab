@@ -18,3 +18,4 @@ Read this when a command or term you remember is refused or missing.
 | `open`, `version`, `target use`, `config set` | `runq dashboard`, `runq --version`, `-t`, edit ~/.runq/config.yaml |
 | target `workspace:` | target `data_path:` |
 | `init`, `project edit`, `target edit` | write the YAML directly, then `--project-file` / `runq target check` |
+| `ps --wait`, `show --wait`, `references/heartbeat.md` | `runq wait <ex…\|tk…> [--until 'tk….step>=N'] [--max 30m]`; the unattended-run guidance is in SKILL.md, "Waiting and long runs" |

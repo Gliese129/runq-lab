@@ -14,10 +14,19 @@ import (
 // the clock by the requested duration and fires at once.
 type fakeClock struct{ t time.Time }
 
-func (c *fakeClock) waiter(max time.Duration) waiter {
+func (c *fakeClock) waiter(max time.Duration, exprs ...string) waiter {
+	var conds []waitCond
+	for _, e := range exprs {
+		cond, err := parseCond(e)
+		if err != nil {
+			panic(err)
+		}
+		conds = append(conds, cond)
+	}
 	return waiter{
 		max:      max,
 		interval: 5 * time.Second,
+		conds:    conds,
 		now:      func() time.Time { return c.t },
 		after: func(d time.Duration) <-chan time.Time {
 			c.t = c.t.Add(d)
@@ -28,18 +37,33 @@ func (c *fakeClock) waiter(max time.Duration) waiter {
 	}
 }
 
-// script returns a fetch that serves the given task-status rounds, then
+// v is one watched version: "running@87" is running at step 87.
+func v(id, state string) backend.TaskView {
+	t := backend.TaskView{ID: id, RunName: "cell-" + id}
+	st, step, ok := strings.Cut(state, "@")
+	t.Status = st
+	if ok {
+		var n int
+		for _, r := range step {
+			n = n*10 + int(r-'0')
+		}
+		t.CurrentStep = &n
+	}
+	return t
+}
+
+// script serves the given rounds of version states (tka, tkb, …), then
 // repeats the last one.
-func script(rounds ...[]string) (func(context.Context) (waitSnapshot, error), *int) {
+func script(rounds ...[]string) (func(context.Context) ([]backend.TaskView, error), *int) {
 	calls := 0
-	return func(context.Context) (waitSnapshot, error) {
+	return func(context.Context) ([]backend.TaskView, error) {
 		r := rounds[min(calls, len(rounds)-1)]
 		calls++
-		tasks := make([]backend.TaskView, len(r))
+		out := make([]backend.TaskView, len(r))
 		for i, st := range r {
-			tasks[i] = backend.TaskView{ID: "tk" + string(rune('a'+i)), Status: st}
+			out[i] = v("tk"+string(rune('a'+i)), st)
 		}
-		return tasksSnapshot(tasks), nil
+		return out, nil
 	}, &calls
 }
 
@@ -57,6 +81,75 @@ func TestWaitReturnsWhenStatusChanges(t *testing.T) {
 	if res.Outcome != "changed" || res.WaitedSec != 10 || *calls != 3 {
 		t.Fatalf("got %+v after %d fetches, want changed after 10s / 3 fetches", res, *calls)
 	}
+	if len(res.Tasks) != 1 || res.Tasks[0].ID != "tkb" {
+		t.Fatalf("changed should name only the version that moved, got %+v", res.Tasks)
+	}
+}
+
+func TestWaitUntilStepIgnoresOtherChanges(t *testing.T) {
+	c := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	fetch, _ := script(
+		[]string{"running@100", "pending"},
+		[]string{"running@110", "running@1"}, // a status change: not what we wait for
+		[]string{"running@119", "running@3"},
+	)
+	res, err := c.waiter(time.Hour, "tka.step>=119").wait(context.Background(), fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Outcome != "until" || res.WaitedSec != 10 || !reflect.DeepEqual(res.Matched, []string{"tka.step>=119"}) {
+		t.Fatalf("got %+v, want until after 10s", res)
+	}
+	if len(res.Tasks) != 1 || res.Tasks[0].ID != "tka" || *res.Tasks[0].Step != 119 {
+		t.Fatalf("tasks = %+v, want just tka at step 119", res.Tasks)
+	}
+	if !strings.HasPrefix(res.line(), "tka.step>=119 after 10s · 2 running · last refresh ") {
+		t.Fatalf("line = %q", res.line())
+	}
+}
+
+func TestWaitUntilByCellNameAndAnyVersion(t *testing.T) {
+	c := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	fetch, _ := script([]string{"running@5", "running@2"}, []string{"running@6", "success@9"})
+	res, err := c.waiter(time.Hour, "cell-tkb.status==success").wait(context.Background(), fetch)
+	if err != nil || res.Outcome != "until" || res.Tasks[0].ID != "tkb" {
+		t.Fatalf("by cell name: got %+v, %v", res, err)
+	}
+	fetch, _ = script([]string{"running@5", "running@2"}, []string{"running@6", "running@8"})
+	res, err = c.waiter(time.Hour, "step>=8").wait(context.Background(), fetch)
+	if err != nil || res.Outcome != "until" || res.Tasks[0].ID != "tkb" {
+		t.Fatalf("any version: got %+v, %v", res, err)
+	}
+}
+
+func TestWaitReturnsOnNewFailureEvenWithUntil(t *testing.T) {
+	c := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	fetch, _ := script(
+		[]string{"failed", "running@3", "running@3"}, // tka failed before the wait: not news
+		[]string{"failed", "running@4", "killed"},
+	)
+	res, err := c.waiter(time.Hour, "tkb.step>=100").wait(context.Background(), fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Outcome != "failed" || len(res.Tasks) != 1 || res.Tasks[0].ID != "tkc" {
+		t.Fatalf("got %+v, want failed naming only tkc", res)
+	}
+}
+
+func TestWaitEndsWhenTheNamedVersionFinishesShort(t *testing.T) {
+	c := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	fetch, _ := script([]string{"running@50", "running@3"}, []string{"success@80", "running@4"})
+	res, err := c.waiter(time.Hour, "tka.step>=119").wait(context.Background(), fetch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Outcome != "finished" || res.WaitedSec != 5 || len(res.Tasks) != 1 || *res.Tasks[0].Step != 80 {
+		t.Fatalf("got %+v, want finished at once naming tka at step 80", res)
+	}
+	if !strings.HasPrefix(res.line(), "finished without reaching the condition after 5s") {
+		t.Fatalf("line = %q", res.line())
+	}
 }
 
 func TestWaitReturnsAtOnceWhenAlreadyFinished(t *testing.T) {
@@ -69,33 +162,40 @@ func TestWaitReturnsAtOnceWhenAlreadyFinished(t *testing.T) {
 	if res.Outcome != "finished" || res.WaitedSec != 0 || *calls != 1 {
 		t.Fatalf("got %+v after %d fetches, want finished at once", res, *calls)
 	}
-}
-
-func TestWaitStopsWhenEverythingFinishes(t *testing.T) {
-	c := &fakeClock{t: time.Unix(1_700_000_000, 0)}
-	fetch, _ := script([]string{"running"}, []string{"success"})
-	res, err := c.waiter(30*time.Minute).wait(context.Background(), fetch)
-	if err != nil || res.Outcome != "finished" {
-		t.Fatalf("got %+v, %v; want finished", res, err)
+	if res.Counts["success"] != 1 || res.Counts["failed"] != 1 || res.Counts["killed"] != 1 {
+		t.Fatalf("counts = %v", res.Counts)
 	}
 }
 
-func TestWaitTimesOutWithLastRefresh(t *testing.T) {
+func TestWaitTimesOutWithProgressAndLastRefresh(t *testing.T) {
 	start := time.Unix(1_700_000_000, 0)
 	c := &fakeClock{t: start}
 	polled := start.Unix() - 40
-	fetch := func(context.Context) (waitSnapshot, error) {
-		return tasksSnapshot([]backend.TaskView{{ID: "tka", Status: "running", RefreshedAt: &polled}}), nil
+	fetch := func(context.Context) ([]backend.TaskView, error) {
+		t := v("tka", "running@87")
+		t.RefreshedAt = &polled
+		return []backend.TaskView{t, v("tkb", "running@3")}, nil
 	}
-	res, err := c.waiter(time.Minute).wait(context.Background(), fetch)
+	res, err := c.waiter(time.Minute, "tka.step>=119").wait(context.Background(), fetch)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res.Outcome != "timeout" || res.WaitedSec != 60 || res.LastRefresh != polled {
 		t.Fatalf("got %+v, want timeout after 60s with last_refresh = the service's poll", res)
 	}
-	if line := res.line(); !strings.HasPrefix(line, "no change in 1m (last refresh ") {
+	if len(res.Tasks) != 1 || res.Tasks[0].ID != "tka" || *res.Tasks[0].Step != 87 {
+		t.Fatalf("a timeout shows how far the named versions got, got %+v", res.Tasks)
+	}
+	if line := res.line(); !strings.HasPrefix(line, "nothing yet in 1m · 2 running · last refresh ") {
 		t.Fatalf("timeout line = %q", line)
+	}
+}
+
+func TestWaitRejectsUntilNamingNoWatchedVersion(t *testing.T) {
+	c := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	fetch, _ := script([]string{"running"})
+	if _, err := c.waiter(time.Hour, "tkz.step>=1").wait(context.Background(), fetch); err == nil || !strings.Contains(err.Error(), "no watched version") {
+		t.Fatalf("got %v, want an error naming the unmatched target", err)
 	}
 }
 
@@ -110,51 +210,41 @@ func TestWaitHonorsCancel(t *testing.T) {
 	}
 }
 
-func TestJobsFingerprintSeesCounts(t *testing.T) {
-	a := []backend.JobSummary{{ID: "jb1", Status: "running", Tasks: backend.TaskCountGroup{Total: 4, Running: 2, Pending: 2}}}
-	b := []backend.JobSummary{{ID: "jb1", Status: "running", Tasks: backend.TaskCountGroup{Total: 4, Running: 3, Pending: 1}}}
-	if jobsSnapshot(a).Fingerprint == jobsSnapshot(b).Fingerprint {
-		t.Fatal("a pending→running move inside a running job must change the fingerprint")
+func TestParseCond(t *testing.T) {
+	for expr, want := range map[string]waitCond{
+		"step>=119":                    {Expr: "step>=119", Field: "step", Op: ">=", Num: 119},
+		"tk63b3.step > 10":             {Expr: "tk63b3.step > 10", Target: "tk63b3", Field: "step", Op: ">", Num: 10},
+		"a1.base.status=success":       {Expr: "a1.base.status=success", Target: "a1.base", Field: "status", Op: "==", Str: "success"},
+		"ex12/a1-base.status!=running": {Expr: "ex12/a1-base.status!=running", Target: "ex12/a1-base", Field: "status", Op: "!=", Str: "running"},
+	} {
+		got, err := parseCond(expr)
+		if err != nil || got != want {
+			t.Errorf("%q: got %+v, %v; want %+v", expr, got, err, want)
+		}
 	}
-	if jobsSnapshot(a).Terminal {
-		t.Fatal("a running job is not terminal")
-	}
-	if !jobsSnapshot([]backend.JobSummary{{ID: "jb1", Status: "partial"}}).Terminal {
-		t.Fatal("partial is terminal")
+	for _, bad := range []string{"loss<0.5", "step>=soon", "status>=running", "status==done", "step"} {
+		if _, err := parseCond(bad); err == nil {
+			t.Errorf("%q should not parse", bad)
+		}
 	}
 }
 
-func TestWaitFlagOnlyOnPsAndShow(t *testing.T) {
+func TestGlobalWaitFlagIsRetired(t *testing.T) {
 	defer func() {
 		f := rootCmd.PersistentFlags().Lookup("wait")
 		_ = f.Value.Set("")
 		f.Changed = false
 		rootCmd.SetArgs(nil)
 	}()
-	for _, args := range [][]string{{"kill", "jb1", "--wait"}, {"logs", "tk1", "--wait=5m"}, {"show", "dr1", "--wait"}} {
+	for _, args := range [][]string{{"ps", "--wait"}, joinWaitValue([]string{"ps", "jb1", "--wait", "10m"}), {"show", "jb1", "--wait=2h"}} {
 		rootCmd.SetArgs(args)
 		err := rootCmd.Execute()
-		if err == nil || !strings.Contains(err.Error(), "runq show <jb…|tk…>") {
-			t.Errorf("%v: got %v, want the error naming the commands that take --wait", args, err)
+		if err == nil || !strings.Contains(err.Error(), "runq wait") {
+			t.Errorf("%v: got %v, want the error naming runq wait", args, err)
 		}
 		f := rootCmd.PersistentFlags().Lookup("wait")
 		_ = f.Value.Set("")
 		f.Changed = false
-	}
-	rootCmd.SetArgs([]string{"ps", "--wait=soon"})
-	if err := rootCmd.Execute(); err == nil || !strings.Contains(err.Error(), "duration") {
-		t.Errorf("--wait=soon: got %v, want a duration error", err)
-	}
-}
-
-func TestJoinWaitValue(t *testing.T) {
-	got := joinWaitValue([]string{"ps", "jb1", "--wait", "10m", "--json"})
-	if want := []string{"ps", "jb1", "--wait=10m", "--json"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-	got = joinWaitValue([]string{"ps", "--wait", "jb1"})
-	if want := []string{"ps", "--wait", "jb1"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("a job id after bare --wait stays an argument: got %v", got)
 	}
 }
 

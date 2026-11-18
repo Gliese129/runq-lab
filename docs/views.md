@@ -1,7 +1,7 @@
 # Views and scoring scripts
 
 A view turns recorded facts into reusable progress reports and paper tables.
-Write its YAML once, then read `runq view <name>` from an agent heartbeat.
+Write its YAML once, then read `runq view <name>` at each check.
 The controller caches observed facts; disconnected sources remain visibly
 unconfirmed. Complex diagnosis and recovery belong to the researcher or agent.
 

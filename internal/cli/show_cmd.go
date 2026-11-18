@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"strings"
@@ -25,16 +24,11 @@ draft (dr…), or a project (pj… or its name).`,
 	Example: `  runq show jb7817
   runq show tk5e6f7a8b
   runq show tk5e6f7a8b --detail   # with params, command, dirs and scheduler fields
-  runq show tij-slime-guru-a1
-  runq show jb7817 --wait=2h   # block until the job's state changes or it finishes`,
-	Args:        cobra.ExactArgs(1),
-	Annotations: map[string]string{waitAnnotation: "show"},
+  runq show tij-slime-guru-a1`,
+	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		ref := args[0]
 		jsonOut, _ := cmd.Flags().GetBool("json")
-		if max, _ := waitMax(cmd); max > 0 && !isExperimentRef(ref) && !isVersionRef(ref) {
-			return errWaitUnsupported
-		}
 		switch {
 		case isVersionRef(ref):
 			return runTaskShow(cmd, args)
@@ -66,16 +60,6 @@ func showJob(cmd *cobra.Command, be backend.Backend, ref string, jsonOut bool) e
 		return err
 	}
 	applyFresh(cmd, be, id)
-	wait, err := runWait(cmd, func(ctx context.Context) (waitSnapshot, error) {
-		d, err := be.GetJob(ctx, id)
-		if err != nil {
-			return waitSnapshot{}, err
-		}
-		return jobDetailSnapshot(d), nil
-	})
-	if err != nil {
-		return err
-	}
 	detail, err := be.GetJob(ctx, id)
 	if err != nil {
 		return err
@@ -83,10 +67,7 @@ func showJob(cmd *cobra.Command, be backend.Backend, ref string, jsonOut bool) e
 	base := dashboardBase(ctx, be)
 	detail.Job.URL = dashboard.JobURL(base, detail.Job.Project, detail.Job.ID)
 	if jsonOut {
-		printJSONOr(cmd, struct {
-			*backend.JobDetail
-			Wait *waitResult `json:"wait,omitempty"`
-		}{detail, wait}, func() any { return compactJobDetail(detail, wait) })
+		printJSONOr(cmd, detail, func() any { return compactJobDetail(detail) })
 		return nil
 	}
 	j := detail.Job
@@ -130,7 +111,6 @@ func showJob(cmd *cobra.Command, be backend.Backend, ref string, jsonOut bool) e
 		fmt.Print(job.RenderPlan(*detail.Plan))
 	}
 	printDashboardLink(os.Stdout, j.URL)
-	wait.print(os.Stdout)
 	return nil
 }
 

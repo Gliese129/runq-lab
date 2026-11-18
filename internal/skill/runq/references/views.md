@@ -3,16 +3,15 @@
 Often no view is needed: write results with `runq.stats` and the experiment's
 Results tab (and `runq view --experiment <ex…>`) lays each section out from what
 the rows say. Declare a view when the researcher wants a different table.
-Declare a view once. On later heartbeats read `runq view <name>`; inspect source
-freshness/attention, then fetch logs only for actionable IDs. Agent heartbeat
-uses the model; runq process heartbeat is an ordinary watcher and costs no tokens.
+Declare a view once. At later checks read `runq view <name>`; inspect source
+freshness/attention, then fetch logs only for actionable IDs.
 
 1. Progress report → built-in table plus `progress` chart.
 2. Paper table → aggregate/pivot/baseline and `--format latex`; paper plot →
    compare, sweep, heatmap, curves, progress or tradeoff.
 3. A different presentation → custom template. Use record/report sources when
    runq already has the data; use a script source for other JSON data. An existing
-   JSON summary script can be reused without rewriting it on every heartbeat.
+   JSON summary script can be reused without rewriting it at every check.
 
 ## Pick the SDK writer
 

@@ -76,7 +76,7 @@ func TestCompactJobDetail(t *testing.T) {
 		Capabilities:    &backend.Capabilities{},
 		Batches:         []backend.JobBatchView{{Seq: 1, TaskCount: 1, Command: "python x.py", DraftID: "dr1"}},
 	}
-	out := marshal(t, compactJobDetail(d, nil))
+	out := marshal(t, compactJobDetail(d))
 	for _, gone := range []string{"config", "plan", "scheduler_params", "capabilities", "params", "command", "description", "target_source"} {
 		if strings.Contains(out, `"`+gone+`"`) {
 			t.Errorf("compact show ex… has %q: %s", gone, out)

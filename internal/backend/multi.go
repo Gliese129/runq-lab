@@ -944,7 +944,7 @@ func (m *MultiBackend) GetJob(ctx context.Context, jobID string) (*JobDetail, er
 	fillLegacyRunNames(j.ConfigJSON, detail.Tasks)
 	plan := m.jobPlan(ctx, *j, detail.Tasks, schedParams)
 	detail.Plan = &plan
-	attachLastOutput(ctx, m.store, detail.Tasks)
+	attachObservations(ctx, m.store, detail.Tasks)
 	if batches, err := m.store.ListJobBatches(ctx, jobID); err == nil {
 		attachVersionChanges(detail.Tasks, batches, rules)
 		changed := commandChanged(batches, detail.Tasks, rules)
@@ -984,19 +984,29 @@ func (m *MultiBackend) GetJob(ctx context.Context, jobID string) (*JobDetail, er
 	return &detail, nil
 }
 
-// attachLastOutput fills last_output_at from the ingest observations.
-func attachLastOutput(ctx context.Context, st *store.Store, views []TaskView) {
+// attachObservations fills last_output_at and, where the version's local
+// files carry no step, current_step from the ingest observations — a
+// remote version's step lives only there.
+func attachObservations(ctx context.Context, st *store.Store, views []TaskView) {
 	ids := make([]string, len(views))
 	for i := range views {
 		ids[i] = views[i].ID
 	}
-	at, err := st.LastOutputTimes(ctx, ids)
+	obs, err := st.Observations(ctx, ids)
 	if err != nil {
 		return
 	}
 	for i := range views {
-		if v, ok := at[views[i].ID]; ok {
-			views[i].LastOutputAt = &v
+		o, ok := obs[views[i].ID]
+		if !ok {
+			continue
+		}
+		if o.LastOutputAt != nil {
+			views[i].LastOutputAt = o.LastOutputAt
+		}
+		if views[i].CurrentStep == nil && o.Step != nil {
+			step := int(*o.Step)
+			views[i].CurrentStep = &step
 		}
 	}
 }
@@ -1057,7 +1067,7 @@ func (m *MultiBackend) GetTask(ctx context.Context, taskID string) (*TaskView, e
 	views := []TaskView{view}
 	attachStoredMetrics(ctx, m.store, row.JobID, views)
 	attachTaskLinks(ctx, m.store, views)
-	attachLastOutput(ctx, m.store, views)
+	attachObservations(ctx, m.store, views)
 	return &views[0], nil
 }
 
@@ -1333,6 +1343,7 @@ func (m *MultiBackend) ListTasks(ctx context.Context, opts TaskListOptions) ([]T
 	for id := range jobs {
 		attachStoredMetrics(ctx, m.store, id, views)
 	}
+	attachObservations(ctx, m.store, views)
 	return views, total, nil
 }
 
