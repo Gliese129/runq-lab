@@ -50,13 +50,20 @@
   sets differently from the baseline (one `key = value` a line, the baseline's
   value beside it), and, folded, the params it shares with the baseline and
   the scheduler's as a plain two-column list.
+- Dashboard navigation: the active project opens into a tree in the sidebar —
+  Experiments with its sections, and Views grouped by section — and the view
+  page no longer has a sidebar of its own. The project page switches between
+  Experiments and Views (a views catalog replaces the view tiles), with
+  wrapping section pills and a folded section overview; a section's dot is
+  blue while one of its experiments runs and red when one failed, nothing
+  else. A jump button sits in the top bar. (Sidebar tree, views catalog and
+  modes by Gemini.)
 - Dashboard layout keeps to three bands (navigation, list, side panel). When
-  a side panel is open on a window that cannot hold all three at a useful
-  width — the cell panel on an experiment, the preview on a project page, a
-  saved view's own sidebar — the navigation shows as its icon rail until the
-  panel closes (its toggle brings it back). Beside the preview the project
-  page lists its section cards one per row, and the preview shows the cells'
-  states.
+  the cell panel on an experiment or the preview on a project page is open on
+  a window that cannot hold all three at a useful width, the navigation shows
+  as its icon rail until the panel closes (one click brings it back). With the
+  preview open the section overview lists one card per row, and the preview
+  shows the cells' states.
 - Curves tab: sections and curves are in the order they were first logged
   (was: by name), so what a script logs first is on top. The skill and SDK
   reference now say how to lay curves out for a reader: 3–6 mainline curves
@@ -74,12 +81,35 @@
   and views by them (`?tag=a,b`, several = all of them). The skill asks for
   short names (2–4 words, no project or section in them) and 1–3 tags reused
   from the project's words.
-- Freshness has two steps, both decided by the service (`stale`, and the new
-  `frozen` on experiments and versions). State that is only getting old (90 s)
-  is one line in the status bar and a running experiment still says Running;
-  the grey strip, the overview's "Needs you" entry and the hidden Running mark
-  wait until the target's last contact failed or nothing was read for ten
-  minutes.
+- A settled experiment whose cells succeeded except some a person killed is
+  `done` (was `partial`): killed is a decision, not a fault, and still counts
+  apart. `partial` now means some cells succeeded and some really failed;
+  only killed → `killed`; no success → `failed`.
+- Fix: experiments went back to `partial` after the service restarted. A
+  start-up pass re-derived every finished experiment's status from all its
+  versions, old ones included, so a cell fixed by a rerun counted its failed
+  attempts again. That pass is gone; every status write goes through the one
+  rule above (the cells' shown versions). Upgrading recomputes the finished
+  experiments once with it (`store_migrations`).
+- Dashboard lists (project page, overview): a row's second line is its
+  counts only, each in its own state's colour (succeeded green, failed red,
+  running blue, killed and queued neutral) instead of the whole phrase in the
+  experiment's colour; the description moved to the row's hover (the preview
+  and the experiment page still show it). The sidebar's view items no longer
+  carry tags.
+- Dashboard, saved view comparing experiments: a view pivoted by something
+  each experiment owns alone (e.g. `pivot: {axis: cell}`) no longer comes up
+  empty with "These experiments share no columns here"; a column only counts
+  as missing for an experiment that has values under the same pivot value.
+- Freshness is said only when something is wrong. A live experiment is
+  `stale` (in `runq ps --json`, `runq show --json` and the API) when its target
+  is unreachable, the target's last sync attempt failed, or nothing was read
+  for two sync periods (10 min; reads a few minutes old are the normal SSH
+  rhythm). It used to turn stale after 90 seconds, which on a cluster target
+  was nearly always. Only then does the dashboard show the strip, the
+  overview's "Needs you" entry and a named target in the status bar, and hide
+  the Running mark; otherwise no freshness text appears (the status bar's
+  hover gives each target's last read and check).
 - Waiting is its own command: `runq wait <ex…|tk…> [--until 'tk….step>=N'] [--max 30m]`
   blocks until a condition on a version's step or status holds, a watched
   version fails or is killed, everything finishes, or the max passes, then

@@ -31,7 +31,7 @@ func (s *Store) Migrate() error {
 	if err := s.archiveLegacyMetrics(ctx); err != nil {
 		return err
 	}
-	return s.reclassifyDoneJobs(ctx)
+	return s.recomputeSettledJobs(ctx)
 }
 
 // archiveLegacyMetrics preserves raw metric points created by releases before
@@ -75,41 +75,99 @@ func tableExists(ctx context.Context, db *sql.DB, name string) (bool, error) {
 	return exists == 1, err
 }
 
-// reclassifyDoneJobs is the one-shot data migration for the terminal job
-// status split (done → done/failed/partial/killed). Older versions
-// collapsed every fully-terminal job into "done"; recompute the terminal
-// status from each job's task outcomes using the same rules as
-// TerminalJobStatus. Idempotent: after the first pass only all-success
-// jobs still carry "done", and recomputing those yields "done" again.
-// Guards: jobs with zero tasks keep "done" (nothing to aggregate), and
-// jobs with ANY task outside the known-terminal vocabulary
-// (success/failed/killed) are left untouched — that covers live states
-// (pending/running) AND unknown/legacy statuses alike. A blocklist here
-// would silently misclassify anything it didn't anticipate as
-// failed/partial; only rows whose every task is positively terminal are
-// safe to recompute (the live aggregator owns the rest).
-func (s *Store) reclassifyDoneJobs(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `
-		UPDATE jobs SET status = (
-			SELECT CASE
-				WHEN SUM(t.status = 'success') = COUNT(*) THEN 'done'
-				WHEN SUM(t.status = 'success') = 0 AND SUM(t.status = 'killed') = COUNT(*) THEN 'killed'
-				WHEN SUM(t.status = 'success') = 0 THEN 'failed'
-				ELSE 'partial'
-			END
-			FROM tasks t WHERE t.job_id = jobs.id
-		)
-		WHERE status = 'done'
-		  AND EXISTS (SELECT 1 FROM tasks t WHERE t.job_id = jobs.id)
-		  AND NOT EXISTS (
-			SELECT 1 FROM tasks t
-			WHERE t.job_id = jobs.id
-			  AND t.status NOT IN ('success', 'failed', 'killed')
-		  )`)
-	if err != nil {
-		return fmt.Errorf("reclassify done jobs: %w", err)
+// settledStatusMigration names the one-time recompute of settled jobs
+// (store_migrations): bump it when the terminal rule changes again.
+const settledStatusMigration = "settled-status-shown-versions-v1"
+
+// recomputeSettledJobs re-derives, once, the status of every settled job
+// with the rule live updates use (refreshJobTx: each cell's shown version —
+// pinned, else the latest — and TerminalJobStatus). It replaces the old
+// reclassifyDoneJobs, which ran at every start and counted every version
+// of a job, history included: a rerun that fixed a failure left the job
+// "partial" again after the next restart.
+//
+// Only settled jobs are touched, and only to another settled status: a job
+// whose versions would make it live again, has no tasks, or holds a task
+// status outside the known vocabulary keeps what it has (the live
+// aggregator owns those). Runs once per database (store_migrations).
+func (s *Store) recomputeSettledJobs(ctx context.Context) error {
+	var done int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM store_migrations WHERE name = ?`, settledStatusMigration).Scan(&done); err != nil {
+		return fmt.Errorf("read store_migrations: %w", err)
 	}
-	return nil
+	if done > 0 {
+		return nil
+	}
+	if _, err := s.RecomputeSettledJobs(ctx); err != nil {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO store_migrations (name, applied_at) VALUES (?, strftime('%s','now'))`, settledStatusMigration)
+	return err
+}
+
+// SettledChange is one settled job whose status a recompute changed.
+type SettledChange struct {
+	JobID, Name, Project, From, To string
+}
+
+// RecomputeSettledJobs applies the live rule to every settled job (see
+// recomputeSettledJobs) and returns what changed.
+func (s *Store) RecomputeSettledJobs(ctx context.Context) ([]SettledChange, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, COALESCE(note, ''), project_name, status FROM jobs WHERE status IN `+TerminalJobStatusesSQL()+` ORDER BY created_at`)
+	if err != nil {
+		return nil, fmt.Errorf("list settled jobs: %w", err)
+	}
+	type settled struct{ id, name, project, status string }
+	var jobs []settled
+	for rows.Next() {
+		var j settled
+		if err := rows.Scan(&j.id, &j.name, &j.project, &j.status); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		jobs = append(jobs, j)
+	}
+	rows.Close()
+	var changes []SettledChange
+	for _, j := range jobs {
+		// A row this code cannot read keeps its status: an upgrade must
+		// never stop the service over one old job.
+		status, err := s.recomputeSettledJob(ctx, j.id)
+		if err != nil {
+			continue
+		}
+		if status != "" && status != j.status {
+			changes = append(changes, SettledChange{JobID: j.id, Name: j.name, Project: j.project, From: j.status, To: status})
+		}
+	}
+	return changes, nil
+}
+
+// recomputeSettledJob refreshes one settled job in a transaction and keeps
+// the result only when it is settled too; "" = left as it was.
+func (s *Store) recomputeSettledJob(ctx context.Context, jobID string) (string, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	tasks, err := jobTasksTx(ctx, tx, jobID)
+	if err != nil {
+		return "", err
+	}
+	if len(tasks) == 0 {
+		return "", nil
+	}
+	for _, t := range tasks {
+		if !IsTerminalTaskStatus(t.Status) {
+			return "", nil
+		}
+	}
+	status, _, err := refreshJobTx(ctx, tx, jobID, false)
+	if err != nil || !IsTerminalJobStatus(status) {
+		return "", nil // unknown vocabulary or live again: not ours to settle
+	}
+	return status, tx.Commit()
 }
 
 // addMissingColumns is the home for "tables already existed in an older schema,

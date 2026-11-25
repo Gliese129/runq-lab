@@ -24,7 +24,7 @@
               <StatusDot :status="a.job.status" kind="job" :size="8" />
               <router-link class="att-text" :to="jobRoute(a.job)">
                 <div class="t1">{{ a.job.name || a.job.id.slice(0, 8) }} <span class="faint">· {{ a.job.project }}</span></div>
-                <div class="t2" :style="{ color: phrase(a.job)?.css }">{{ phrase(a.job)?.text }}<span class="faint"> · {{ relativeTime(a.job.finished_at ?? 0) }}</span></div>
+                <div class="t2"><StatusPhraseText :phrase="phrase(a.job)" /><span class="faint"> · {{ relativeTime(a.job.finished_at ?? 0) }}</span></div>
               </router-link>
               <router-link class="act" :to="jobRoute(a.job)">{{ t('ov.see_why') }}</router-link>
               <button type="button" class="dismiss" :title="t('ov.dismiss')" :aria-label="t('ov.dismiss')" @click="markSeen(a.job.id, a.job.finished_at)">
@@ -65,11 +65,11 @@
           >
             <div class="run-head">
               <span class="t1">{{ j.name || j.id.slice(0, 8) }} <span class="faint">· {{ j.project }}</span></span>
-              <span v-if="isFrozen(j)" class="faint small" :title="t('fresh.stale_hint')">◷ {{ t('fresh.stopped_at', { time: relativeTime(j.refreshed_at ?? 0) }) }}</span>
+              <span v-if="isStale(j)" class="faint small" :title="t('fresh.stale_hint')">◷ {{ t('fresh.stopped_at', { time: relativeTime(j.refreshed_at ?? 0) }) }}</span>
               <span v-else class="faint small">{{ t('ov.submitted', { time: relativeTime(j.created_at) }) }}</span>
             </div>
             <CellBlocks :counts="j.tasks" class="blocks" />
-            <div class="t2" :style="{ color: phrase(j)?.css }">{{ phrase(j)?.text }}</div>
+            <div class="t2"><StatusPhraseText :phrase="phrase(j)" /></div>
           </router-link>
         </section>
       </div>
@@ -155,9 +155,10 @@ import StatusDot from '@/components/StatusDot.vue'
 import CellBlocks from '@/components/CellBlocks.vue'
 import ChibiMascot from '@/components/ChibiMascot.vue'
 import { blockStyle as grammarBlock, statusStyle } from '@/components/statusGrammar'
-import { isFrozen } from '@/utils/freshness'
+import { isStale } from '@/utils/freshness'
 import { relativeTime } from '@/utils/relativeTime'
 import { statusPhrase } from '@/utils/statusPhrase'
+import StatusPhraseText from '@/components/StatusPhraseText.vue'
 import { buildOverview, type Attention } from '@/utils/overviewModel'
 import type { DraftView, JobSummary } from '@/types/api'
 import { SPLIT_MIN_WIDTH } from './jobListView'

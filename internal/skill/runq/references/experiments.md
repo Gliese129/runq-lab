@@ -25,7 +25,9 @@ whether a run is a new experiment, a new cell or a new version.
   shows one version — the researcher's pick, else the latest, whatever its
   status — and status, counts, results and views follow that one (a rerun that
   fails hides an earlier success until the researcher pins it; say so when you
-  report). Address it as
+  report). A settled experiment is `done` when its shown versions succeeded or
+  were killed (at least one success), `killed` when all were killed, `failed`
+  with no success, `partial` with successes and real failures. Address it as
   `ex…/<cell>` (or `ex…/<cell>@v2`).
 - **submission** = one `runq submit dr…`: the first creates the experiment, each
   `--into` adds versions. It carries its own target (`-t`, default: where the

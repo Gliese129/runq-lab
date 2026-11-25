@@ -57,7 +57,7 @@ func TestRefreshJobStatusTerminalSplit(t *testing.T) {
 		{"all failed → failed", []string{"failed", "failed"}, "failed"},
 		{"failed+killed mix → failed", []string{"failed", "killed"}, "failed"},
 		{"success+failed → partial", []string{"success", "failed"}, "partial"},
-		{"success+killed → partial", []string{"success", "killed"}, "partial"},
+		{"success+killed → done (a person stopped one)", []string{"success", "killed"}, "done"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

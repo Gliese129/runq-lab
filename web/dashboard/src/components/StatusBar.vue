@@ -10,10 +10,10 @@
     :class="{ 'status-bar--warn': !conn.connected.value }"
   >
     <template v-if="health">
-      <!-- Targets: quiet when fine (hover for each one's last check); a
-           target that is unreachable or whose experiments are out of date
-           is named. For state that is only getting old this line is the
-           whole notice; the pages change only once it is frozen. -->
+      <!-- Targets: quiet when fine — no times on the page; hover for each
+           one's last read and last check. Only a target in trouble (it is
+           unreachable, or the backend calls its experiments stale) is
+           named. -->
       <span v-if="health.targets.length > 0 && !targetIssues.length" class="seg" :title="targetChecks">
         {{ t('statusbar.targets_n', { n: health.targets.length }) }}
       </span>
@@ -44,7 +44,7 @@ import { useConnection } from '@/composables/useConnection'
 import { useHealthQuery } from '@/queries/useHealthQuery'
 import { formatDuration, relativeTime } from '@/utils/relativeTime'
 import { useJobsListQuery } from '@/queries/useJobQueries'
-import { agingTargets } from '@/utils/freshness'
+import { lastReads, staleTargets } from '@/utils/freshness'
 
 const { t } = useI18n()
 const conn = useConnection()
@@ -56,7 +56,7 @@ const health = computed(() => healthQuery.data.value ?? null)
 
 const jobsQuery = useJobsListQuery()
 const targetIssues = computed(() => {
-  const stale = agingTargets(jobsQuery.data.value ?? [])
+  const stale = staleTargets(jobsQuery.data.value ?? [])
   const out: { name: string; text: string }[] = []
   for (const tg of health.value?.targets ?? []) {
     if (!tg.reachable) out.push({ name: tg.name, text: t('statusbar.target_unreachable', { name: tg.name }) })
@@ -64,8 +64,14 @@ const targetIssues = computed(() => {
   }
   return out
 })
-const targetChecks = computed(() => (health.value?.targets ?? [])
-  .map((tg) => `${tg.name} · ${tg.last_checked ? relativeTime(tg.last_checked) : '—'}`).join('\n'))
+const targetChecks = computed(() => {
+  const reads = lastReads(jobsQuery.data.value ?? [])
+  return (health.value?.targets ?? []).map((tg) => t('statusbar.target_hover', {
+    name: tg.name,
+    read: reads.has(tg.name) ? relativeTime(reads.get(tg.name)!) : '—',
+    checked: tg.last_checked ? relativeTime(tg.last_checked) : '—',
+  })).join('\n')
+})
 
 // While the daemon is away every number on the page is old: stop all
 // "alive" motion at once (assets/main.css .runq-offline).

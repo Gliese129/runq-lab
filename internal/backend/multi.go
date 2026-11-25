@@ -851,17 +851,17 @@ func (m *MultiBackend) renderJobRows(ctx context.Context, jobs []store.JobRow) (
 		byJob[tasks[i].JobID] = append(byJob[tasks[i].JobID], tasks[i])
 	}
 	out := make([]JobSummary, 0, len(jobs))
-	lost := map[string]bool{}
+	trouble := map[string]bool{}
 	for i := range jobs {
 		summary := BuildJobSummary(jobs[i], byJob[jobs[i].ID])
 		if !store.IsTerminalJobStatus(summary.Status) {
-			gone, seen := lost[summary.Target]
+			bad, seen := trouble[summary.Target]
 			if !seen {
-				gone = m.targetLost(summary.Target)
-				lost[summary.Target] = gone
+				bad = m.targetTrouble(ctx, summary.Target)
+				trouble[summary.Target] = bad
 			}
-			if gone {
-				summary.Stale, summary.Frozen = true, true
+			if bad {
+				summary.Stale = true
 			}
 		}
 		out = append(out, summary)
@@ -869,21 +869,30 @@ func (m *MultiBackend) renderJobRows(ctx context.Context, jobs []store.JobRow) (
 	return out, nil
 }
 
-// targetLost reports that the target's most recent contact failed — its
-// live jobs are frozen at once, whatever the age of the last read. A lane
-// that has had no contact yet (just started) or has no contact record
-// (local) is not lost; age decides for it.
-func (m *MultiBackend) targetLost(name string) bool {
+// targetTrouble reports that runq cannot read a target as it should: its
+// most recent contact failed, or its lane's last sync attempt failed (or
+// nothing synced for the lane's hard TTL). Its live jobs are stale at once,
+// whatever the age of their last read. A lane that has had no contact yet
+// (just started) or keeps no such record (local) is not in trouble; the age
+// of the read decides for it (readTooOld).
+func (m *MultiBackend) targetTrouble(ctx context.Context, name string) bool {
 	be, ok := m.get(name)
 	if !ok {
 		return false
 	}
-	h, ok := be.(interface{ TargetHealth() TargetHealth })
-	if !ok {
-		return false
+	if h, ok := be.(interface{ TargetHealth() TargetHealth }); ok {
+		if th := h.TargetHealth(); th.LastChecked != 0 && !th.Reachable {
+			return true
+		}
 	}
-	th := h.TargetHealth()
-	return th.LastChecked != 0 && !th.Reachable
+	if sy, ok := be.(interface {
+		SyncInfo(context.Context) (int64, bool)
+	}); ok {
+		if _, bad := sy.SyncInfo(ctx); bad {
+			return true
+		}
+	}
+	return false
 }
 
 // ListJobs renders the durable store, not the current lane registry. A target
@@ -1015,9 +1024,6 @@ func (m *MultiBackend) GetJob(ctx context.Context, jobID string) (*JobDetail, er
 		if view.Stale {
 			detail.Job.Stale = true
 		}
-		if view.Frozen {
-			detail.Job.Stale, detail.Job.Frozen = true, true
-		}
 	}
 	attachStoredMetrics(ctx, m.store, jobID, detail.Tasks)
 	attachTaskLinks(ctx, m.store, detail.Tasks)
@@ -1130,26 +1136,25 @@ func (m *MultiBackend) storedTaskView(ctx context.Context, row store.TaskRow) Ta
 	view := buildTaskView(row, false)
 	applyTaskDetail(&view, row)
 	view.Target = row.Target
-	// The lane's own verdict (its last sync failed, or nothing synced for
-	// its hard TTL) and a lane that is gone both mean frozen.
-	lost := true
+	// A lane in trouble (contact or last sync failed) and a lane that is
+	// gone both mean stale; otherwise the age of the job's last read decides.
+	trouble := true
 	if lane, err := m.resolveTask(ctx, row.ID); err == nil {
 		caps := lane.Capabilities()
 		view.Capabilities = &caps
-		lost = m.targetLost(row.Target)
+		trouble = m.targetTrouble(ctx, row.Target)
 		if sy, ok := lane.(interface {
 			SyncInfo(context.Context) (int64, bool)
 		}); ok {
-			if _, laneStale := sy.SyncInfo(ctx); laneStale {
-				lost = true
+			if _, bad := sy.SyncInfo(ctx); bad {
+				trouble = true
 			}
 		}
 	}
 	if j, err := m.store.GetJob(ctx, row.JobID); err == nil && j != nil {
 		summary := BuildJobSummary(*j, nil)
 		view.RefreshedAt = summary.RefreshedAt
-		view.Frozen = !store.IsTerminalJobStatus(j.Status) && (lost || summary.Frozen)
-		view.Stale = view.Frozen || summary.Stale
+		view.Stale = !store.IsTerminalJobStatus(j.Status) && (trouble || summary.Stale)
 	}
 	return view
 }

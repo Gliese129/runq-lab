@@ -1,5 +1,5 @@
 import type { DraftView, JobSummary } from '@/types/api'
-import { frozenTargets, isFrozen } from './freshness'
+import { isStale, staleTargets } from './freshness'
 
 // The overview answers "what needs me, what is running" across projects;
 // browsing a study's experiments is the project page's job. Pure, so the
@@ -44,7 +44,7 @@ export function buildOverview(jobs: readonly JobSummary[], drafts: readonly Draf
   // a target gone quiet first (it puts every state below in doubt), then
   // failures newest first, then drafts to review
   const attention: Attention[] = []
-  for (const [target, since] of frozenTargets(jobs)) attention.push({ kind: 'stale', target, since })
+  for (const [target, since] of staleTargets(jobs)) attention.push({ kind: 'stale', target, since })
   const failed: Attention[] = []
   for (const j of jobs) {
     const at = j.finished_at ?? 0
@@ -58,7 +58,7 @@ export function buildOverview(jobs: readonly JobSummary[], drafts: readonly Draf
   for (const [project, ds] of byProject) attention.push({ kind: 'drafts', project, drafts: ds })
 
   const running = jobs.filter((j) => LIVE.has(j.status))
-    .sort((a, b) => Number(isFrozen(a)) - Number(isFrozen(b)) || b.created_at - a.created_at)
+    .sort((a, b) => Number(isStale(a)) - Number(isStale(b)) || b.created_at - a.created_at)
 
   const tiles = new Map<string, ProjectTile>()
   const tile = (name: string) => {

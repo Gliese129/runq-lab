@@ -63,7 +63,7 @@ import { useSnackbar } from '@/composables/useSnackbar'
 import CellStrip from '@/components/CellStrip.vue'
 import TagChips from '@/components/TagChips.vue'
 import StaleStrip from '@/components/StaleStrip.vue'
-import { isFrozen } from '@/utils/freshness'
+import { isStale } from '@/utils/freshness'
 import { statusStyle } from '@/components/statusGrammar'
 import { relativeTime } from '@/utils/relativeTime'
 import { activityMarker } from '@/utils/jobCells'
@@ -117,7 +117,7 @@ async function copyId() {
 // "killed" into "failed": here killed is counted apart, in its neutral
 // colour — a person stopped those cells, nothing broke.
 const counts = computed(() => props.detail.job.tasks)
-const stale = computed(() => (isFrozen(props.detail.job)
+const stale = computed(() => (isStale(props.detail.job)
   ? new Map([[props.detail.job.target, props.detail.job.refreshed_at ?? 0]])
   : new Map<string, number>()))
 const countParts = computed(() => {
@@ -141,7 +141,7 @@ const countParts = computed(() => {
 // One activity marker: running beats queued; nothing when every cell has
 // settled or only unknowns are left (unknown is in the counts, amber).
 const marker = computed(() => {
-  if (isFrozen(props.detail.job)) return null
+  if (isStale(props.detail.job)) return null
   const key = activityMarker(counts.value)
   return key ? { key, text: key === 'running' ? t('status.task.running') : t('job.marker_queued') } : null
 })

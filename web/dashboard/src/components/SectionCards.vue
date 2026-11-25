@@ -1,12 +1,13 @@
 <template>
   <!-- A project at a glance: one card per section (a study) with a block
        per experiment, what needs a look, its drafts and its views. A card
-       opens the section; a view chip opens the view. -->
+       opens the section; a view chip opens the view; +N opens the Views tab. -->
   <div class="section-cards" :class="{ single }">
     <div
       v-for="c in cards" :key="c.key" class="card" :class="{ quiet: !c.section }"
       role="button" tabindex="0"
-      @click="c.section && emit('pick', c.section)" @keydown.enter="c.section && emit('pick', c.section)"
+      @click="c.section ? emit('pick', c.section) : emit('openViews', '_project')"
+      @keydown.enter="c.section ? emit('pick', c.section) : emit('openViews', '_project')"
     >
       <div class="name">{{ c.label }}</div>
       <div v-if="c.section" class="blocks" :aria-label="c.summary">
@@ -20,7 +21,12 @@
           :to="{ name: 'view', params: { project: v.project, name: v.name } }"
           draggable="true" @click.stop @dragstart="emit('drag', v.name, $event)" @dragend="emit('dragend')"
         ><v-icon size="12" aria-hidden="true">mdi-table-eye</v-icon>{{ v.title || v.name }}</router-link>
-        <span v-if="c.views.length > MAX_CHIPS" class="chip more">+{{ c.views.length - MAX_CHIPS }}</span>
+        <button
+          v-if="c.views.length > MAX_CHIPS"
+          type="button"
+          class="chip more"
+          @click.stop="emit('openViews', c.section || '_project')"
+        >+{{ c.views.length - MAX_CHIPS }}</button>
       </div>
     </div>
   </div>
@@ -45,7 +51,7 @@ const props = defineProps<{
   /** a filter is on: cards it leaves empty are left out */
   hideEmpty?: boolean
 }>()
-const emit = defineEmits<{ pick: [section: string]; drag: [name: string, e: DragEvent]; dragend: [] }>()
+const emit = defineEmits<{ pick: [section: string]; openViews: [section: string]; drag: [name: string, e: DragEvent]; dragend: [] }>()
 const { t } = useI18n()
 
 const NEEDS_LOOK = new Set(['failed', 'partial'])
@@ -88,8 +94,7 @@ const cards = computed(() => {
 }
 .card:hover { border-color: rgb(var(--v-theme-on-surface), 0.3); }
 .card:focus-visible { outline: 2px solid rgb(var(--v-theme-primary)); outline-offset: -2px; }
-.card.quiet { cursor: default; background: transparent; }
-.card.quiet:hover { border-color: rgb(var(--v-theme-outline-variant)); }
+.card.quiet { background: transparent; }
 .name { font-size: var(--fs-heading); font-weight: 500; }
 .blocks { display: flex; flex-wrap: wrap; gap: 3px; margin: 10px 0 6px; }
 .blocks > span { width: 14px; height: 7px; border-radius: 2px; box-sizing: border-box; }
@@ -99,9 +104,9 @@ const cards = computed(() => {
 .chip {
   display: inline-flex; align-items: center; gap: 4px; max-width: 100%; font-size: var(--fs-micro); padding: 1px 8px;
   border-radius: var(--radius-sm); text-decoration: none; color: rgb(var(--v-theme-on-surface-variant));
-  border: var(--border-hairline) solid rgb(var(--v-theme-outline-variant));
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  border: var(--border-hairline) solid rgb(var(--v-theme-outline-variant)); background: none;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer;
 }
 .chip:hover { color: rgb(var(--v-theme-on-surface)); border-color: rgb(var(--v-theme-on-surface), 0.3); }
-.chip.more { cursor: default; }
+.chip.more { color: rgb(var(--v-theme-primary)); border-color: rgb(var(--v-theme-primary), 0.35); }
 </style>
