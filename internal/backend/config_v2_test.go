@@ -103,7 +103,7 @@ func TestV2StateReadsSurviveRemovedTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(detail.Tasks) != 1 || view.Status != "running" || view.Target != "hpc" || !view.Stale || !view.Frozen || !detail.Job.Frozen || view.Command != "true" || view.Metrics["loss"] != 0.4 {
+	if len(detail.Tasks) != 1 || view.Status != "running" || view.Target != "hpc" || !view.Stale || !detail.Job.Stale || view.Command != "true" || view.Metrics["loss"] != 0.4 {
 		t.Fatalf("lost snapshot: %+v", view)
 	}
 	if _, err := m.ListJobs(ctx, ""); err != nil {

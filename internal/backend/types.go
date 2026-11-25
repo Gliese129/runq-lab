@@ -35,12 +35,11 @@ type PreviewResult struct {
 }
 
 type JobSummary struct {
-	// Freshness of a live job's state, in two steps (see freshness): Stale
-	// — the last read is getting old, worth one quiet line; Frozen — runq
-	// can no longer vouch for the state (nothing read for ten minutes, or
-	// the target's last contact failed). Frozen implies Stale.
+	// Stale: something is wrong with how runq reads this live job's state —
+	// its target is unreachable, the last sync attempt failed, or nothing
+	// was read for two sync periods. Reads a few minutes old are the normal
+	// rhythm and are not stale. Settled jobs are never stale.
 	Stale   bool   `json:"stale"`
-	Frozen  bool   `json:"frozen,omitempty"`
 	ID      string `json:"id"`
 	Project string `json:"project"`
 	Name    string `json:"name"`
@@ -124,8 +123,7 @@ type TaskView struct {
 	Target       string        `json:"target"`
 	Capabilities *Capabilities `json:"capabilities,omitempty"`
 	RefreshedAt  *int64        `json:"refreshed_at,omitempty"`
-	Stale        bool          `json:"stale"`
-	Frozen       bool          `json:"frozen,omitempty"` // see JobSummary
+	Stale        bool          `json:"stale"` // see JobSummary
 
 	ID       string `json:"id"`
 	RunName  string `json:"run_name,omitempty"`

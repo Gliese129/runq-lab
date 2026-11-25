@@ -35,6 +35,25 @@ describe('intersectColumns', () => {
     expect(withEmpty.result.columns).toHaveLength(2)
     expect(intersectColumns(r, ['jbA']).result).toBe(r)
   })
+  it('keeps pivot columns that belong to one job each (pivot by cell)', () => {
+    // f-round-gap: Gap pivoted by cell; C1/C2 come from one experiment, F1 and F2 from two others
+    const byCell: ViewResult = {
+      ...r, charts: [], row_keys: ['update'],
+      sources: [source('exC', [0, 1]), source('exF1', [2]), source('exF2', [3])],
+      columns: [{ name: 'Gap', group: 'C1' }, { name: 'Gap', group: 'C2' }, { name: 'Gap', group: 'F1' }, { name: 'Gap', group: 'F2 natural' }],
+      rows: [{ key: { update: 30 }, cells: [cell(0.1, 'exC'), cell(0.2, 'exC'), cell(0.3, 'exF1'), cell(0.4, 'exF2')], updated_at: 0, empty: false }],
+    }
+    const { result, dropped } = intersectColumns(byCell, ['exC', 'exF1', 'exF2'])
+    expect(result.columns.map((c) => c.group)).toEqual(['C1', 'C2', 'F1', 'F2 natural'])
+    expect(dropped).toEqual([])
+    // a shared pivot value one job has no value in is still dropped
+    const shared: ViewResult = {
+      ...byCell, sources: [source('a', [0, 1]), source('b', [0])],
+      columns: [{ name: 'Acc', group: 'k=1' }, { name: 'J', group: 'k=1' }],
+      rows: [{ key: { update: 30 }, cells: [cell(0.1, 'a'), cell(0.2, 'a')], updated_at: 0, empty: false }],
+    }
+    expect(intersectColumns(shared, ['a', 'b']).dropped).toEqual(['J'])
+  })
   it('keeps the table when none of the chosen jobs has data yet', () => {
     // matrix-math-dev40: an expect grid over two jobs that only recorded training
     const grid: ViewResult = {

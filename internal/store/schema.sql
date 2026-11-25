@@ -308,3 +308,9 @@ CREATE TABLE IF NOT EXISTS job_usage (
  bytes INTEGER NOT NULL, files INTEGER NOT NULL, task_count INTEGER NOT NULL,
  measured_at INTEGER NOT NULL
 );
+
+-- One-time data migrations that have run on this database (Migrate).
+CREATE TABLE IF NOT EXISTS store_migrations (
+    name       TEXT PRIMARY KEY,
+    applied_at INTEGER NOT NULL
+);

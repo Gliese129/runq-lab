@@ -102,31 +102,6 @@ func (s *Store) InsertJobWithTasks(ctx context.Context, job *JobRow, tasks []Tas
 	return nil
 }
 
-// UpdateJobStatus updates a job's status.
-// Automatically sets finished_at when transitioning to any terminal status.
-func (s *Store) UpdateJobStatus(ctx context.Context, jobID string, status string) error {
-	var query string
-	var args []any
-
-	if IsTerminalJobStatus(status) {
-		query = "UPDATE jobs SET status = ?, finished_at = ? WHERE id = ?"
-		args = []any{status, time.Now().Unix(), jobID}
-	} else {
-		query = "UPDATE jobs SET status = ? WHERE id = ?"
-		args = []any{status, jobID}
-	}
-
-	result, err := s.db.ExecContext(ctx, query, args...)
-	if err != nil {
-		return err
-	}
-	n, _ := result.RowsAffected()
-	if n == 0 {
-		return fmt.Errorf("job %q not found", jobID)
-	}
-	return nil
-}
-
 // GetJob returns a single job by ID. Returns (nil, nil) if not found.
 func (s *Store) GetJob(ctx context.Context, jobID string) (*JobRow, error) {
 	query := fmt.Sprintf("SELECT %s FROM jobs WHERE id = ?", allJobColumns)
@@ -340,16 +315,22 @@ func statusInSQL(statuses []string) string {
 	return "(" + strings.Join(quoted, ",") + ")"
 }
 
-// TerminalJobStatus derives the terminal job status from task outcome
-// counts. Callers must have established that every task is terminal
-// (success+failed+killed == total). The zero-task edge resolves to "done"
-// (vacuously complete — mirrors the old aggregator's behavior).
+// TerminalJobStatus is a settled job's status from its cells' shown
+// versions (callers have established that every one is terminal):
+//
+//	every shown version succeeded, or some succeeded and the rest were
+//	killed                         → done (a killed cell is a person's
+//	                                 decision, not a fault)
+//	every one killed               → killed
+//	no success, some failed        → failed
+//	successes and real failures    → partial
+//
+// The zero-task edge resolves to "done" (vacuously complete).
 func TerminalJobStatus(success, failed, killed int) string {
-	total := success + failed + killed
 	switch {
-	case success == total:
+	case failed == 0 && (success > 0 || killed == 0):
 		return "done"
-	case success == 0 && killed == total:
+	case failed == 0:
 		return "killed"
 	case success == 0:
 		return "failed"

@@ -67,39 +67,46 @@
           </template>
         </v-tooltip>
 
-        <!-- One flat list: a project is a code base with one environment;
-             its jobs are organized by sections on the project page. -->
+        <!-- Active project expands its sections & views inline so switching
+             studies or views is one click from anywhere in the project. -->
         <template v-if="!collapsed">
-          <v-list-item
-            v-for="proj in projects.visible"
-            :key="proj.name"
-            :to="{ name: 'project', params: { project: proj.name } }"
-            :active="projects.selected === proj.name"
-            :aria-label="proj.name"
-            density="compact"
-            rounded="lg"
-            class="mb-1 project-row"
-            color="primary"
-            @click="projects.select(proj.name)"
-          >
-            <template #prepend>
-              <div class="status-dot mr-2" :style="{ background: projectColor(proj.name) }" />
-            </template>
-            <v-list-item-title class="text-body-2" :title="proj.name">{{ middleEllipsis(proj.name, 22) }}</v-list-item-title>
-            <template #append>
-              <span class="proj-tail">
-                <span
-                  v-if="projectActivity.get(proj.name)" class="proj-marker" :class="projectActivity.get(proj.name)"
-                  :title="projectActivity.get(proj.name) === 'running' ? t('status.task.running') : t('job.marker_queued')"
-                />
-                <span
-                  v-if="projectDrafts.get(proj.name)" class="proj-drafts"
-                  :title="t('drafts.open', { n: projectDrafts.get(proj.name) })"
-                >{{ projectDrafts.get(proj.name) }}</span>
-                <span class="text-caption text-on-surface-variant">{{ proj.job_count }}</span>
-              </span>
-            </template>
-          </v-list-item>
+          <div v-for="proj in projects.visible" :key="proj.name">
+            <v-list-item
+              :to="{ name: 'project', params: { project: proj.name } }"
+              :active="activeProject === proj.name && route.name === 'project' && route.query.tab !== 'views' && !route.query.section"
+              :aria-label="proj.name"
+              density="compact"
+              rounded="lg"
+              class="mb-1 project-row"
+              :class="{ 'project-row--open': activeProject === proj.name }"
+              color="primary"
+              @click="projects.select(proj.name)"
+            >
+              <template #prepend>
+                <div class="status-dot mr-2" :style="{ background: projectColor(proj.name) }" />
+              </template>
+              <v-list-item-title class="text-body-2" :title="proj.name">{{ middleEllipsis(proj.name, 22) }}</v-list-item-title>
+              <template #append>
+                <span class="proj-tail">
+                  <span
+                    v-if="projectActivity.get(proj.name)" class="proj-marker" :class="projectActivity.get(proj.name)"
+                    :title="projectActivity.get(proj.name) === 'running' ? t('status.task.running') : t('job.marker_queued')"
+                  />
+                  <span
+                    v-if="projectDrafts.get(proj.name)" class="proj-drafts"
+                    :title="t('drafts.open', { n: projectDrafts.get(proj.name) })"
+                  >{{ projectDrafts.get(proj.name) }}</span>
+                  <span class="text-caption text-on-surface-variant">{{ proj.job_count }}</span>
+                </span>
+              </template>
+            </v-list-item>
+
+            <ProjectSidebarTree
+              v-if="activeProject === proj.name"
+              :project="proj.name"
+              :job-count="proj.job_count"
+            />
+          </div>
         </template>
 
         <!-- Collapsed rail: just the dots. -->
@@ -108,7 +115,7 @@
             v-for="proj in projects.visible"
             :key="proj.name"
             :to="{ name: 'project', params: { project: proj.name } }"
-            :active="projects.selected === proj.name"
+            :active="activeProject === proj.name"
             :aria-label="proj.name"
             density="compact"
             rounded="lg"
@@ -214,11 +221,22 @@
         v-if="breadcrumbs.length > 0"
         :items="breadcrumbs"
         density="compact"
-        class="text-body-2 pa-0 ml-2"
+        class="text-body-2 pa-0 ml-2 text-truncate"
       >
         <template #divider><v-icon size="12">mdi-chevron-right</v-icon></template>
       </v-breadcrumbs>
       <v-spacer />
+      <button
+        type="button"
+        class="jump-trigger mr-2"
+        :title="t('keys.jump')"
+        :aria-label="t('keys.jump')"
+        @click="keyboardLayer?.openJump()"
+      >
+        <v-icon size="14">mdi-magnify</v-icon>
+        <span class="jump-trigger-text">{{ t('keys.jump_short') }}</span>
+        <kbd class="jump-kbd">{{ jumpShortcut }}</kbd>
+      </button>
       <v-chip
         v-if="config.caps.gpu_map && gpuTotal > 0"
         size="small"
@@ -260,7 +278,7 @@
          daemon identity. The one place that always answers "can I trust
          what this page shows right now". -->
     <StatusBar />
-    <KeyboardLayer />
+    <KeyboardLayer ref="keyboardLayer" />
   </v-app>
 </template>
 
@@ -276,17 +294,20 @@ import { useProjectStore } from '@/stores/projects'
 import { useConnection } from '@/composables/useConnection'
 import { navRoomWanted } from '@/composables/useNavRoom'
 import { useProjectColors } from '@/composables/useProjectColors'
+import { useSidebarState } from '@/composables/useSidebarState'
 import { middleEllipsis } from '@/utils/middleEllipsis'
 import { useGpuQuery } from '@/queries/useGpuQuery'
 import { qk } from '@/queries/keys'
 import { useJobDetailQuery, useJobsListQuery } from '@/queries/useJobQueries'
 import { useDraftsQuery } from '@/queries/useDraftQueries'
+import { useViewsQuery } from '@/queries/useViewQueries'
 import { activityMarker } from '@/utils/jobCells'
 import { installFailureWatch } from '@/composables/useFailureWatch'
 import type { TaskCountGroup } from '@/types/api'
 import RunqLogo from '@/components/RunqLogo.vue'
 import StatusBar from '@/components/StatusBar.vue'
 import KeyboardLayer from '@/components/KeyboardLayer.vue'
+import ProjectSidebarTree from '@/components/ProjectSidebarTree.vue'
 
 const { t } = useI18n()
 const route = useRoute()
@@ -303,11 +324,17 @@ const { freeCount: gpuFree, totalCount: gpuTotal } = useGpuQuery()
 const drawerOpen = ref(!mobile.value)
 // The navigation is a rail when the user collapsed it, or while a page with
 // a side panel asks for its room (useNavRoom). The toggle still works then:
-// it brings the full navigation back until the page stops asking.
-const userCollapsed = ref(localStorage.getItem('runq-sidebar-collapsed') === 'true')
+// one click brings the full navigation (and the project tree) back until the
+// page stops asking.
+const { collapsed: userCollapsed, toggleCollapse: toggleUserCollapse } = useSidebarState()
 const keepOpen = ref(false)
 const collapsed = computed(() => userCollapsed.value || (navRoomWanted.value && !keepOpen.value))
 watch(navRoomWanted, (wanted) => { if (!wanted) keepOpen.value = false })
+const keyboardLayer = ref<InstanceType<typeof KeyboardLayer> | null>(null)
+const jumpShortcut = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform) ? '⌘K' : 'Ctrl K'
+
+const activeProject = computed(() => String(route.params.project ?? ''))
+watch(activeProject, (p) => { if (p) projects.select(p) }, { immediate: true })
 
 // Temporary drawers must not cover the dashboard on first load or after an
 // iPad orientation change. Permanent desktop navigation remains open.
@@ -320,8 +347,7 @@ function toggleCollapse() {
     keepOpen.value = !keepOpen.value
     return
   }
-  userCollapsed.value = !userCollapsed.value
-  localStorage.setItem('runq-sidebar-collapsed', String(userCollapsed.value))
+  toggleUserCollapse()
 }
 
 function toggleTheme() {
@@ -377,16 +403,34 @@ const projectDrafts = computed(() => {
 })
 
 // Crumbs read names, not ids: the experiment's name and the version as
-// cell@vN. The detail query is the one the page already holds (same key).
+// cell@vN, or the view's title. Queries share keys with the active page.
 const crumbJob = useJobDetailQuery(() => String(route.params.jobId ?? ''))
+const crumbViews = useViewsQuery(() => activeProject.value)
 const breadcrumbs = computed(() => {
   const detail = crumbJob.data.value
   const task = route.params.taskId ? detail?.tasks.find((x) => x.id === route.params.taskId) : undefined
   const items: { title: string; to?: object; disabled?: boolean }[] = []
   if (route.params.project) {
+    const onProjectRoot = route.name === 'project' && route.query.tab !== 'views'
     items.push({
       title: String(route.params.project),
-      to: { name: 'project', params: { project: route.params.project } },
+      to: onProjectRoot ? undefined : { name: 'project', params: { project: route.params.project } },
+      disabled: onProjectRoot,
+    })
+  }
+  if (route.name === 'project' && route.query.tab === 'views') {
+    items.push({ title: t('project.tab_views'), disabled: true })
+  }
+  if (route.name === 'view' && route.params.name) {
+    items.push({
+      title: t('project.tab_views'),
+      to: { name: 'project', params: { project: route.params.project }, query: { tab: 'views' } },
+    })
+    const viewName = String(route.params.name)
+    const found = (crumbViews.data.value ?? []).find((v) => v.name === viewName)
+    items.push({
+      title: middleEllipsis(found?.title || viewName, 52),
+      disabled: true,
     })
   }
   if (route.params.jobId) {
@@ -431,6 +475,10 @@ onMounted(async () => {
 </script>
 
 <style scoped>
+.project-row--open :deep(.v-list-item-title) {
+  font-weight: 600;
+  color: rgb(var(--v-theme-on-surface));
+}
 .proj-tail { display: inline-flex; align-items: center; gap: 6px; }
 .proj-marker { width: 7px; height: 7px; border-radius: 50%; }
 .proj-marker.running { background: rgb(var(--v-theme-info)); }
@@ -439,6 +487,35 @@ onMounted(async () => {
   font-size: var(--fs-micro); line-height: 16px; min-width: 16px; padding: 0 4px; text-align: center;
   border-radius: 8px; border: var(--border-hairline) dashed rgb(var(--v-theme-on-surface-variant));
   color: rgb(var(--v-theme-on-surface-variant));
+}
+.jump-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px 0 9px;
+  border-radius: var(--radius);
+  border: var(--border-hairline) solid rgb(var(--v-theme-outline-variant));
+  background: rgb(var(--v-theme-surface));
+  color: rgb(var(--v-theme-on-surface-variant));
+  font-size: var(--fs-meta);
+  cursor: pointer;
+  transition: var(--transition);
+}
+.jump-trigger:hover {
+  color: rgb(var(--v-theme-on-surface));
+  border-color: rgb(var(--v-theme-on-surface), 0.35);
+}
+.jump-kbd {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: var(--radius-sm);
+  border: var(--border-hairline) solid rgb(var(--v-theme-outline-variant));
+  color: rgb(var(--v-theme-on-surface-variant));
+}
+@media (max-width: 600px) {
+  .jump-trigger-text, .jump-kbd { display: none; }
 }
 /* Theme / collapse toggles are real buttons; match the nav list-item look. */
 .nav-btn {

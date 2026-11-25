@@ -8,6 +8,15 @@
         <v-btn size="small" variant="text" :to="{ name: 'job-detail', params: { project: detail.job.project, jobId: detail.job.id } }">
           {{ t('preview.open') }}<v-icon end size="14">mdi-arrow-right</v-icon>
         </v-btn>
+        <button
+          type="button"
+          class="close-btn"
+          :title="t('preview.close')"
+          :aria-label="t('preview.close')"
+          @click="emit('close')"
+        >
+          <v-icon size="16">mdi-close</v-icon>
+        </button>
       </div>
       <div class="meta">
         <code>{{ detail.job.id.slice(0, 8) }}</code>
@@ -43,6 +52,7 @@ import StatusDot from './StatusDot.vue'
 import SegmentedProgress from './SegmentedProgress.vue'
 
 const props = defineProps<{ jobId: string }>()
+const emit = defineEmits<{ close: [] }>()
 const { t } = useI18n()
 const router = useRouter()
 const query = useJobDetailQuery(() => props.jobId)
@@ -58,14 +68,33 @@ function openTask(i: number) {
 
 <style scoped>
 .preview {
-  position: sticky; top: 16px;
-  max-height: calc(100vh - 140px); overflow: auto;
-  padding: 14px 16px; border-radius: 10px;
+  position: sticky;
+  top: 64px;
+  max-height: calc(100vh - 96px);
+  overflow: auto;
+  padding: 14px 16px;
+  border-radius: var(--radius-lg);
   background: rgb(var(--v-theme-surface));
-  border: 0.5px solid rgb(var(--v-theme-outline-variant), 0.6);
+  border: var(--border-hairline) solid rgb(var(--v-theme-outline-variant));
 }
 .title { font-size: var(--fs-heading); font-weight: 500; }
 .meta { display: flex; flex-wrap: wrap; gap: 6px; font-size: var(--fs-meta); color: rgb(var(--v-theme-on-surface-variant)); margin-top: 2px; }
 .meta code { font-family: var(--font-mono); background: none; padding: 0; }
 .desc { font-size: var(--fs-base); margin-top: 8px; color: rgb(var(--v-theme-on-surface)); }
+.close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  background: none;
+  border: none;
+  cursor: pointer;
+  color: rgb(var(--v-theme-on-surface-variant));
+}
+.close-btn:hover {
+  background: rgb(var(--v-theme-on-surface), 0.08);
+  color: rgb(var(--v-theme-on-surface));
+}
 </style>

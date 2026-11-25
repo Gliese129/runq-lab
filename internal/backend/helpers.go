@@ -25,24 +25,23 @@ import (
 	"github.com/gliese129/runq-lab/internal/workspace"
 )
 
-// Freshness thresholds — the one place that decides how old a live job's
-// state may be. Clients add no threshold of their own.
-const (
-	staleAfter  = 90 * time.Second // getting old: one quiet line
-	frozenAfter = 10 * time.Minute // runq can no longer vouch for it
-)
+// staleAfter: a live job's state is stale — runq can no longer vouch for
+// it — once two sync periods passed without a successful read. A lane
+// re-reads a target when its data is older than syncSoftTTL, so a read
+// minutes old is the normal rhythm, not news. The other two signs of
+// trouble (the target unreachable, its last sync attempt failed) are the
+// lane's to say (staleTargets). This is the one place that decides;
+// clients add no threshold of their own.
+const staleAfter = 2 * syncSoftTTL
 
-// freshness grades a live job's last read (unix seconds; nil = never read).
-// A settled job is never stale: nothing remote can change it.
-func freshness(live bool, refreshedAt *int64) (stale, frozen bool) {
+// readTooOld reports whether a live job's last read (unix seconds; nil =
+// never read) is older than staleAfter. A settled job is never stale:
+// nothing remote can change it.
+func readTooOld(live bool, refreshedAt *int64) bool {
 	if !live {
-		return false, false
+		return false
 	}
-	if refreshedAt == nil {
-		return true, true
-	}
-	age := time.Since(time.Unix(*refreshedAt, 0))
-	return age > staleAfter, age > frozenAfter
+	return refreshedAt == nil || time.Since(time.Unix(*refreshedAt, 0)) > staleAfter
 }
 
 // ---- builders: store rows → view types ----
@@ -87,11 +86,9 @@ func BuildJobSummary(job store.JobRow, tasks []store.TaskRow) JobSummary {
 		TargetSource string `json:"target_source"`
 	}
 	_ = json.Unmarshal([]byte(job.ConfigJSON), &cfg)
-	stale, frozen := freshness(!store.IsTerminalJobStatus(job.Status), refreshedAt)
 	return JobSummary{
 		TargetSource: cfg.TargetSource,
-		Stale:        stale,
-		Frozen:       frozen,
+		Stale:        readTooOld(!store.IsTerminalJobStatus(job.Status), refreshedAt),
 		ID:           job.ID,
 		Project:      job.ProjectName,
 		Name:         job.Name,

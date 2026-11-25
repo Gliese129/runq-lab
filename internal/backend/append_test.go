@@ -272,7 +272,7 @@ func TestJobActivityCachedWhenFinished(t *testing.T) {
 	if again, _ := m.JobActivity(ctx, "jbactv0001"); len(again.Tasks[0].Points) != len(first.Tasks[0].Points) {
 		t.Fatal("finished job activity was read again")
 	}
-	if err := st.UpdateJobStatus(ctx, "jbactv0001", "running"); err != nil {
+	if _, err := st.DB().Exec(`UPDATE jobs SET status = 'running', finished_at = NULL WHERE id = 'jbactv0001'`); err != nil {
 		t.Fatal(err)
 	}
 	if live, _ := m.JobActivity(ctx, "jbactv0001"); len(live.Tasks[0].Points) != 0 {
@@ -406,26 +406,27 @@ func TestTaskParamUse(t *testing.T) {
 	}
 }
 
-// A live job's state ages in two steps: stale after 90 s (one quiet line),
-// frozen after ten minutes or when it was never read. A settled job is
-// neither.
-func TestJobSummaryFreshnessTiers(t *testing.T) {
+// A live job's state is stale only when something is wrong: read minutes
+// ago is the sync rhythm (a lane re-reads after syncSoftTTL), not news; two
+// sync periods without a read, or never read, is. A settled job never is.
+func TestJobSummaryStaleOnlyWhenAbnormal(t *testing.T) {
 	ago := func(d time.Duration) *time.Time { at := time.Now().Add(-d); return &at }
 	for _, c := range []struct {
-		name          string
-		status        string
-		refreshed     *time.Time
-		stale, frozen bool
+		name      string
+		status    string
+		refreshed *time.Time
+		stale     bool
 	}{
-		{"fresh", "running", ago(30 * time.Second), false, false},
-		{"getting old", "running", ago(3 * time.Minute), true, false},
-		{"not read for ten minutes", "running", ago(11 * time.Minute), true, true},
-		{"never read", "pending", nil, true, true},
-		{"settled", "done", ago(time.Hour), false, false},
+		{"just read", "running", ago(30 * time.Second), false},
+		{"read 4 minutes ago (normal rhythm)", "running", ago(4 * time.Minute), false},
+		{"read one sync period ago", "running", ago(syncSoftTTL + time.Minute), false},
+		{"two sync periods without a read", "running", ago(2*syncSoftTTL + time.Minute), true},
+		{"never read", "pending", nil, true},
+		{"settled", "done", ago(time.Hour), false},
 	} {
 		s := BuildJobSummary(store.JobRow{ID: "jb", Status: c.status, RefreshedAt: c.refreshed}, nil)
-		if s.Stale != c.stale || s.Frozen != c.frozen {
-			t.Errorf("%s: stale %v frozen %v, want %v %v", c.name, s.Stale, s.Frozen, c.stale, c.frozen)
+		if s.Stale != c.stale {
+			t.Errorf("%s: stale %v, want %v", c.name, s.Stale, c.stale)
 		}
 	}
 }

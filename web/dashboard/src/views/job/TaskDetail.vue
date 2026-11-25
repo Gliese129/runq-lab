@@ -159,7 +159,7 @@
             <span class="text-caption text-on-surface-variant">
               {{ [jobTarget, t('job.data_as_of', { time: task.refreshed_at ? relativeTime(task.refreshed_at) : '—' }), task.exit_code != null ? `${t('job.exit_code')} ${task.exit_code}` : ''].filter(Boolean).join(' · ') }}
             </span>
-            <v-chip v-if="task.frozen" size="x-small" color="warning">{{ t('job.snapshot_stale') }}</v-chip>
+            <v-chip v-if="task.stale" size="x-small" color="warning">{{ t('job.snapshot_stale') }}</v-chip>
           </summary>
           <div class="exec-body">
             <div v-if="task.command" class="mb-3">

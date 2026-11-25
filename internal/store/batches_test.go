@@ -137,7 +137,8 @@ func TestAppendTasksAddsVersions(t *testing.T) {
 	if err := s.UpdateTaskStatus(ctx, "a2", "killed", nil); err != nil {
 		t.Fatal(err)
 	}
-	if st, _, err := s.RefreshJob(ctx, "jbaaaa0001", false); err != nil || st != "partial" {
+	// a2 killed, b2 succeeded: a person stopped a cell, nothing broke — done
+	if st, _, err := s.RefreshJob(ctx, "jbaaaa0001", false); err != nil || st != "done" {
 		t.Fatalf("after the rerun was killed: %s, %v", st, err)
 	}
 	if got := live(); len(got) != 2 || got[1] != "a2" {
@@ -174,7 +175,9 @@ func TestAppendTasksRefusesArchivedAndPaused(t *testing.T) {
 		t.Fatal("append to an archived job")
 	}
 	insertBatchTestJob(t, s, "jbpaus0001", "pending")
-	_ = s.UpdateJobStatus(ctx, "jbpaus0001", "paused")
+	if _, err := s.db.Exec(`UPDATE jobs SET status = 'paused' WHERE id = 'jbpaus0001'`); err != nil { // pause is the scheduler's overlay
+		t.Fatal(err)
+	}
 	task.JobID = "jbpaus0001"
 	if _, err := s.AppendTasks(ctx, JobBatch{JobID: "jbpaus0001"}, []TaskRow{task}); err == nil {
 		t.Fatal("append to a paused job")

@@ -38,6 +38,13 @@ the experiment's status, counts, results and views follow that one. A rerun
 that fails or is killed is therefore what the cell shows; the dashboard notes
 an earlier success under it, and pinning that version brings it back.
 
+Once every cell has settled, the experiment's status reads their shown
+versions only (older versions are history): `done` when they succeeded, or
+some succeeded and the rest were killed — a killed cell is a decision, not a
+fault; `killed` when every one was killed; `failed` when none succeeded and
+some failed; `partial` when some succeeded and some really failed. Counts
+still list killed cells apart.
+
 A **submission** is one `runq submit dr…`: the first creates the experiment,
 each `--into` adds versions. It carries its own target, command, overrides and
 scheduler parameters, so a fix that moves the run elsewhere or changes the
