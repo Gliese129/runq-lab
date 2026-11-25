@@ -32,7 +32,8 @@ describe('curve layout', () => {
     expect(pass.lines.map((l) => [l.label, l.color, l.dash])).toEqual([['base · k=1', 0, 0], ['A1 · k=1', 1, 0], ['base · k=4', 0, 1]])
     const { pinned, sections } = curveSections(plots, ['eval/pass'])
     expect(pinned.map((p) => p.key)).toEqual(['eval/pass'])
-    expect(sections.map((s) => [s.prefix, s.plots.map((p) => p.key)])).toEqual([['', ['loss']], ['train', ['train/reward']]])
+    // sections in first-logged order (train before the ungrouped loss), not by name
+    expect(sections.map((s) => [s.prefix, s.plots.map((p) => p.key)])).toEqual([['train', ['train/reward']], ['', ['loss']]])
   })
   it('colours a one-cell series by index value', () => {
     const plots = curvePlots([

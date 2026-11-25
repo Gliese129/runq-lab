@@ -4,6 +4,71 @@
 
 ### Changed
 
+- A cell shows its pinned version, else its **latest** one, whatever its
+  status (it used to prefer the latest success). A rerun is what the cell shows
+  as soon as it is submitted, so an early-stopped success no longer hides the
+  version that is running now; when the latest version failed or was killed and
+  an earlier one succeeded, the Cells table says so under the status and the
+  earlier version is one pin away. Status, counts, results, views, export and
+  the default of `--into` (a cell whose latest version failed is rerun) follow
+  the same rule.
+- Dashboard, experiment header: killed cells are counted on their own ("2
+  Killed", neutral) instead of inside the red "Failed", and every count is
+  written in the colour of its blocks.
+- Dashboard: a focused submission tags its cells in words ("new in s8" /
+  "rerun in s8"); the "commands differ" tag is gone from the rows — the cell
+  panel marks the version whose command changed and shows what the change
+  added and removed.
+- Dashboard colours follow one rule: hue is the state (a state's block, dot
+  and count share one colour), saturation is whether it needs you (failed is
+  the only warm colour), and light means an older version — nothing else. In
+  progress blocks success is the normal green (the pale `success-soft` tint is
+  gone) and killed is an outline, like queued.
+- Dashboard, experiment page: the header's progress is two-dimensional — a
+  column per cell in the plan's order, the shown version on top and its older
+  versions lighter below; a column opens its cell (past 40 cells it stays the
+  proportional bar). The Cells table is laid out for watching runs: name,
+  then status (state, step when logged, time), the picked metrics (up to
+  four), the version, and what the cell changes — a column per param while at
+  most four vary, else one "differs from baseline" summary. Scheduler params
+  are not in this table; the full plan table and the submissions timeline are
+  folded under it. The cell panel leads with why the version failed or its
+  state and step, then the versions; how a version was queued differently is
+  folded.
+- Default views (`runq view --experiment <ex…>`, `GET /jobs/{id}/view`, the
+  Results tab) key several cells by the cell's name: `rows:` ends in `cell`
+  instead of one `param.<name>` per varying param, and charts along an index
+  are coloured by cell. `--spec` prints the new rows, and the default LaTeX /
+  Markdown / CSV exports carry one `cell` column where they had a column per
+  param. Saved views are untouched; to key by params, save the spec and write
+  `rows: [param.<name>]`. Experiments from before cells had names keep the
+  param keys, now without scheduler-only params.
+- Dashboard, Results: a long text key (a path, a long name) is cut in the
+  middle with the whole value on hover, and key columns stop sticking once
+  they would cover most of the width, so the numbers stay reachable.
+- Dashboard, version page: params are two compact lists — what the version
+  sets differently from the baseline (one `key = value` a line, the baseline's
+  value beside it), and, folded, the params it shares with the baseline and
+  the scheduler's as a plain two-column list.
+- Dashboard layout keeps to three bands (navigation, list, side panel). When
+  a side panel is open on a window that cannot hold all three at a useful
+  width — the cell panel on an experiment, the preview on a project page, a
+  saved view's own sidebar — the navigation shows as its icon rail until the
+  panel closes (its toggle brings it back). Beside the preview the project
+  page lists its section cards one per row, and the preview shows the cells'
+  states.
+- Curves tab: sections and curves are in the order they were first logged
+  (was: by name), so what a script logs first is on top. The skill and SDK
+  reference now say how to lay curves out for a reader: 3–6 mainline curves
+  first, one chart per question, per-question values in `runq.result` or a
+  file, diagnostics in their own groups, `step=` on every call; the agent
+  suggests the mainline, the researcher pins.
+- Freshness has two steps, both decided by the service (`stale`, and the new
+  `frozen` on experiments and versions). State that is only getting old (90 s)
+  is one line in the status bar and a running experiment still says Running;
+  the grey strip, the overview's "Needs you" entry and the hidden Running mark
+  wait until the target's last contact failed or nothing was read for ten
+  minutes.
 - Waiting is its own command: `runq wait <ex…|tk…> [--until 'tk….step>=N'] [--max 30m]`
   blocks until a condition on a version's step or status holds, a watched
   version fails or is killed, everything finishes, or the max passes, then

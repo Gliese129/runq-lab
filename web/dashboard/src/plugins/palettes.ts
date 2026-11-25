@@ -6,8 +6,8 @@
 //
 // Status roles follow the attention ranking (statusGrammar): failed is the
 // one saturated colour, unknown is amber, running medium, killed a neutral
-// grey (a human decision, not a fault), success quiet (`success-soft` is
-// its progress-bar tint) and pending a light grey ring.
+// grey (a human decision, not a fault), success green and pending a light
+// grey ring. No role has a pale variant: light means an older version.
 //
 // The two Vuetify themes stay named `light` and `dark`, so `.v-theme--dark`
 // selectors and `theme.current.dark` keep working; useAppearance writes the
@@ -42,7 +42,6 @@ export const PALETTE_DEFS: Record<Palette, PaletteDef> = {
       link: '#1F1D1A',
       info: '#2F6690',
       success: '#3F7D58',
-      'success-soft': '#C9DCCB',
       error: '#B83A2A',
       warning: '#B07A1E',
       killed: '#5E5850',
@@ -62,7 +61,6 @@ export const PALETTE_DEFS: Record<Palette, PaletteDef> = {
       link: '#EDEAE4',
       info: '#79A9D4',
       success: '#84BC97',
-      'success-soft': '#34503D',
       error: '#EE7461',
       warning: '#DDAA55',
       killed: '#A49E94',
@@ -88,7 +86,6 @@ export const PALETTE_DEFS: Record<Palette, PaletteDef> = {
       link: '#3A5BC7',
       info: '#0E8AA6',
       success: '#2B9A66',
-      'success-soft': '#BFE3CF',
       error: '#CE2C31',
       warning: '#C27C00',
       killed: '#60646C',
@@ -108,7 +105,6 @@ export const PALETTE_DEFS: Record<Palette, PaletteDef> = {
       link: '#9EB1FF',
       info: '#4CCCE6',
       success: '#3DD68C',
-      'success-soft': '#1F4A35',
       error: '#FF6369',
       warning: '#FFC53D',
       killed: '#B0B4BA',
@@ -136,7 +132,6 @@ export const PALETTE_DEFS: Record<Palette, PaletteDef> = {
       link: '#1B2A41',
       info: '#2C5D8A',
       success: '#3B7A57',
-      'success-soft': '#CFE0D4',
       error: '#B3261E',
       warning: '#A8741A',
       killed: '#5A5A5A',
@@ -156,7 +151,6 @@ export const PALETTE_DEFS: Record<Palette, PaletteDef> = {
       link: '#C9D4E5',
       info: '#7FA8D1',
       success: '#7DBA96',
-      'success-soft': '#2E4A3A',
       error: '#F07167',
       warning: '#E0A84A',
       killed: '#A6A6A6',

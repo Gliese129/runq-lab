@@ -12,7 +12,8 @@
     <template v-if="health">
       <!-- Targets: quiet when fine (hover for each one's last check); a
            target that is unreachable or whose experiments are out of date
-           is named. -->
+           is named. For state that is only getting old this line is the
+           whole notice; the pages change only once it is frozen. -->
       <span v-if="health.targets.length > 0 && !targetIssues.length" class="seg" :title="targetChecks">
         {{ t('statusbar.targets_n', { n: health.targets.length }) }}
       </span>
@@ -43,7 +44,7 @@ import { useConnection } from '@/composables/useConnection'
 import { useHealthQuery } from '@/queries/useHealthQuery'
 import { formatDuration, relativeTime } from '@/utils/relativeTime'
 import { useJobsListQuery } from '@/queries/useJobQueries'
-import { staleTargets } from '@/utils/freshness'
+import { agingTargets } from '@/utils/freshness'
 
 const { t } = useI18n()
 const conn = useConnection()
@@ -55,7 +56,7 @@ const health = computed(() => healthQuery.data.value ?? null)
 
 const jobsQuery = useJobsListQuery()
 const targetIssues = computed(() => {
-  const stale = staleTargets(jobsQuery.data.value ?? [])
+  const stale = agingTargets(jobsQuery.data.value ?? [])
   const out: { name: string; text: string }[] = []
   for (const tg of health.value?.targets ?? []) {
     if (!tg.reachable) out.push({ name: tg.name, text: t('statusbar.target_unreachable', { name: tg.name }) })

@@ -3,19 +3,20 @@
     <div
       v-for="seg in segments"
       :key="seg.key"
-      :style="{ width: `${seg.pct}%`, background: seg.css }"
+      :style="{ width: `${seg.pct}%`, ...seg.style }"
     />
   </div>
 </template>
 
 <script setup lang="ts">
-// Segmented job progress — one bar, four truths. Colors come from
-// statusGrammar (single source, U3); no palette of its own. The backend
-// folds killed into `failed` and says the killed part apart: killed is grey.
+// Segmented job progress — one bar, four truths. How a segment is drawn
+// comes from statusGrammar (single source, U3); no palette of its own. The
+// backend folds killed into `failed` and says the killed part apart: killed
+// is a grey outline, like queued (neither ran to an end).
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { TaskCountGroup } from '@/types/api'
-import { barColor, TRACK_CSS } from './statusGrammar'
+import { blockStyle, TRACK_CSS } from './statusGrammar'
 
 const { t } = useI18n()
 
@@ -41,7 +42,7 @@ const segments = computed(() => {
   return ORDER.map((o) => ({
     key: o.key,
     n: o.count(props.counts),
-    css: barColor('task', o.key),
+    style: blockStyle('task', o.key),
   }))
     .filter((s) => s.n > 0)
     .map((s) => ({ ...s, pct: (s.n / total) * 100 }))
@@ -79,5 +80,6 @@ const trackCss = TRACK_CSS
 }
 .seg-progress > div {
   height: 100%;
+  box-sizing: border-box;
 }
 </style>

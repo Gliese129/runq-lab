@@ -22,8 +22,10 @@ whether a run is a new experiment, a new cell or a new version.
   `<data>/<project_id>/<experiment_id>/<task_id>/`: log, `params.json`, `outputs/`,
   `checkpoints/`, metrics, results. `<data>` is the target's `data_path`, or
   `<working_dir>/.runq` when unset; the preview's `data:` line shows it. Each cell
-  shows one version — the researcher's pick, else the latest success, else the
-  latest — and status, counts, results and views follow that one. Address it as
+  shows one version — the researcher's pick, else the latest, whatever its
+  status — and status, counts, results and views follow that one (a rerun that
+  fails hides an earlier success until the researcher pins it; say so when you
+  report). Address it as
   `ex…/<cell>` (or `ex…/<cell>@v2`).
 - **submission** = one `runq submit dr…`: the first creates the experiment, each
   `--into` adds versions. It carries its own target (`-t`, default: where the

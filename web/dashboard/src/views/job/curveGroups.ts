@@ -73,7 +73,9 @@ function lineOf(l: CurveLine, cell: number, dash: number, several: boolean): Plo
   return { label, color: cell, dash, step: l.step, value: l.value, lo: l.lo, hi: l.hi }
 }
 
-/** Pinned plots (in pin order) and the rest by log_group prefix. */
+/** Pinned plots (in pin order) and the rest by log_group prefix. Sections
+ *  and their plots keep the order the API gives — the order the curves were
+ *  first logged in — so what the script logs first is on top. */
 export function curveSections(plots: CurvePlot[], pins: string[]): { pinned: CurvePlot[]; sections: CurveSection[] } {
   const pinned = pins.map((k) => plots.find((p) => p.key === k)).filter((p): p is CurvePlot => !!p)
   const sections: CurveSection[] = []
@@ -84,6 +86,5 @@ export function curveSections(plots: CurvePlot[], pins: string[]): { pinned: Cur
     if (!s) sections.push((s = { prefix, plots: [] }))
     s.plots.push(p)
   }
-  sections.sort((a, b) => (a.prefix === '' ? -1 : b.prefix === '' ? 1 : a.prefix.localeCompare(b.prefix)))
   return { pinned, sections }
 }

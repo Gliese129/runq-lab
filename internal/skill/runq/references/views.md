@@ -35,8 +35,10 @@ Each (scoring script, section) gets a view laid out from the rows themselves:
 - **No index axis**: a metric / value list, no chart.
 - **Two or more index axes**: a plain table with the axes as row keys, no chart.
 
-Several cells add their varying params as row keys (rows grouped by metric, then
-cell; `cell` too when two cells share every param). Every value prints with its own `show` (± stderr, ± std, [CI95], n), `unit`
+Several cells add one row key, `cell` (the cell's name; rows grouped by metric,
+then cell). Params are not row keys in a default view — the name is the cell's
+identity, so a short, telling cell name makes the table readable; for a column
+per param, save the spec and write `rows: [param.<name>]`. Every value prints with its own `show` (± stderr, ± std, [CI95], n), `unit`
 (pct) and `better` (the best cell per metric and column is bold): the value in
 full, the error with two significant digits (`43.05% ± 2.3%`; hover shows it in
 full). Metrics keep the order of the section's first call.

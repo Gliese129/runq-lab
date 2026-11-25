@@ -35,7 +35,12 @@ type PreviewResult struct {
 }
 
 type JobSummary struct {
+	// Freshness of a live job's state, in two steps (see freshness): Stale
+	// — the last read is getting old, worth one quiet line; Frozen — runq
+	// can no longer vouch for the state (nothing read for ten minutes, or
+	// the target's last contact failed). Frozen implies Stale.
 	Stale   bool   `json:"stale"`
+	Frozen  bool   `json:"frozen,omitempty"`
 	ID      string `json:"id"`
 	Project string `json:"project"`
 	Name    string `json:"name"`
@@ -93,7 +98,7 @@ type JobDetail struct {
 	// Batches are the job's submissions: seq 1 first, then each --into.
 	Batches []JobBatchView `json:"batches,omitempty"`
 	// Pinned maps a cell to the version the researcher chose; cells not
-	// listed show their latest (latest success, else latest).
+	// listed show their latest version, whatever its status.
 	Pinned map[string]string `json:"pinned,omitempty"`
 	// SchedulerParams are the params only the scheduler reads (walltime,
 	// reservation …): they may differ between a cell's versions and are not
@@ -118,6 +123,7 @@ type TaskView struct {
 	Capabilities *Capabilities `json:"capabilities,omitempty"`
 	RefreshedAt  *int64        `json:"refreshed_at,omitempty"`
 	Stale        bool          `json:"stale"`
+	Frozen       bool          `json:"frozen,omitempty"` // see JobSummary
 
 	ID       string `json:"id"`
 	RunName  string `json:"run_name,omitempty"`

@@ -154,7 +154,7 @@ import ProjectDot from '@/components/ProjectDot.vue'
 import StatusDot from '@/components/StatusDot.vue'
 import CellBlocks from '@/components/CellBlocks.vue'
 import ChibiMascot from '@/components/ChibiMascot.vue'
-import { statusStyle } from '@/components/statusGrammar'
+import { blockStyle as grammarBlock, statusStyle } from '@/components/statusGrammar'
 import { isFrozen } from '@/utils/freshness'
 import { relativeTime } from '@/utils/relativeTime'
 import { statusPhrase } from '@/utils/statusPhrase'
@@ -197,10 +197,7 @@ const statusCss = (s: string) => statusStyle('job', s).css
 // A project tile draws a block per experiment, oldest first (the same
 // shape as the section cards on the project page).
 const projectJobs = (name: string) => jobList.value.filter((j) => j.project === name).sort((a, b) => a.created_at - b.created_at)
-function blockStyle(status: string) {
-  const s = statusStyle('job', status)
-  return s.hollow ? { border: `1px solid ${s.css}` } : { background: s.css }
-}
+const blockStyle = (status: string) => grammarBlock('job', status)
 
 const { width } = useDisplay()
 const wide = computed(() => width.value >= SPLIT_MIN_WIDTH)

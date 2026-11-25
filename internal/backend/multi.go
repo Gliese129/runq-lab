@@ -850,11 +850,39 @@ func (m *MultiBackend) renderJobRows(ctx context.Context, jobs []store.JobRow) (
 		byJob[tasks[i].JobID] = append(byJob[tasks[i].JobID], tasks[i])
 	}
 	out := make([]JobSummary, 0, len(jobs))
+	lost := map[string]bool{}
 	for i := range jobs {
 		summary := BuildJobSummary(jobs[i], byJob[jobs[i].ID])
+		if !store.IsTerminalJobStatus(summary.Status) {
+			gone, seen := lost[summary.Target]
+			if !seen {
+				gone = m.targetLost(summary.Target)
+				lost[summary.Target] = gone
+			}
+			if gone {
+				summary.Stale, summary.Frozen = true, true
+			}
+		}
 		out = append(out, summary)
 	}
 	return out, nil
+}
+
+// targetLost reports that the target's most recent contact failed — its
+// live jobs are frozen at once, whatever the age of the last read. A lane
+// that has had no contact yet (just started) or has no contact record
+// (local) is not lost; age decides for it.
+func (m *MultiBackend) targetLost(name string) bool {
+	be, ok := m.get(name)
+	if !ok {
+		return false
+	}
+	h, ok := be.(interface{ TargetHealth() TargetHealth })
+	if !ok {
+		return false
+	}
+	th := h.TargetHealth()
+	return th.LastChecked != 0 && !th.Reachable
 }
 
 // ListJobs renders the durable store, not the current lane registry. A target
@@ -901,6 +929,38 @@ func (m *MultiBackend) ListArchivedJobsForTarget(ctx context.Context, target str
 	return m.renderJobRows(ctx, rows)
 }
 
+// jobRules are the command rules of a job's submissions. Their Exclude is
+// what the submissions recorded as scheduler-only, so a later change of the
+// project or target does not regroup old cells; the current answer only for
+// an experiment submitted before runq kept it.
+func (m *MultiBackend) jobRules(ctx context.Context, j store.JobRow, tasks []store.TaskRow, batches []store.JobBatch) job.CommandRules {
+	targets := []string{j.Target}
+	for _, t := range tasks {
+		if t.Target != "" && t.Target != j.Target {
+			targets = append(targets, t.Target)
+		}
+	}
+	return m.commandRules(ctx, j.ProjectName, batches, targets...)
+}
+
+// JobSchedulerParams names the params of a job that only the scheduler
+// reads (walltime, reservation …): they say how a cell was queued, not
+// what it is, so they are not part of what the experiment compares.
+func (m *MultiBackend) JobSchedulerParams(ctx context.Context, jobID string) (map[string]bool, error) {
+	m.routingMu.RLock()
+	defer m.routingMu.RUnlock()
+	j, err := m.store.ResolveJobRef(ctx, jobID)
+	if err != nil {
+		return nil, err
+	}
+	tasks, err := m.store.ListTasks(ctx, store.TaskFilter{JobID: j.ID})
+	if err != nil {
+		return nil, err
+	}
+	batches, _ := m.store.ListJobBatches(ctx, j.ID)
+	return m.jobRules(ctx, *j, tasks, batches).Exclude, nil
+}
+
 func (m *MultiBackend) GetJob(ctx context.Context, jobID string) (*JobDetail, error) {
 	m.routingMu.RLock()
 	defer m.routingMu.RUnlock()
@@ -925,17 +985,8 @@ func (m *MultiBackend) GetJob(ctx context.Context, jobID string) (*JobDetail, er
 		detail.Tasks[i] = m.storedTaskView(ctx, row)
 		detail.Tasks[i].Version = version
 	}
-	targets := []string{j.Target}
-	for _, t := range tasks {
-		if t.Target != "" && t.Target != j.Target {
-			targets = append(targets, t.Target)
-		}
-	}
-	// What the submissions recorded as scheduler-only, so a later change
-	// of the project or target does not regroup old cells; the current
-	// answer only for an experiment submitted before runq kept it.
 	batches, _ := m.store.ListJobBatches(ctx, jobID)
-	rules := m.commandRules(ctx, j.ProjectName, batches, targets...)
+	rules := m.jobRules(ctx, *j, tasks, batches)
 	schedParams := rules.Exclude
 	for name := range schedParams {
 		detail.SchedulerParams = append(detail.SchedulerParams, name)
@@ -962,6 +1013,9 @@ func (m *MultiBackend) GetJob(ctx context.Context, jobID string) (*JobDetail, er
 	for _, view := range detail.Tasks {
 		if view.Stale {
 			detail.Job.Stale = true
+		}
+		if view.Frozen {
+			detail.Job.Stale, detail.Job.Frozen = true, true
 		}
 	}
 	attachStoredMetrics(ctx, m.store, jobID, detail.Tasks)
@@ -1075,18 +1129,26 @@ func (m *MultiBackend) storedTaskView(ctx context.Context, row store.TaskRow) Ta
 	view := buildTaskView(row, false)
 	applyTaskDetail(&view, row)
 	view.Target = row.Target
+	// The lane's own verdict (its last sync failed, or nothing synced for
+	// its hard TTL) and a lane that is gone both mean frozen.
+	lost := true
 	if lane, err := m.resolveTask(ctx, row.ID); err == nil {
 		caps := lane.Capabilities()
 		view.Capabilities = &caps
+		lost = m.targetLost(row.Target)
 		if sy, ok := lane.(interface {
 			SyncInfo(context.Context) (int64, bool)
 		}); ok {
-			_, view.Stale = sy.SyncInfo(ctx)
+			if _, laneStale := sy.SyncInfo(ctx); laneStale {
+				lost = true
+			}
 		}
 	}
 	if j, err := m.store.GetJob(ctx, row.JobID); err == nil && j != nil {
-		view.RefreshedAt = BuildJobSummary(*j, nil).RefreshedAt
-		view.Stale = !store.IsTerminalJobStatus(j.Status) && (view.Stale || view.Capabilities == nil || view.RefreshedAt == nil || time.Now().Unix()-*view.RefreshedAt > 90)
+		summary := BuildJobSummary(*j, nil)
+		view.RefreshedAt = summary.RefreshedAt
+		view.Frozen = !store.IsTerminalJobStatus(j.Status) && (lost || summary.Frozen)
+		view.Stale = view.Frozen || summary.Stale
 	}
 	return view
 }

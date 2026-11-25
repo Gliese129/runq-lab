@@ -274,6 +274,7 @@ import { useConfigStore } from '@/stores/config'
 import { useSettingsStore } from '@/stores/settings'
 import { useProjectStore } from '@/stores/projects'
 import { useConnection } from '@/composables/useConnection'
+import { navRoomWanted } from '@/composables/useNavRoom'
 import { useProjectColors } from '@/composables/useProjectColors'
 import { middleEllipsis } from '@/utils/middleEllipsis'
 import { useGpuQuery } from '@/queries/useGpuQuery'
@@ -300,7 +301,13 @@ const qc = useQueryClient()
 const { freeCount: gpuFree, totalCount: gpuTotal } = useGpuQuery()
 
 const drawerOpen = ref(!mobile.value)
-const collapsed = ref(localStorage.getItem('runq-sidebar-collapsed') === 'true')
+// The navigation is a rail when the user collapsed it, or while a page with
+// a side panel asks for its room (useNavRoom). The toggle still works then:
+// it brings the full navigation back until the page stops asking.
+const userCollapsed = ref(localStorage.getItem('runq-sidebar-collapsed') === 'true')
+const keepOpen = ref(false)
+const collapsed = computed(() => userCollapsed.value || (navRoomWanted.value && !keepOpen.value))
+watch(navRoomWanted, (wanted) => { if (!wanted) keepOpen.value = false })
 
 // Temporary drawers must not cover the dashboard on first load or after an
 // iPad orientation change. Permanent desktop navigation remains open.
@@ -309,8 +316,12 @@ watch(mobile, (isMobile) => {
 })
 
 function toggleCollapse() {
-  collapsed.value = !collapsed.value
-  localStorage.setItem('runq-sidebar-collapsed', String(collapsed.value))
+  if (navRoomWanted.value && !userCollapsed.value) {
+    keepOpen.value = !keepOpen.value
+    return
+  }
+  userCollapsed.value = !userCollapsed.value
+  localStorage.setItem('runq-sidebar-collapsed', String(userCollapsed.value))
 }
 
 function toggleTheme() {

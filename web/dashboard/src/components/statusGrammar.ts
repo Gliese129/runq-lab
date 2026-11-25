@@ -16,16 +16,23 @@
 // (rgb(var(--v-theme-*)) here, var(--*) there). If the two drift, THIS app
 // is authoritative on which states exist, the kit on their values.
 //
-// Palette — ranked by how much attention a state deserves (the colours
-// come from the chosen theme palette, plugins/palettes.ts):
+// Colour has three jobs, one channel each:
+//   hue        = the state. A state has ONE colour: its dot, its progress
+//                block and the words that count it all use it.
+//   saturation = whether it needs you. failed is the one warm, saturated
+//                colour; everything else is cool or grey.
+//   lightness  = age. Light (faded) means an older version of a cell, and
+//                nothing else — no state is "the pale one".
+//
+// Palette (the colours come from the chosen theme palette,
+// plugins/palettes.ts):
 //   failed       = error   — the one saturated colour; it breaks, look here
 //   unknown      = warning — amber: runq does not know the outcome, look once
 //   running      = info    — medium blue/cyan + motion: alive right now
 //                  (info, NOT primary — a status must not collide with chrome)
-//   killed       = killed  — neutral grey: a human decision, not a fault
-//   success/done = success — quiet green; in progress bars it is the pale
-//                  `success-soft` tint, so a mostly-done bar stays calm and
-//                  a failure stands out
+//   killed       = killed  — neutral grey: a human decision, not a fault.
+//                  Its progress block is an outline: it did not run to an end
+//   success/done = success — green, the same in dots, blocks and counts
 //   pending      = neutral — light grey ring: waiting has no verdict yet
 //   partial      = warning — mixed outcome, needs a human look
 //   paused       = killed  — human intervention, like killed
@@ -37,8 +44,9 @@ export interface StatusStyle {
   color: string
   /** css color for dots / charts */
   css: string
-  /** progress-bar segment colour when it differs from `css` */
-  barCss?: string
+  /** its progress block is an outline this many px wide instead of a fill:
+   *  nothing ran to an end (queued, killed) */
+  blockOutline?: number
   /** mdi icon */
   icon: string
   /** chip variant: outlined = transient state, tonal = terminal state */
@@ -52,7 +60,6 @@ export interface StatusStyle {
 const PENDING = 'rgb(var(--v-theme-neutral))'
 const KILLED = 'rgb(var(--v-theme-killed))'
 const GREEN = 'rgb(var(--v-theme-success))'
-const GREEN_SOFT = 'rgb(var(--v-theme-success-soft))'
 const RED = 'rgb(var(--v-theme-error))'
 const AMBER = 'rgb(var(--v-theme-warning))'
 const BLUE = 'rgb(var(--v-theme-info))'
@@ -68,12 +75,12 @@ const UNKNOWN: StatusStyle = {
 }
 
 export const taskStatusStyles: Record<string, StatusStyle> = {
-  pending: { color: 'neutral', css: PENDING, icon: 'mdi-clock-outline', variant: 'outlined', hollow: true },
+  pending: { color: 'neutral', css: PENDING, icon: 'mdi-clock-outline', variant: 'outlined', hollow: true, blockOutline: 1 },
   submitting: { color: 'info', css: BLUE, icon: 'mdi-upload', variant: 'outlined', animated: true },
   running: { color: 'info', css: BLUE, icon: 'mdi-loading', variant: 'outlined', animated: true },
-  success: { color: 'success', css: GREEN, barCss: GREEN_SOFT, icon: 'mdi-check', variant: 'tonal' },
+  success: { color: 'success', css: GREEN, icon: 'mdi-check', variant: 'tonal' },
   failed: { color: 'error', css: RED, icon: 'mdi-alert-circle', variant: 'tonal' },
-  killed: { color: 'killed', css: KILLED, icon: 'mdi-stop', variant: 'tonal' },
+  killed: { color: 'killed', css: KILLED, icon: 'mdi-stop', variant: 'tonal', blockOutline: 1.5 },
   // RQ-74: the submission started but its outcome was lost — runq openly
   // does not know whether a cluster job exists. Amber: the one state after
   // failure that asks for a look.
@@ -95,12 +102,12 @@ export const taskStatusStyles: Record<string, StatusStyle> = {
 }
 
 export const jobStatusStyles: Record<string, StatusStyle> = {
-  pending: { color: 'neutral', css: PENDING, icon: 'mdi-clock-outline', variant: 'outlined', hollow: true },
+  pending: { color: 'neutral', css: PENDING, icon: 'mdi-clock-outline', variant: 'outlined', hollow: true, blockOutline: 1 },
   running: { color: 'info', css: BLUE, icon: 'mdi-loading', variant: 'outlined', animated: true },
-  done: { color: 'success', css: GREEN, barCss: GREEN_SOFT, icon: 'mdi-flag-checkered', variant: 'tonal' },
+  done: { color: 'success', css: GREEN, icon: 'mdi-flag-checkered', variant: 'tonal' },
   failed: { color: 'error', css: RED, icon: 'mdi-alert-circle', variant: 'tonal' },
   partial: { color: 'warning', css: AMBER, icon: 'mdi-alert-circle-outline', variant: 'tonal' },
-  killed: { color: 'killed', css: KILLED, icon: 'mdi-stop', variant: 'tonal' },
+  killed: { color: 'killed', css: KILLED, icon: 'mdi-stop', variant: 'tonal', blockOutline: 1.5 },
   paused: { color: 'killed', css: KILLED, icon: 'mdi-pause', variant: 'tonal' },
 }
 
@@ -111,8 +118,16 @@ export function statusStyle(kind: StatusKind, status: string): StatusStyle {
   return table[status] ?? UNKNOWN
 }
 
-/** Progress-bar segment colour for a status (success uses its pale tint). */
-export function barColor(kind: StatusKind, status: string): string {
+/** Opacity of an older version's block: light means old, nothing else. */
+export const OLD_OPACITY = '0.32'
+
+/** How a progress block (or bar segment) of this status is drawn: filled
+ *  with the status colour, or outlined in it (queued, killed). `old` = an
+ *  older version of its cell: the same drawing, lighter. */
+export function blockStyle(kind: StatusKind, status: string, opts: { old?: boolean } = {}): Record<string, string> {
   const s = statusStyle(kind, status)
-  return s.barCss ?? s.css
+  const base: Record<string, string> = s.blockOutline
+    ? { border: `${s.blockOutline}px solid ${s.css}` }
+    : { background: s.css }
+  return opts.old ? { ...base, opacity: OLD_OPACITY } : base
 }

@@ -10,10 +10,12 @@ import (
 
 // Cells and versions: a job's cells are its run names, and every task is one
 // version of its cell. Each cell has one selected version — the one the
-// researcher pinned, else the latest success, else the latest — and every
-// other version carries superseded_by = the selected id. Reads that leave
-// superseded tasks out (LiveOnly, results, views, job.json, counts) therefore
-// see exactly the selected versions.
+// researcher pinned, else the latest — and every other version carries
+// superseded_by = the selected id. Reads that leave superseded tasks out
+// (LiveOnly, results, views, job.json, counts) therefore see exactly the
+// selected versions. Latest means latest whatever its status: a rerun that
+// is still running, failed or was killed is what the cell shows, and an
+// earlier success stays one pin away.
 
 // CellKey is the cell a task belongs to. A task without a run name (pre-rc6)
 // joins the cell of the task its superseded_by chain leads to, else it is a
@@ -96,12 +98,6 @@ func GroupCells(tasks []TaskRow, picks map[string]string) []Cell {
 			continue
 		}
 		c.Selected = c.Versions[len(c.Versions)-1].ID
-		for j := len(c.Versions) - 1; j >= 0; j-- {
-			if c.Versions[j].Status == "success" {
-				c.Selected = c.Versions[j].ID
-				break
-			}
-		}
 	}
 	return cells
 }

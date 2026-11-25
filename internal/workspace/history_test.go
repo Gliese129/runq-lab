@@ -69,6 +69,34 @@ func TestExactHistoryProducerStream(t *testing.T) {
 	}
 }
 
+// Curves come back in the order they were first logged, not by name: the
+// script's author logs the main curves first, and the Curves tab keeps that
+// order (also on a second read, from the cached index).
+func TestExactHistoryCurvesInFirstLoggedOrder(t *testing.T) {
+	dir := t.TempDir()
+	data := `{"type":"metric","key":"train/reward","value":1,"step":1,"ts":1}
+{"type":"metric","key":"eval/acc","value":0.5,"step":1,"ts":1}
+{"type":"metric","key":"train/reward","value":2,"step":2,"ts":2}
+{"type":"metric","key":"alerts/count","value":0,"step":2,"ts":2}
+`
+	if err := os.WriteFile(filepath.Join(dir, "metrics.jsonl"), []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for pass := 0; pass < 2; pass++ {
+		h, err := QueryExactHistory(context.Background(), rfs.NewLocalFS(), dir, "metrics", "step", 400)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var keys []string
+		for _, s := range h.Series {
+			keys = append(keys, s.Key)
+		}
+		if got := strings.Join(keys, ","); got != "train/reward,eval/acc,alerts/count" {
+			t.Fatalf("pass %d: curves in order %s, want first-logged order", pass, got)
+		}
+	}
+}
+
 // Curves are drawn honestly: a null value (NaN/Inf from the SDK) stays in the
 // series as a gap all the way to the JSON the chart reads — 1 → gap → 3,
 // never 1 → 3 — and a point logged without a step is placed at its

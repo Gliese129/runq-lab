@@ -120,7 +120,7 @@
       <!-- One column, full width: what the run is about (its script
            params), how it is going (metrics), then how it ran (folded). -->
       <v-card class="pa-4">
-        <TaskParams :params="task.params ?? {}" :use="task.param_use" :swept="sweptParams" />
+        <TaskParams :params="task.params ?? {}" :use="task.param_use" :baseline="baselineParams" :swept="sweptParams" />
       </v-card>
 
       <v-card class="pa-0">
@@ -159,7 +159,7 @@
             <span class="text-caption text-on-surface-variant">
               {{ [jobTarget, t('job.data_as_of', { time: task.refreshed_at ? relativeTime(task.refreshed_at) : '—' }), task.exit_code != null ? `${t('job.exit_code')} ${task.exit_code}` : ''].filter(Boolean).join(' · ') }}
             </span>
-            <v-chip v-if="task.stale" size="x-small" color="warning">{{ t('job.snapshot_stale') }}</v-chip>
+            <v-chip v-if="task.frozen" size="x-small" color="warning">{{ t('job.snapshot_stale') }}</v-chip>
           </summary>
           <div class="exec-body">
             <div v-if="task.command" class="mb-3">
@@ -342,6 +342,7 @@ import { useConfigStore } from '@/stores/config'
 import { useLogSurfaceStore } from '@/stores/logSurface'
 import MetricsChart from '@/components/MetricsChart.vue'
 import LatestMetrics from '@/components/LatestMetrics.vue'
+import { jobCells } from '@/utils/jobCells'
 import TaskParams from '@/components/TaskParams.vue'
 import TaskActivityCurve from './TaskActivityCurve.vue'
 import type { ActivityCell } from './activityMath'
@@ -481,6 +482,14 @@ const taskCaps = computed(() => task.value?.capabilities ?? config.capabilitiesF
 // axis only if sibling tasks disagree about it.
 // Only the script's params count: a walltime that differs between cells
 // is not what the experiment compares.
+// The baseline cell's params (the version it shows), for "differs from
+// baseline"; absent on the baseline's own versions.
+const baselineParams = computed(() => {
+  const d = jobDetail.value
+  const name = d?.plan?.rows[d.plan.baseline_index]?.run
+  if (!d || !name || !task.value || name === (task.value.run_name || task.value.id)) return undefined
+  return jobCells(d.tasks, d.pinned).find((c) => c.name === name)?.selected.params
+})
 const sweptParams = computed(() => {
   const s = new Set<string>()
   const siblings = jobDetail.value?.tasks ?? []

@@ -1,59 +1,64 @@
 <template>
-  <!-- Grouped by where the submission sent each param (the server's
-       param_use): the script's are what the run is about, shown in full;
-       the scheduler's (walltime, group …) are one quiet line. A param both
-       read is in both, tagged. Values are never cut: they wrap. -->
+  <!-- A version's params as two compact lists. On top what makes this cell
+       this cell: the script params it sets differently from the baseline,
+       one `key = value` a line (for the baseline itself: the params the
+       cells vary). Under it, folded, everything else — the params it shares
+       with the baseline and the scheduler's (walltime, group …; the
+       server's param_use says which) — as a plain two-column list. A long
+       value (a path) is cut in the middle; hover has it whole. -->
   <div class="params">
-    <div class="d-flex align-center ga-2 mb-2">
-      <span class="text-subtitle-2">{{ t('submit.parameters') }}</span>
-      <span class="text-caption text-on-surface-variant">{{ summary }}</span>
-      <v-spacer />
-      <v-text-field
-        v-if="script.length > FILTER_AT"
-        v-model="filter"
-        density="compact"
-        variant="outlined"
-        hide-details
-        clearable
-        :placeholder="t('task.params_filter', { n: script.length })"
-        class="params-filter"
-      />
-    </div>
-    <div v-if="shownScript.length" class="param-grid">
-      <div v-for="r in shownScript" :key="r.key" class="param-cell" :class="{ swept: r.swept }">
-        <div class="param-key">
-          {{ r.key }}
-          <span v-if="r.both" class="param-tag" :title="t('task.params_both_hint')">{{ t('task.params_both') }}</span>
+    <div class="text-subtitle-2 mb-1">{{ t('submit.parameters') }}</div>
+    <template v-if="top.length">
+      <div class="label">{{ baseline ? t('task.params_differ') : t('task.params_vary') }}</div>
+      <div class="top">
+        <div v-for="r in top" :key="r.key" class="line font-mono">
+          <span class="k">{{ r.key }}</span><span class="eq">=</span><span class="v" :title="whole(r.text)">{{ short(r.text) }}</span>
+          <span v-if="r.base !== undefined" class="was" :title="whole(r.base)">{{ t('task.params_baseline_value', { v: short(r.base) }) }}</span>
         </div>
-        <div class="param-val font-mono">{{ r.text }}</div>
       </div>
-    </div>
-    <div v-else-if="!script.length" class="text-caption text-on-surface-variant">{{ t('task.params_none') }}</div>
-    <div v-if="scheduler.length" class="sched-line" :title="t('task.params_scheduler_hint')">
-      <span class="sched-label">{{ t('task.params_scheduler') }}</span>
-      <span v-for="r in scheduler" :key="r.key" class="font-mono sched-item">{{ r.key }}={{ r.text }}</span>
-    </div>
+    </template>
+    <details v-if="rest.length || scheduler.length" class="rest" :open="!top.length">
+      <summary>{{ restSummary }}</summary>
+      <div v-if="rest.length" class="cols font-mono">
+        <div v-for="r in rest" :key="r.key" class="line">
+          <span class="k">{{ r.key }}</span><span class="eq">=</span><span class="v" :title="whole(r.text)">{{ short(r.text) }}</span>
+        </div>
+      </div>
+      <template v-if="scheduler.length">
+        <div class="label" :title="t('task.params_scheduler_hint')">{{ t('task.params_scheduler') }}</div>
+        <div class="cols font-mono">
+          <div v-for="r in scheduler" :key="r.key" class="line">
+            <span class="k">{{ r.key }}</span><span class="eq">=</span><span class="v" :title="whole(r.text)">{{ short(r.text) }}</span>
+            <span v-if="r.both" class="tag" :title="t('task.params_both_hint')">{{ t('task.params_both') }}</span>
+          </div>
+        </div>
+      </template>
+    </details>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { middleEllipsis } from '@/utils/middleEllipsis'
 
 const props = defineProps<{
   params: Record<string, unknown>
   /** param → "script" | "scheduler" | "both" (the server's param_use); a
    *  param it does not name is the script's */
   use?: Record<string, string>
-  /** script params whose value differs between the experiment's cells */
+  /** the baseline cell's params; absent when this version is the baseline's
+   *  (or the experiment has one cell) */
+  baseline?: Record<string, unknown>
+  /** script params whose value differs between the experiment's cells: what
+   *  the baseline's own page lists on top */
   swept: Set<string>
 }>()
 const { t } = useI18n()
 
-// Above this many script params the section gets a filter box.
-const FILTER_AT = 12
-
-const filter = ref<string | null>('')
+const VALUE_MAX = 56
+const short = (s: string) => middleEllipsis(s, VALUE_MAX)
+const whole = (s: string) => (s.length > VALUE_MAX ? s : undefined)
 
 function text(v: unknown): string {
   if (v === null || v === undefined) return '∅'
@@ -62,70 +67,37 @@ function text(v: unknown): string {
 
 const rows = computed(() => Object.entries(props.params ?? {}).map(([key, v]) => {
   const use = props.use?.[key] ?? 'script'
-  return { key, text: text(v), use, both: use === 'both', swept: props.swept.has(key) }
-}))
-// swept first, then by name
-const script = computed(() => rows.value.filter((r) => r.use !== 'scheduler')
-  .sort((a, b) => Number(b.swept) - Number(a.swept) || a.key.localeCompare(b.key)))
-const scheduler = computed(() => rows.value.filter((r) => r.use !== 'script').sort((a, b) => a.key.localeCompare(b.key)))
-const shownScript = computed(() => {
-  const q = (filter.value ?? '').trim().toLowerCase()
-  return q ? script.value.filter((r) => r.key.toLowerCase().includes(q) || r.text.toLowerCase().includes(q)) : script.value
-})
+  const differs = props.baseline ? text(props.baseline[key]) !== text(v) : props.swept.has(key)
+  return { key, text: text(v), use, both: use === 'both', differs, base: props.baseline && differs ? text(props.baseline[key]) : undefined }
+}).sort((a, b) => a.key.localeCompare(b.key)))
+// A param the scheduler reads is the scheduler's even when the command
+// names it too (a time budget): it says how the cell was queued.
+const script = computed(() => rows.value.filter((r) => r.use === 'script'))
+const top = computed(() => script.value.filter((r) => r.differs))
+const rest = computed(() => script.value.filter((r) => !r.differs))
+const scheduler = computed(() => rows.value.filter((r) => r.use !== 'script'))
 
-const summary = computed(() => t('task.params_split', { script: script.value.length, scheduler: scheduler.value.length }))
+const restSummary = computed(() => [
+  rest.value.length ? t(props.baseline ? 'task.params_same' : 'task.params_rest', { n: rest.value.length }) : '',
+  scheduler.value.length ? t('plan.n_sched', { n: scheduler.value.length }) : '',
+].filter(Boolean).join(' · '))
 </script>
 
 <style scoped>
-.params-filter { max-width: 220px; }
-.params-filter :deep(.v-field__input) {
-  min-height: 28px;
-  padding-top: 0;
-  padding-bottom: 0;
-  font-size: var(--fs-meta);
+.label { margin: 6px 0 2px; font-size: var(--fs-micro); color: rgb(var(--v-theme-on-surface-variant)); }
+.line { display: flex; align-items: baseline; gap: 6px; min-width: 0; font-size: var(--fs-meta); line-height: 1.7; white-space: nowrap; }
+.k { color: rgb(var(--v-theme-on-surface-variant)); }
+.eq { color: rgb(var(--v-theme-on-surface-variant)); opacity: 0.6; }
+.v { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.top .v { font-weight: 500; color: rgb(var(--v-theme-on-surface)); }
+.was { margin-left: 8px; font-family: var(--font-sans, inherit); font-size: var(--fs-micro); color: rgb(var(--v-theme-on-surface-variant)); }
+.tag {
+  font-family: var(--font-sans, inherit); font-size: var(--fs-micro); padding: 0 5px; border-radius: 6px;
+  color: rgb(var(--v-theme-on-surface-variant)); border: 0.5px solid rgb(var(--v-theme-outline-variant));
 }
-.param-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
-  gap: 6px;
-}
-.param-cell {
-  padding: 6px 10px;
-  border-radius: 8px;
-  border: 0.5px solid rgb(var(--v-theme-outline-variant));
-  min-width: 0;
-}
-.param-cell.swept {
-  border-color: rgb(var(--v-theme-secondary), 0.6);
-  background: rgb(var(--v-theme-secondary), 0.08);
-}
-.param-cell.swept .param-val { color: rgb(var(--v-theme-secondary)); font-weight: 600; }
-.param-key {
-  font-size: var(--fs-micro);
-  color: rgb(var(--v-theme-on-surface-variant));
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.param-val {
-  font-size: var(--fs-base);
-  overflow-wrap: anywhere;
-  white-space: pre-wrap;
-}
-.param-tag {
-  font-size: var(--fs-micro);
-  padding: 0 5px;
-  border-radius: 6px;
-  border: 0.5px solid rgb(var(--v-theme-outline-variant));
-}
-.sched-line {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 12px;
-  margin-top: 8px;
-  font-size: var(--fs-meta);
-  color: rgb(var(--v-theme-on-surface-variant));
-}
-.sched-label { font-weight: 500; }
-.sched-item { overflow-wrap: anywhere; }
+.rest { margin-top: 8px; }
+.rest > summary { cursor: pointer; font-size: var(--fs-meta); color: rgb(var(--v-theme-on-surface-variant)); }
+.rest > summary:hover { color: rgb(var(--v-theme-on-surface)); }
+.cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 24px; margin-top: 4px; }
+@media (max-width: 720px) { .cols { grid-template-columns: minmax(0, 1fr); } }
 </style>

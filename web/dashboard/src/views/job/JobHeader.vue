@@ -43,9 +43,9 @@
     </div>
 
     <StaleStrip :targets="stale" class="mt-3" />
-    <CellBlocks :counts="counts" class="mt-3" />
+    <CellStrip :cells="cells ?? []" :counts="counts" :status-of="statusOf" class="mt-3" @open="(name) => $emit('openCell', name)" />
     <div class="job-counts">
-      <span v-for="c in countParts" :key="c.key" :style="c.css ? { color: c.css } : undefined">{{ c.text }}</span>
+      <span v-for="c in countParts" :key="c.key" :style="{ color: c.css }">{{ c.text }}</span>
     </div>
 
     <div v-if="sweepLine" class="job-sweep">{{ sweepLine }}</div>
@@ -56,9 +56,10 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { JobDetail, TaskView } from '@/types/api'
+import type { CellView } from '@/utils/jobCells'
 import { useProjectColors } from '@/composables/useProjectColors'
 import { useSnackbar } from '@/composables/useSnackbar'
-import CellBlocks from '@/components/CellBlocks.vue'
+import CellStrip from '@/components/CellStrip.vue'
 import StaleStrip from '@/components/StaleStrip.vue'
 import { isFrozen } from '@/utils/freshness'
 import { statusStyle } from '@/components/statusGrammar'
@@ -71,8 +72,11 @@ const props = defineProps<{
   detail: JobDetail
   /** params that vary across tasks, in display order */
   sweptParams?: string[]
-  /** the version each cell shows: what the sweep line counts */
-  cells?: TaskView[]
+  /** the experiment's cells in the plan's order: a column each in the
+   *  progress strip; the sweep line counts the versions they show */
+  cells?: CellView[]
+  /** the status to show for a version (overlays the local cancelling state) */
+  statusOf?: (v: TaskView) => string
   /** poll state model: render freshness + manual refresh */
   isPoll?: boolean
   refreshing?: boolean
@@ -83,6 +87,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   kill: []
+  openCell: [name: string]
   refresh: []
   archive: []
   unarchive: []
@@ -105,21 +110,30 @@ async function copyId() {
 }
 
 // The experiment's state IS its cell counts (backend summary of each
-// cell's shown version; it folds "killed" into "failed"). Only non-zero
-// counts are spelled out; no done/partial word on top.
+// cell's shown version). Only non-zero counts are spelled out, each in the
+// colour of its blocks; no done/partial word on top. The backend folds
+// "killed" into "failed": here killed is counted apart, in its neutral
+// colour — a person stopped those cells, nothing broke.
 const counts = computed(() => props.detail.job.tasks)
 const stale = computed(() => (isFrozen(props.detail.job)
   ? new Map([[props.detail.job.target, props.detail.job.refreshed_at ?? 0]])
   : new Map<string, number>()))
 const countParts = computed(() => {
   const c = counts.value
-  return [
-    { key: 'success', n: c.completed, text: `${c.completed} ${t('status.task.success')}`, css: '' },
-    { key: 'failed', n: c.failed, text: `${c.failed} ${t('status.task.failed')}`, css: statusStyle('task', 'failed').css },
-    { key: 'unknown', n: c.unknown ?? 0, text: `${c.unknown ?? 0} ${t('status.task.unknown')}`, css: statusStyle('task', 'unknown').css },
-    { key: 'running', n: c.running, text: `${c.running} ${t('status.task.running')}`, css: '' },
-    { key: 'pending', n: c.pending, text: `${c.pending} ${t('job.marker_queued')}`, css: '' },
-  ].filter((p) => p.n > 0)
+  const killed = c.killed ?? 0
+  const parts: [status: string, n: number, label?: string][] = [
+    ['success', c.completed],
+    ['failed', c.failed - killed],
+    ['killed', killed],
+    ['running', c.running],
+    ['unknown', c.unknown ?? 0],
+    ['pending', c.pending, t('job.marker_queued')],
+  ]
+  return parts.filter(([, n]) => n > 0).map(([status, n, label]) => ({
+    key: status,
+    text: `${n} ${label ?? t('status.task.' + status)}`,
+    css: statusStyle('task', status).css,
+  }))
 })
 
 // One activity marker: running beats queued; nothing when every cell has
@@ -132,11 +146,15 @@ const marker = computed(() => {
 
 // "Compares model × split · 8 cells": what the experiment varies, read from
 // the version each cell shows (× only when the cells are the full product).
+// Past a few params the names would be a paragraph: say how many (the
+// Cells table lists what each cell changes).
+const MAX_NAMED = 4
 const sweepLine = computed(() => {
   const swept = props.sweptParams ?? []
   if (!swept.length) return ''
-  const cells = props.cells ?? props.detail.tasks
+  const cells = props.cells?.map((c) => c.selected) ?? props.detail.tasks
   const n = cells.length
+  if (swept.length > MAX_NAMED) return t('job.compares_n', { n: swept.length, cells: t('job.n_tasks', n) })
   const product = swept.reduce((p, k) => p * new Set(cells.map((task) => JSON.stringify(task.params?.[k]))).size, 1)
   return t('job.compares', { params: swept.join(product === n ? ' × ' : ', '), cells: t('job.n_tasks', n) })
 })

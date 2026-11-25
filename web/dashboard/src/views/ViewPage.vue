@@ -82,6 +82,8 @@
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
+import { useDisplay } from 'vuetify'
+import { NAV_ROOM_BELOW, useNavRoom } from '@/composables/useNavRoom'
 import ProjectDot from '@/components/ProjectDot.vue'
 import ViewPanel from '@/components/views/ViewPanel.vue'
 import ViewCharts from '@/components/views/ViewCharts.vue'
@@ -97,6 +99,12 @@ import { useJobsListQuery } from '@/queries/useJobQueries'
 
 const props = defineProps<{ project: string; name: string }>()
 const { t } = useI18n()
+// This page brings a sidebar of its own (the project's views): beside the
+// navigation that is two bands before the table starts, so while it shows
+// (from 960px, see the styles) on a window that is not wide it takes the
+// navigation's room.
+const { width } = useDisplay()
+useNavRoom(() => width.value >= 960 && width.value < NAV_ROOM_BELOW)
 const route = useRoute()
 const router = useRouter()
 const viewsQuery = useViewsQuery(() => props.project)

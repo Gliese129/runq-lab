@@ -66,7 +66,7 @@
          only the views filed there. Drag a view onto a tab to file it. -->
     <SectionCards
       v-if="!picked && sections.length"
-      :sections="sections" :jobs="projectJobs" :views="projectViews" :drafts="allDrafts"
+      :sections="sections" :jobs="projectJobs" :views="projectViews" :drafts="allDrafts" :single="threeCol"
       @pick="(s) => (picked = s)" @drag="onViewDrag" @dragend="draggingView = ''"
     />
     <template v-else-if="viewGroups.length">
@@ -165,9 +165,13 @@ import SectionCards from '@/components/SectionCards.vue'
 import StatusLegend from '@/components/StatusLegend.vue'
 import StaleStrip from '@/components/StaleStrip.vue'
 import ChibiMascot from '@/components/ChibiMascot.vue'
-import { staleTargets } from '@/utils/freshness'
+import { frozenTargets } from '@/utils/freshness'
 import type { JobSummary } from '@/types/api'
 import { commonWordsByProject, filterJobs, groupJobs, SPLIT_MIN_WIDTH } from './jobListView'
+import { useNavRoom } from '@/composables/useNavRoom'
+
+/** Below this width the list beside the preview takes the navigation's room. */
+const PREVIEW_ROOM_BELOW = 1440
 import { useListKeys } from '@/composables/useListKeys'
 import { useViewsQuery } from '@/queries/useViewQueries'
 import { useDisplay } from 'vuetify'
@@ -259,7 +263,7 @@ const viewGroups = computed(() => {
     }))
 })
 
-const stale = computed(() => staleTargets(projectJobs.value))
+const stale = computed(() => frozenTargets(projectJobs.value))
 const projectJobs = computed(() =>
   projectArchived.value
     ? scopedJobs.value
@@ -269,6 +273,10 @@ const projectJobs = computed(() =>
 // jobs only. The picked experiment lives in ?exp=. ──
 const { width } = useDisplay()
 const threeCol = computed(() => width.value >= SPLIT_MIN_WIDTH)
+// Navigation, list and preview are the three bands: beside the preview the
+// section cards are one column, and a window that is still tight gives the
+// navigation's room to the list.
+useNavRoom(() => threeCol.value && width.value < PREVIEW_ROOM_BELOW)
 const route = useRoute()
 const selectedId = computed({
   // the ?exp= one while it is in the shown list, else the newest shown

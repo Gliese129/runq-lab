@@ -55,7 +55,7 @@ func TestMigrateBackfillsFirstBatch(t *testing.T) {
 }
 
 // A task whose run name the job has is a new version of that cell. Each
-// cell shows one version (pinned, else latest success, else latest); the job
+// cell shows one version (pinned, else the latest, whatever its status); the job
 // counts cells, ends by the selected versions and stays live while any
 // version runs.
 func TestAppendTasksAddsVersions(t *testing.T) {
@@ -122,16 +122,30 @@ func TestAppendTasksAddsVersions(t *testing.T) {
 		t.Fatalf("unpin: %s, %v", st, err)
 	}
 
-	// Running a succeeded cell again: the success stays selected, but the job
-	// is live until the new version ends.
+	// Running a succeeded cell again: the cell shows the new version at once
+	// (an early-stopped success must not hide the rerun), and a rerun that
+	// fails or is killed stays what the cell shows.
 	if _, err := s.AppendTasks(ctx, JobBatch{JobID: "jbaaaa0001", SubmittedAt: time.Now()}, []TaskRow{task("a2", "a", "running", 0)}); err != nil {
 		t.Fatal(err)
 	}
 	if j := job(); j.Status != "running" || j.TotalTasks != 2 {
 		t.Fatalf("rerun of a success: %s, total %d", j.Status, j.TotalTasks)
 	}
-	if got := live(); got[0] != "a1" {
-		t.Fatalf("live = %v, want the earlier success a1 while a2 runs", got)
+	if got := live(); len(got) != 2 || got[1] != "a2" {
+		t.Fatalf("live = %v, want the rerun a2 in place of the earlier success a1", got)
+	}
+	if err := s.UpdateTaskStatus(ctx, "a2", "killed", nil); err != nil {
+		t.Fatal(err)
+	}
+	if st, _, err := s.RefreshJob(ctx, "jbaaaa0001", false); err != nil || st != "partial" {
+		t.Fatalf("after the rerun was killed: %s, %v", st, err)
+	}
+	if got := live(); len(got) != 2 || got[1] != "a2" {
+		t.Fatalf("live = %v, want the killed rerun a2 (latest wins; a1 is a pin away)", got)
+	}
+	// The earlier success is one pin away.
+	if st, err := s.PinVersion(ctx, "jbaaaa0001", "a", "a1"); err != nil || st != "done" {
+		t.Fatalf("pin a1: %s, %v", st, err)
 	}
 }
 
@@ -200,7 +214,7 @@ func TestProjectJobStatusIgnoresSuperseded(t *testing.T) {
 }
 
 // <experiment>/<cell>[@vN] names a version: N counts from the cell's first,
-// no @vN is the selected one.
+// no @vN is the selected one (the latest, here a failed rerun).
 func TestResolveVersionRef(t *testing.T) {
 	s := batchTestStore(t)
 	ctx := context.Background()
@@ -216,7 +230,7 @@ func TestResolveVersionRef(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for ref, want := range map[string]string{"exaaaa0001/base": "v1", "exaaaa/base@v2": "v2", "exaaaa0001/base@v1": "v1"} {
+	for ref, want := range map[string]string{"exaaaa0001/base": "v2", "exaaaa/base@v2": "v2", "exaaaa0001/base@v1": "v1"} {
 		if got, err := s.ResolveTaskRef(ctx, ref); err != nil || got != want {
 			t.Errorf("%s = %q, %v; want %s", ref, got, err, want)
 		}

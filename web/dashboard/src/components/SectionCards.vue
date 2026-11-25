@@ -2,7 +2,7 @@
   <!-- A project at a glance: one card per section (a study) with a block
        per experiment, what needs a look, its drafts and its views. A card
        opens the section; a view chip opens the view. -->
-  <div class="section-cards">
+  <div class="section-cards" :class="{ single }">
     <div
       v-for="c in cards" :key="c.key" class="card" :class="{ quiet: !c.section }"
       role="button" tabindex="0"
@@ -31,20 +31,25 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { DraftView, JobSummary, Section } from '@/types/api'
 import type { ViewSummary } from '@/types/views'
-import { statusStyle } from './statusGrammar'
+import { blockStyle as grammarBlock } from './statusGrammar'
 
 const MAX_CHIPS = 3
-const props = defineProps<{ sections: Section[]; jobs: JobSummary[]; views: ViewSummary[]; drafts: DraftView[] }>()
+const props = defineProps<{
+  sections: Section[]
+  jobs: JobSummary[]
+  views: ViewSummary[]
+  drafts: DraftView[]
+  /** one card per row: the page shows a preview beside the cards, and card
+   *  columns next to it would be a fourth band */
+  single?: boolean
+}>()
 const emit = defineEmits<{ pick: [section: string]; drag: [name: string, e: DragEvent]; dragend: [] }>()
 const { t } = useI18n()
 
 const NEEDS_LOOK = new Set(['failed', 'partial'])
 const LIVE = new Set(['running', 'pending', 'paused'])
 
-function blockStyle(status: string) {
-  const s = statusStyle('job', status)
-  return s.hollow ? { border: `1px solid ${s.css}` } : { background: s.css }
-}
+const blockStyle = (status: string) => grammarBlock('job', status)
 
 const cards = computed(() => {
   const out = props.sections.map((s) => {
@@ -68,6 +73,13 @@ const cards = computed(() => {
 
 <style scoped>
 .section-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; margin-bottom: 18px; }
+/* One column: a card is a row — name, blocks and summary on a line, its
+   views after them — so the list stays short. */
+.section-cards.single { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.section-cards.single .card { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; padding: 8px 14px; }
+.section-cards.single .name { min-width: 120px; }
+.section-cards.single .blocks { margin: 0; }
+.section-cards.single .chips { margin-top: 0; flex-basis: 100%; }
 .card {
   padding: 12px 14px; border-radius: var(--radius); cursor: pointer; background: rgb(var(--v-theme-surface));
   border: var(--border-hairline) solid rgb(var(--v-theme-outline-variant));

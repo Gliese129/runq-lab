@@ -25,10 +25,10 @@ runq.result({"pass": stats.pass_at_k(correct)}, section="math")        # one row
 
 Two writers, two jobs:
 
-- `runq.log(metrics, step=)` — training curves (`metrics.jsonl`): loss, reward,
-  anything per step. Shown on the experiment's Curves tab and forwarded to a W&B
-  run linked with `runq.link("wandb", run)`. Keep the few the researcher watches
-  (RL reward) easy to find; pins on the Curves tab are theirs to set.
+- `runq.log(metrics, step=)` — training curves (`metrics.jsonl`): what someone
+  will read as a line over steps. Shown on the experiment's Curves tab and
+  forwarded to a W&B run linked with `runq.link("wandb", run)`. Which curves to
+  log, and in what order: "Curves a person can read" below.
 - `runq.result(values, section=, **axes)` — the rows a view shows (`results.jsonl`):
   evaluation results and progress snapshots. Not sent to W&B. Keep keys fixed per
   section; use null for unknown values. `step` orders snapshots but is not
@@ -39,6 +39,32 @@ Two writers, two jobs:
 - Checkpoints: write under `ctx.checkpoint_dir`. Every version of a cell has its own
   directory; explicitly reference an earlier version's checkpoint path to resume from it.
 - `runq.utils.atomic_write(path)` — tmp + fsync + rename for any output file.
+
+## Curves a person can read
+
+The Curves tab draws one chart per key, every cell overlaid, in sections by
+`log_group`, in the order the keys were first logged. A researcher opens it to
+answer "is this run doing what the experiment is about?" — lay the curves out
+for that:
+
+- **Mainline first.** Before writing the logging code, name the 3–6 curves that
+  answer the experiment's question (reward, the eval accuracy, the gap being
+  closed) and log them first, in a group of their own (`log_group("main")`), so
+  they open the page. Tell the researcher which they are and suggest pinning
+  them: a pin holds for every experiment of the project and is the
+  researcher's to set, on the Curves tab.
+- **One chart answers one question.** A key is a chart: log a number when its
+  curve is worth looking at, already aggregated (the mean over questions, as
+  `stats.est(...)` so it carries its error band).
+- **Per-question and per-sample values** go to `runq.result` (a row with axes,
+  shown as a table) or a file under `ctx.output_dir`. They are data to query;
+  as curves, hundreds of keys like `per_question/<id>` push the mainline off
+  the page.
+- **Diagnostics in groups of their own.** Throughput, memory, timings and alert
+  counters under `log_group("perf")` / `log_group("memory")`, after the mainline.
+- **`step=` on every `runq.log`, meaning the same in every cell** (e.g. the
+  update number), so cells line up on one x-axis and `runq wait --until
+  'step>=N'` has something to wait on.
 
 ## runq.stats — numbers with their error
 

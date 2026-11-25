@@ -33,6 +33,21 @@ describe('ViewTable', () => {
     expect(first[1].find('.vt-bar').exists()).toBe(true)
   })
 
+  it('cuts a long text key in the middle and keeps the whole value on hover', () => {
+    const path = '/home/2/un05102/fast/think-in-japanese-ab-merge-20261111/slime_grpo/configs/assets-ab-merge-g1.local.yaml'
+    const w = mount(ViewTable, {
+      props: { result: { ...result, row_keys: ['assets'], rows: [{ ...row('x', 1), key: { assets: path } }, { ...row('y', 2), key: { assets: 'short.yaml' } }] } },
+      global: { plugins: [createVuetify({ components: vComponents }), createI18n({ legacy: false, locale: 'en', messages: { en } })] },
+    })
+    const keys = w.findAll('tbody td.vt-key span')
+    expect(keys[0].text().length).toBe(32)
+    expect(keys[0].text()).toContain('…')
+    expect(keys[0].text().endsWith('g1.local.yaml')).toBe(true)
+    expect(keys[0].attributes('title')).toBe(path)
+    expect(keys[1].text()).toBe('short.yaml')
+    expect(keys[1].attributes('title')).toBeUndefined()
+  })
+
   it('sorts by a value column: high to low, low to high, then the view order', async () => {
     const w = render()
     const scores = () => w.findAll('tbody td.vt-num').map((td) => td.text())

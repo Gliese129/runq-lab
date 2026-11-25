@@ -286,7 +286,7 @@ func TestJobSummaryCountsLiveTasks(t *testing.T) {
 	if s.Tasks.Total != 2 || s.Tasks.Failed != 0 || s.Tasks.Running != 1 {
 		t.Fatalf("counts = %+v", s.Tasks)
 	}
-	// A rerun of a succeeded cell runs while the success stays selected:
+	// A newer version of a pinned cell runs while the pin stays selected:
 	// the job is running, and its counts say so.
 	tasks := []store.TaskRow{{ID: "v1", Status: "success"}, {ID: "v2", Status: "running", SupersededBy: "v1"}}
 	status, err := store.ProjectJobStatus(tasks)
@@ -402,6 +402,30 @@ func TestTaskParamUse(t *testing.T) {
 	for k, w := range want {
 		if v.ParamUse[k] != w {
 			t.Errorf("%s: %q, want %q (%v)", k, v.ParamUse[k], w, v.ParamUse)
+		}
+	}
+}
+
+// A live job's state ages in two steps: stale after 90 s (one quiet line),
+// frozen after ten minutes or when it was never read. A settled job is
+// neither.
+func TestJobSummaryFreshnessTiers(t *testing.T) {
+	ago := func(d time.Duration) *time.Time { at := time.Now().Add(-d); return &at }
+	for _, c := range []struct {
+		name          string
+		status        string
+		refreshed     *time.Time
+		stale, frozen bool
+	}{
+		{"fresh", "running", ago(30 * time.Second), false, false},
+		{"getting old", "running", ago(3 * time.Minute), true, false},
+		{"not read for ten minutes", "running", ago(11 * time.Minute), true, true},
+		{"never read", "pending", nil, true, true},
+		{"settled", "done", ago(time.Hour), false, false},
+	} {
+		s := BuildJobSummary(store.JobRow{ID: "jb", Status: c.status, RefreshedAt: c.refreshed}, nil)
+		if s.Stale != c.stale || s.Frozen != c.frozen {
+			t.Errorf("%s: stale %v frozen %v, want %v %v", c.name, s.Stale, s.Frozen, c.stale, c.frozen)
 		}
 	}
 }
