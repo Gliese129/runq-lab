@@ -153,6 +153,10 @@
           <span v-if="dragging" class="hint">{{ t('sections.drag_hint') }}</span>
         </nav>
 
+        <!-- A section's page: its views on top, its experiments below.
+             A section without views shows no empty block. -->
+        <SectionViewRows v-if="picked && sectionViews.length" :views="sectionViews" :active-tags="pickedTags" />
+
         <!-- Optional section overview cards (collapsed by default so jobs stay above the fold) -->
         <SectionCards
           v-if="cardsOpen && sections.length"
@@ -202,15 +206,6 @@
 
           <StatusLegend v-model="statusPick" :jobs="searched" class="status-inline" />
 
-          <button
-            v-if="picked && pickedSectionViews.length"
-            type="button"
-            class="section-views-chip"
-            @click="openSectionViews(picked)"
-          >
-            <v-icon size="13">mdi-table-eye</v-icon>
-            <span>{{ t('project.tab_views') }} {{ pickedSectionViews.length }}</span>
-          </button>
         </div>
 
         <template v-if="groups.length">
@@ -306,6 +301,7 @@ import StatusDot from '@/components/StatusDot.vue'
 import DraftRows from '@/components/DraftRows.vue'
 import SectionCards from '@/components/SectionCards.vue'
 import ProjectViewsCatalog from '@/components/ProjectViewsCatalog.vue'
+import SectionViewRows from '@/components/SectionViewRows.vue'
 import StatusLegend from '@/components/StatusLegend.vue'
 import StaleStrip from '@/components/StaleStrip.vue'
 import ChibiMascot from '@/components/ChibiMascot.vue'
@@ -398,7 +394,8 @@ const allDrafts = computed(() =>
 const projectDrafts = computed(() =>
   allDrafts.value.filter((d) => !picked.value || (d.section || 'unsorted') === picked.value),
 )
-const pickedSectionViews = computed(() =>
+// the picked section's views (tag filter applied), on top of its page
+const sectionViews = computed(() =>
   picked.value ? taggedViews.value.filter((v) => v.in_section === picked.value) : [],
 )
 
@@ -867,23 +864,6 @@ function openJob(j: JobSummary) {
   color: rgb(var(--v-theme-on-surface-variant));
 }
 .status-inline { margin-bottom: 0 !important; }
-.section-views-chip {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 10px;
-  border-radius: var(--radius);
-  font-size: var(--fs-meta);
-  color: rgb(var(--v-theme-primary));
-  background: rgb(var(--v-theme-primary), 0.08);
-  border: var(--border-hairline) solid rgb(var(--v-theme-primary), 0.3);
-  cursor: pointer;
-}
-.section-views-chip:hover {
-  border-color: rgb(var(--v-theme-primary), 0.6);
-}
-
 .bucket-title {
   font-size: var(--fs-meta);
   color: rgb(var(--v-theme-on-surface-variant));

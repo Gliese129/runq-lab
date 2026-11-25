@@ -1,87 +1,44 @@
 <template>
+  <!-- The active project as one tree, a branch per section: its experiment
+       count and dot (blue running, red failed), and — opened with the caret —
+       its views. A section opens its page (views on top, experiments below);
+       the section being looked at, or the one the open view or experiment
+       belongs to, opens by itself. Views filed under no section form the
+       last group. -->
   <div class="proj-tree" role="navigation" :aria-label="project">
-    <!-- Mode 1: Experiments + Sections -->
-    <div class="tree-head" :class="{ active: expsActive && !activeSection }">
-      <button
-        v-if="sections.length"
-        type="button"
-        class="tree-Caret"
-        :aria-expanded="expsOpen"
-        :aria-label="t('project.tab_experiments')"
-        @click.stop="expsOpen = !expsOpen"
-      >
-        <v-icon size="13">{{ expsOpen ? 'mdi-chevron-down' : 'mdi-chevron-right' }}</v-icon>
-      </button>
-      <span v-else class="tree-Caret-spacer" />
-      <router-link class="tree-link" :to="{ name: 'project', params: { project } }">
-        <v-icon size="14" class="tree-icon">mdi-format-list-bulleted</v-icon>
-        <span class="tree-label">{{ t('project.tab_experiments') }}</span>
-        <span class="tree-count">{{ activeJobs.length || jobCount }}</span>
-      </router-link>
-    </div>
-
-    <div v-if="expsOpen && sections.length" class="tree-children">
-      <router-link
-        v-for="s in sections"
-        :key="s.name"
-        class="tree-sub"
-        :class="{ on: expsActive && activeSection === s.name }"
-        :to="{ name: 'project', params: { project }, query: { section: s.name } }"
-        :title="sectionLabel(s.name)"
-      >
-        <StatusDot v-if="sectionState.get(s.name)" :status="sectionState.get(s.name)!" kind="job" :size="6" :still="sectionState.get(s.name) !== 'running'" />
-        <span v-else class="sub-bullet" />
-        <span class="sub-name">{{ sectionLabel(s.name) }}</span>
-        <span class="tree-count">{{ s.jobs }}</span>
-      </router-link>
-    </div>
-
-    <!-- Mode 2: Views grouped by section -->
-    <div class="tree-head" :class="{ active: viewsCatalogActive }">
-      <button
-        v-if="views.length"
-        type="button"
-        class="tree-Caret"
-        :aria-expanded="viewsOpen"
-        :aria-label="t('project.tab_views')"
-        @click.stop="viewsOpen = !viewsOpen"
-      >
-        <v-icon size="13">{{ viewsOpen ? 'mdi-chevron-down' : 'mdi-chevron-right' }}</v-icon>
-      </button>
-      <span v-else class="tree-Caret-spacer" />
-      <router-link class="tree-link" :to="{ name: 'project', params: { project }, query: { tab: 'views' } }">
-        <v-icon size="14" class="tree-icon">mdi-table-eye</v-icon>
-        <span class="tree-label">{{ t('project.tab_views') }}</span>
-        <span class="tree-count">{{ views.length }}</span>
-      </router-link>
-    </div>
-
-    <div v-if="viewsOpen && views.length" class="tree-children tree-views">
-      <div v-if="views.length > 6" class="tree-filter-wrap">
-        <v-icon size="12" class="filter-icon">mdi-magnify</v-icon>
-        <input
-          v-model="viewFilter"
-          type="text"
-          class="tree-filter"
-          :placeholder="t('settings.log_keyword')"
-          :aria-label="t('views.search_placeholder')"
-          @keydown.esc="viewFilter = ''"
+    <template v-for="s in branches" :key="s.key">
+      <div class="tree-head" :class="{ active: s.section && activeSection === s.section && route.name === 'project' }">
+        <button
+          v-if="s.views.length"
+          type="button"
+          class="tree-Caret"
+          :aria-expanded="isOpen(s.key)"
+          :aria-label="s.label"
+          @click.stop="toggle(s.key)"
         >
-        <button v-if="viewFilter" type="button" class="filter-clear" :aria-label="t('common.close')" @click="viewFilter = ''">
-          <v-icon size="12">mdi-close</v-icon>
+          <v-icon size="13">{{ isOpen(s.key) ? 'mdi-chevron-down' : 'mdi-chevron-right' }}</v-icon>
+        </button>
+        <span v-else class="tree-Caret-spacer" />
+        <router-link
+          v-if="s.section"
+          class="tree-link"
+          :to="{ name: 'project', params: { project }, query: { section: s.section } }"
+          :title="s.label"
+        >
+          <StatusDot v-if="sectionState.get(s.section)" :status="sectionState.get(s.section)!" kind="job" :size="6" :still="sectionState.get(s.section) !== 'running'" />
+          <span v-else class="sub-bullet" />
+          <span class="tree-label">{{ s.label }}</span>
+          <span class="tree-count">{{ s.jobs }}</span>
+        </router-link>
+        <button v-else type="button" class="tree-link plain" @click="toggle(s.key)">
+          <v-icon size="13" class="tree-icon">mdi-table-eye</v-icon>
+          <span class="tree-label">{{ s.label }}</span>
+          <span class="tree-count">{{ s.views.length }}</span>
         </button>
       </div>
-
-      <template v-for="g in viewGroups" :key="g.key">
+      <div v-if="isOpen(s.key) && s.views.length" class="tree-children">
         <router-link
-          v-if="g.section"
-          class="view-group-label link"
-          :to="{ name: 'project', params: { project }, query: { section: g.section } }"
-        >{{ g.label }}</router-link>
-        <div v-else class="view-group-label">{{ g.label }}</div>
-
-        <router-link
-          v-for="v in g.views"
+          v-for="v in s.views"
           :key="v.name"
           class="tree-view-item"
           :class="{ on: activeViewName === v.name }"
@@ -89,10 +46,8 @@
           :title="`${v.title || v.name} (${v.name})`"
           :to="{ name: 'view', params: { project, name: v.name } }"
         ><span class="view-text">{{ v.title || v.name }}</span></router-link>
-      </template>
-
-      <div v-if="!viewGroups.length" class="tree-empty">{{ t('views.empty_filter') }}</div>
-    </div>
+      </div>
+    </template>
   </div>
 </template>
 
@@ -103,8 +58,11 @@ import { useI18n } from 'vue-i18n'
 import { useSectionsQuery } from '@/queries/useDraftQueries'
 import { useViewsQuery } from '@/queries/useViewQueries'
 import { useJobsListQuery } from '@/queries/useJobQueries'
+import type { ViewSummary } from '@/types/views'
 import StatusDot from './StatusDot.vue'
 import { sectionDots } from '@/utils/sectionDots'
+
+const PROJECT_KEY = '_project'
 
 const props = defineProps<{ project: string; jobCount: number }>()
 const { t } = useI18n()
@@ -115,70 +73,63 @@ const viewsQuery = useViewsQuery(() => props.project)
 const jobsQuery = useJobsListQuery()
 
 const sections = computed(() => sectionsQuery.data.value ?? [])
-const views = computed(() => (Array.isArray(viewsQuery.data.value) ? viewsQuery.data.value : []))
+const views = computed<ViewSummary[]>(() => (Array.isArray(viewsQuery.data.value) ? viewsQuery.data.value : []))
 const activeJobs = computed(() =>
   (jobsQuery.data.value ?? []).filter((j) => !j.archived && j.project === props.project),
-)
-
-const inViewsContext = computed(
-  () => route.name === 'view' || (route.name === 'project' && route.query.tab === 'views'),
-)
-const expsActive = computed(
-  () => (route.name === 'project' && route.query.tab !== 'views') || route.name === 'job-detail' || route.name === 'task-detail',
-)
-const viewsCatalogActive = computed(
-  () => route.name === 'project' && route.query.tab === 'views',
-)
-const activeSection = computed(() =>
-  route.name === 'project' && typeof route.query.section === 'string' ? route.query.section : '',
-)
-const activeViewName = computed(() =>
-  route.name === 'view' ? String(route.params.name ?? '') : '',
-)
-
-const expsOpen = ref(!inViewsContext.value)
-const viewsOpen = ref(inViewsContext.value)
-const viewFilter = ref('')
-
-watch(
-  () => [props.project, inViewsContext.value] as const,
-  ([, isViews], prev) => {
-    if (!prev || prev[0] !== props.project) viewFilter.value = ''
-    expsOpen.value = !isViews
-    viewsOpen.value = isViews
-  },
 )
 
 function sectionLabel(name: string) {
   return name === 'unsorted' ? t('sections.unsorted') : name
 }
 
-// Per-section highest-priority attention state for micro-dot hints
 // blue while one of a section's experiments runs, red when one failed
 const sectionState = computed(() => sectionDots(activeJobs.value))
 
-const viewGroups = computed(() => {
-  const q = viewFilter.value.trim().toLowerCase()
-  const filtered = q
-    ? views.value.filter((v) =>
-        [v.title, v.name, v.in_section].some((s) => (s ?? '').toLowerCase().includes(q)),
-      )
-    : views.value
-  const order = sections.value.map((s) => s.name)
-  const by = new Map<string, typeof filtered>()
-  for (const v of filtered) {
-    const k = v.in_section || ''
+/** A branch per section (in the project's order), then the views filed
+ *  under no section. */
+const branches = computed(() => {
+  const by = new Map<string, ViewSummary[]>()
+  for (const v of views.value) {
+    const k = v.in_section || PROJECT_KEY
     by.set(k, [...(by.get(k) ?? []), v])
   }
-  return [...by.entries()]
-    .sort(([a], [b]) => (a === '' ? 1 : b === '' ? -1 : order.indexOf(a) - order.indexOf(b)))
-    .map(([k, vs]) => ({
-      key: k || '_project',
-      section: k,
-      label: k ? sectionLabel(k) : t('views.project_level'),
-      views: vs,
-    }))
+  const out = sections.value.map((s) => ({
+    key: s.name, section: s.name, label: sectionLabel(s.name), jobs: s.jobs, views: by.get(s.name) ?? [],
+  }))
+  const loose = by.get(PROJECT_KEY) ?? []
+  if (loose.length) out.push({ key: PROJECT_KEY, section: '', label: t('views.project_level_group'), jobs: 0, views: loose })
+  return out
 })
+
+const activeViewName = computed(() => (route.name === 'view' ? String(route.params.name ?? '') : ''))
+/** The section being looked at: the section page's, the open view's, or the
+ *  open experiment's. */
+const activeSection = computed(() => {
+  if (route.name === 'project') return typeof route.query.section === 'string' ? route.query.section : ''
+  if (route.name === 'view') {
+    const v = views.value.find((x) => x.name === activeViewName.value)
+    return v ? (v.in_section || PROJECT_KEY) : ''
+  }
+  if (route.params.jobId) {
+    const j = activeJobs.value.find((x) => x.id === route.params.jobId)
+    return j ? (j.section || 'unsorted') : ''
+  }
+  return ''
+})
+
+// Opened by hand, plus the active one (opened again whenever it changes).
+const opened = ref(new Set<string>())
+watch([() => props.project, activeSection], ([p], prev) => {
+  if (!prev || prev[0] !== p) opened.value = new Set()
+  if (activeSection.value) opened.value = new Set([...opened.value, activeSection.value])
+}, { immediate: true })
+const isOpen = (key: string) => opened.value.has(key)
+function toggle(key: string) {
+  const next = new Set(opened.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  opened.value = next
+}
 </script>
 
 <style scoped>
@@ -231,6 +182,8 @@ const viewGroups = computed(() => {
   font-size: var(--fs-meta);
 }
 .tree-icon { opacity: 0.85; flex: none; }
+.tree-link.plain { background: none; border: none; cursor: pointer; text-align: left; font: inherit; font-size: var(--fs-meta); }
+.tree-link .sub-bullet, .tree-link .status-dot { margin-right: 0; }
 .tree-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tree-count {
   font-size: var(--fs-micro);

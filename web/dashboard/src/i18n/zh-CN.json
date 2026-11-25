@@ -548,9 +548,10 @@
   "views.empty_project": "该项目还没有保存的视图",
   "views.empty_filter": "没有匹配的视图。",
   "views.move_section": "归入分区",
-  "views.open_section_jobs": "{n} 个实验 →",
   "preview.toggle": "预览计划（空格）",
   "preview.close": "关闭预览",
   "keys.jump_short": "快速跳转…",
-  "statusbar.target_hover": "{name} · 最近读取 {read} · 检查 {checked}"
+  "statusbar.target_hover": "{name} · 最近读取 {read} · 检查 {checked}",
+  "views.project_level_group": "项目级视图",
+  "views.open_section": "打开这个 section：它的视图和实验"
 }
