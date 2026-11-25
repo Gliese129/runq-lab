@@ -56,6 +56,8 @@ When the service serves the dashboard, `submit`, `ps` and `show` JSON carry a
 | `runq project ls` / `runq show <pj… \| name>` | List (with `pj…` ids) / inspect |
 | `runq archive <pj… \| name \| ex…> [--restore]` | Hide a project (and its experiments) or one experiment from default lists — reversible |
 | `runq rename <ex… \| pj… \| project-name> <new-name>` | Rename an experiment or a project; ids (and directories) never change |
+| `runq tag <ex…> <tag…>` · `runq tag --view <name> [--project p] <tag…>` · `--clear` | Replace an experiment's or a saved view's tags (kind of run, benchmark; lower-case words) |
+| `runq tag ls <project> [--json]` | The tags a project's experiments and views use, with counts — reuse them before adding a new one |
 
 ## Sections (how a project's experiments are grouped)
 

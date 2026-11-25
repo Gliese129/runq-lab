@@ -27,6 +27,10 @@ type JobConfig struct {
 	// Section names an existing section of the project; empty = the
 	// project's rules decide (no match = unsorted).
 	Section string `yaml:"section,omitempty" json:"section,omitempty"`
+	// Tags are the dimensions that cut across sections (kind of run,
+	// benchmark): a new experiment's, set from the file. An --into draft
+	// leaves the experiment's tags as they are (`runq tag` changes them).
+	Tags []string `yaml:"tags,omitempty" json:"tags,omitempty"`
 	// SectionID is the resolved section (set by the service, "" = unsorted);
 	// SourcePath is the job file as passed to submit (for path rules).
 	SectionID  string `yaml:"-" json:"section_id,omitempty"`

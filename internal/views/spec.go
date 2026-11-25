@@ -12,8 +12,12 @@ type Spec struct {
 	Name    string `json:"view" yaml:"view"`
 	Project string `json:"project" yaml:"project"`
 	Title   string `json:"title,omitempty" yaml:"title,omitempty"`
-	Jobs    any    `json:"jobs,omitempty" yaml:"jobs,omitempty"`
-	Section string `json:"section,omitempty" yaml:"section,omitempty"`
+	// Tags cut across sections (what kind of table, which benchmark). A
+	// file without tags: keeps the saved ones (`runq tag --view` sets
+	// them); tags: [] clears them.
+	Tags    []string `json:"tags,omitempty" yaml:"tags,omitempty"`
+	Jobs    any      `json:"jobs,omitempty" yaml:"jobs,omitempty"`
+	Section string   `json:"section,omitempty" yaml:"section,omitempty"`
 	// Producer limits the view to one writer's records: "" the versions'
 	// own runq.result, a name that scoring script's results. Unset reads
 	// every producer (the latest record per row wins).

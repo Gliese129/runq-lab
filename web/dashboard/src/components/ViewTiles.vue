@@ -9,7 +9,7 @@
     >
       <v-icon size="16" class="icon" aria-hidden="true">mdi-table-eye</v-icon>
       <span class="title">{{ v.title || v.name }}</span>
-      <span class="time">{{ relativeTime(v.updated_at) }}</span>
+      <span class="time"><TagChips :tags="v.tags" :active="activeTags" class="mr-2" />{{ relativeTime(v.updated_at) }}</span>
     </router-link>
   </div>
 </template>
@@ -17,8 +17,9 @@
 <script setup lang="ts">
 import type { ViewSummary } from '@/types/views'
 import { relativeTime } from '@/utils/relativeTime'
+import TagChips from './TagChips.vue'
 
-defineProps<{ views: ViewSummary[] }>()
+defineProps<{ views: ViewSummary[]; activeTags?: string[] }>()
 const emit = defineEmits<{ drag: [name: string, e: DragEvent]; dragend: [] }>()
 </script>
 

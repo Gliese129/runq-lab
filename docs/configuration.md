@@ -144,6 +144,9 @@ note: first run                 # optional: why this submission — for --into, 
                                 # the versions it made
 section: lr ablation            # optional; an existing section (`runq section ls`).
                                 # Omitted: the project's rules decide, else unsorted
+tags: [train, imagenet]         # optional: what cuts across sections (kind of run,
+                                # benchmark); lower-case words. A new experiment's;
+                                # `runq tag <ex…> <tag…>` changes them later
 
 fixed_params:                   # constants for every task (a sweep value of the
   seed: 42                      # same name overrides). A job with fixed_params

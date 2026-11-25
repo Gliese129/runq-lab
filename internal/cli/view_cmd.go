@@ -286,7 +286,7 @@ func init() {
 				return nil
 			}
 			for _, v := range list {
-				fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\n", v.Project, v.Name, v.Title)
+				fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\t%s\n", v.Project, v.Name, v.Title, strings.Join(v.Tags, " "))
 			}
 			return nil
 		})

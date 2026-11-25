@@ -89,3 +89,21 @@ func TestExportKeepsParamTypes(t *testing.T) {
 		t.Fatalf("row B x = %#v after round trip:\n%s", rows[1].Params["x"], raw)
 	}
 }
+
+// Tags survive an export: `runq export` → job.yaml → a new experiment.
+func TestExportKeepsTags(t *testing.T) {
+	raw, err := ExportYAML(ExportInput{Project: "p", Name: "lr sweep", Tags: []string{"eval", "polymath"}, Rows: []Row{{Run: "A", Params: TaskParams{"x": 1}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "tags: [eval, polymath]") {
+		t.Fatalf("tags missing from the export:\n%s", raw)
+	}
+	var cfg JobConfig
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Tags) != 2 || cfg.Tags[0] != "eval" {
+		t.Fatalf("tags after round trip = %v", cfg.Tags)
+	}
+}

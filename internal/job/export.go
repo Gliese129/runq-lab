@@ -28,6 +28,7 @@ type ExportInput struct {
 	Name           string
 	Description    string
 	Section        string // "" = left out; unsorted is written, so the rules do not re-sort it
+	Tags           []string
 	Target         string
 	Command        string
 	Overrides      *Overrides
@@ -92,6 +93,13 @@ func ExportYAML(in ExportInput) ([]byte, error) {
 	}
 	if in.Section != "" {
 		add("section", str(in.Section))
+	}
+	if len(in.Tags) > 0 {
+		tn := &yaml.Node{Kind: yaml.SequenceNode, Style: yaml.FlowStyle}
+		for _, t := range in.Tags {
+			tn.Content = append(tn.Content, str(t))
+		}
+		add("tags", tn)
 	}
 	if in.Target != "" {
 		add("target", str(in.Target))

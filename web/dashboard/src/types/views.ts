@@ -4,6 +4,8 @@ export interface ViewSummary {
   project: string
   name: string
   title: string
+  /** labels that cut across sections (kind of table, benchmark) */
+  tags?: string[]
   updated_at: number
   source_path: string
   /** the project section it is filed under; absent = project-level */
@@ -108,6 +110,7 @@ export interface ChartSpec {
 export interface ViewResult {
   name: string
   title: string
+  tags?: string[]
   generated_at: number
   sources: ViewSource[]
   extra: ViewExtra[]

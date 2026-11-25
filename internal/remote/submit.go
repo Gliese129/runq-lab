@@ -16,6 +16,7 @@ import (
 	"github.com/gliese129/runq-lab/internal/rfs"
 	"github.com/gliese129/runq-lab/internal/store"
 	"github.com/gliese129/runq-lab/internal/submitplan"
+	"github.com/gliese129/runq-lab/internal/tags"
 	"github.com/gliese129/runq-lab/internal/utils"
 	"github.com/gliese129/runq-lab/internal/workspace"
 )
@@ -281,9 +282,13 @@ func (b *Backend) Prepare(ctx context.Context, jobCfg job.JobConfig, proj *proje
 	if err != nil {
 		return "", nil, fmt.Errorf("marshal job config: %w", err)
 	}
+	jobTags, err := tags.Normalize(jobCfg.Tags)
+	if err != nil {
+		return "", nil, err
+	}
 	jobRow := store.JobRow{
 		ID: plan.JobID, ProjectName: plan.Project, Description: plan.Description,
-		Name: plan.Name, SectionID: jobCfg.SectionID, DraftID: jobCfg.DraftID, ConfigJSON: string(cfgJSON), Status: "pending",
+		Name: plan.Name, Tags: jobTags, SectionID: jobCfg.SectionID, DraftID: jobCfg.DraftID, ConfigJSON: string(cfgJSON), Status: "pending",
 		TotalTasks: len(plan.Tasks), Target: b.Cfg.Name, CreatedAt: now,
 	}
 

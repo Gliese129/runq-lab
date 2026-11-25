@@ -3,9 +3,12 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/gliese129/runq-lab/internal/tags"
 )
 
 // JobRow maps to the `jobs` table in SQLite.
@@ -15,9 +18,12 @@ type JobRow struct {
 	Description string
 	Name        string // display name; stored in the legacy `note` column
 	// SectionID is the job's section ("" = unsorted); Section is its name.
-	SectionID  string
-	Section    string
-	DraftID    string // the draft it was submitted from ("" = direct submit)
+	SectionID string
+	Section   string
+	DraftID   string // the draft it was submitted from ("" = direct submit)
+	// Tags cut across sections (kind of run, benchmark); normalized
+	// (tags.Normalize), stored as a JSON list.
+	Tags       []string
 	ConfigJSON string // serialized job.JobConfig (kept for UI to display original sweep config)
 	Status     string // pending / running / paused | done / failed / partial / killed (terminal)
 	TotalTasks int
@@ -45,11 +51,11 @@ func (s *Store) TouchJobRefreshedAt(ctx context.Context, jobID string, at time.T
 
 // InsertJob inserts a single job row.
 func (s *Store) InsertJob(ctx context.Context, j *JobRow) error {
-	query := `INSERT INTO jobs (id, project_name, description, note, config_json, status, total_tasks, target, created_at, section_id, draft_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	query := `INSERT INTO jobs (id, project_name, description, note, config_json, status, total_tasks, target, created_at, section_id, draft_id, tags)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	_, err := s.db.ExecContext(ctx, query,
 		j.ID, j.ProjectName, j.Description, j.Name, j.ConfigJSON,
-		j.Status, j.TotalTasks, targetOrDefault(j.Target), j.CreatedAt.Unix(), nullIfEmpty(j.SectionID), nullIfEmpty(j.DraftID),
+		j.Status, j.TotalTasks, targetOrDefault(j.Target), j.CreatedAt.Unix(), nullIfEmpty(j.SectionID), nullIfEmpty(j.DraftID), tagsJSON(j.Tags),
 	)
 	if err != nil {
 		return err
@@ -59,11 +65,11 @@ func (s *Store) InsertJob(ctx context.Context, j *JobRow) error {
 
 // InsertJobTx inserts a job row within an existing transaction.
 func (s *Store) InsertJobTx(ctx context.Context, tx *sql.Tx, j *JobRow) error {
-	query := `INSERT INTO jobs (id, project_name, description, note, config_json, status, total_tasks, target, created_at, section_id, draft_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	query := `INSERT INTO jobs (id, project_name, description, note, config_json, status, total_tasks, target, created_at, section_id, draft_id, tags)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	_, err := tx.ExecContext(ctx, query,
 		j.ID, j.ProjectName, j.Description, j.Name, j.ConfigJSON,
-		j.Status, j.TotalTasks, targetOrDefault(j.Target), j.CreatedAt.Unix(), nullIfEmpty(j.SectionID), nullIfEmpty(j.DraftID),
+		j.Status, j.TotalTasks, targetOrDefault(j.Target), j.CreatedAt.Unix(), nullIfEmpty(j.SectionID), nullIfEmpty(j.DraftID), tagsJSON(j.Tags),
 	)
 	if err != nil {
 		return err
@@ -206,7 +212,7 @@ func (s *Store) DeleteJob(ctx context.Context, jobID string) error {
 
 // allJobColumns lists every column in the jobs table.
 // Defined once so SELECT and Scan stay in sync.
-const allJobColumns = `id, project_name, description, note, config_json, status, total_tasks, target, created_at, finished_at, refreshed_at, archived_at, section_id, (SELECT name FROM sections WHERE sections.id = jobs.section_id), draft_id`
+const allJobColumns = `id, project_name, description, note, config_json, status, total_tasks, target, created_at, finished_at, refreshed_at, archived_at, section_id, (SELECT name FROM sections WHERE sections.id = jobs.section_id), draft_id, tags`
 
 // scanJob reads one result row into a JobRow.
 // Column order must match allJobColumns.
@@ -226,12 +232,13 @@ func scanJob(scanner interface{ Scan(dest ...any) error }) (*JobRow, error) {
 		sectionID   sql.NullString
 		section     sql.NullString
 		draftID     sql.NullString
+		tagList     sql.NullString
 	)
 
 	err := scanner.Scan(
 		&j.ID, &j.ProjectName, &description, &note, &j.ConfigJSON,
 		&j.Status, &j.TotalTasks, &target, &createdAt, &finishedAt, &refreshedAt, &archivedAt,
-		&sectionID, &section, &draftID,
+		&sectionID, &section, &draftID, &tagList,
 	)
 	if err != nil {
 		return nil, err
@@ -248,7 +255,19 @@ func scanJob(scanner interface{ Scan(dest ...any) error }) (*JobRow, error) {
 	j.FinishedAt = unixToNullTime(finishedAt)
 	j.RefreshedAt = unixToNullTime(refreshedAt)
 	j.ArchivedAt = unixToNullTime(archivedAt)
+	if tagList.String != "" {
+		_ = json.Unmarshal([]byte(tagList.String), &j.Tags)
+	}
 	return &j, nil
+}
+
+// tagsJSON is how a tag list is stored: NULL when empty, else a JSON list.
+func tagsJSON(t []string) any {
+	if len(t) == 0 {
+		return nil
+	}
+	raw, _ := json.Marshal(t)
+	return string(raw)
 }
 
 // targetOrDefault returns "local" when target is empty.
@@ -440,7 +459,7 @@ func (s *Store) UnarchiveJob(ctx context.Context, jobID string) error {
 // Inside an explicit project scope the cascade does not apply — you navigated
 // there on purpose. target filters by compute target; empty = no filter.
 func (s *Store) ListJobsVisible(ctx context.Context, projectName, target string) ([]JobRow, error) {
-	query := `SELECT j.id, j.project_name, j.description, j.note, j.config_json, j.status, j.total_tasks, j.target, j.created_at, j.finished_at, j.refreshed_at, j.archived_at, j.section_id, (SELECT name FROM sections WHERE sections.id = j.section_id), j.draft_id
+	query := `SELECT j.id, j.project_name, j.description, j.note, j.config_json, j.status, j.total_tasks, j.target, j.created_at, j.finished_at, j.refreshed_at, j.archived_at, j.section_id, (SELECT name FROM sections WHERE sections.id = j.section_id), j.draft_id, j.tags
 		FROM jobs j`
 	var where []string
 	var args []any
@@ -505,6 +524,36 @@ func (s *Store) RenameJob(ctx context.Context, ref, name string) (string, error)
 	if name == "" {
 		return "", fmt.Errorf("job name must not be empty")
 	}
+	id, err := s.jobIDForLabel(ctx, ref)
+	if err != nil {
+		return "", err
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE jobs SET note = ? WHERE id = ?`, name, id); err != nil {
+		return "", fmt.Errorf("rename job %s: %w", id, err)
+	}
+	return id, nil
+}
+
+// SetJobTags replaces a job's tags (normalized; an empty list clears them).
+// ref is a job id or a unique id prefix; the resolved id and the stored
+// tags are returned. Like the name, tags are labels: nothing on disk moves.
+func (s *Store) SetJobTags(ctx context.Context, ref string, list []string) (string, []string, error) {
+	norm, err := tags.Normalize(list)
+	if err != nil {
+		return "", nil, err
+	}
+	id, err := s.jobIDForLabel(ctx, ref)
+	if err != nil {
+		return "", nil, err
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE jobs SET tags = ? WHERE id = ?`, tagsJSON(norm), id); err != nil {
+		return "", nil, fmt.Errorf("tag job %s: %w", id, err)
+	}
+	return id, norm, nil
+}
+
+// jobIDForLabel resolves a job id or unique id prefix for a label change.
+func (s *Store) jobIDForLabel(ctx context.Context, ref string) (string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id FROM jobs WHERE id = ? OR id LIKE ? ORDER BY id`, ref, ref+"%")
 	if err != nil {
 		return "", err
@@ -528,9 +577,6 @@ func (s *Store) RenameJob(ctx context.Context, ref, name string) (string, error)
 		return "", fmt.Errorf("job %q not found", ref)
 	case len(ids) > 1:
 		return "", fmt.Errorf("job %q is ambiguous: %s", ref, strings.Join(ids, ", "))
-	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE jobs SET note = ? WHERE id = ?`, name, ids[0]); err != nil {
-		return "", fmt.Errorf("rename job %s: %w", ids[0], err)
 	}
 	return ids[0], nil
 }

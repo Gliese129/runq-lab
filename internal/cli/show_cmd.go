@@ -77,6 +77,9 @@ func showJob(cmd *cobra.Command, be backend.Backend, ref string, jsonOut bool) e
 	}
 	fmt.Printf("%s  %s\n", name, utils.IDColor(j.ID))
 	fmt.Printf("project %s · section %s · target %s · %s\n", j.Project, j.Section, j.Target, utils.StatusColor(j.Status))
+	if len(j.Tags) > 0 {
+		fmt.Printf("tags: %s\n", strings.Join(j.Tags, " "))
+	}
 	fmt.Printf("tasks: %d running, %d pending, %d failed, %d done\n", j.Tasks.Running, j.Tasks.Pending, j.Tasks.Failed, j.Tasks.Completed)
 	if j.DraftID != "" {
 		fmt.Printf("from draft %s\n", j.DraftID)

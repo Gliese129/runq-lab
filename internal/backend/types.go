@@ -50,6 +50,8 @@ type JobSummary struct {
 	DraftID string `json:"draft_id,omitempty"`
 	// Description is the job.yaml sentence behind the short note.
 	Description string `json:"description,omitempty"`
+	// Tags cut across sections (kind of run, benchmark).
+	Tags []string `json:"tags,omitempty"`
 	// Status: pending / running / paused while live; done / failed /
 	// partial / killed once terminal (see store.TerminalJobStatus).
 	Status       string         `json:"status"`

@@ -41,6 +41,8 @@ export interface JobSummary {
   draft_id?: string
   /** job.yaml description — the long sentence behind the short name */
   description?: string
+  /** labels that cut across sections (kind of run, benchmark) */
+  tags?: string[]
   /**
    * pending | running | paused while live; done | failed | partial | killed
    * once terminal (mirrors store.TerminalJobStatus — see statusGrammar for

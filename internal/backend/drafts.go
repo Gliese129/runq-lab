@@ -14,6 +14,7 @@ import (
 	"github.com/gliese129/runq-lab/internal/preflight"
 	"github.com/gliese129/runq-lab/internal/remote"
 	"github.com/gliese129/runq-lab/internal/store"
+	"github.com/gliese129/runq-lab/internal/tags"
 	"gopkg.in/yaml.v3"
 )
 
@@ -227,7 +228,16 @@ func parseDraftYAML(text string) (job.JobConfig, []string, error) {
 	if err := yaml.Unmarshal([]byte(text), &cfg); err != nil {
 		return cfg, nil, fmt.Errorf("parse job yaml: %w", err)
 	}
-	return cfg, cfg.NormalizeLegacy(), nil
+	t, err := tags.Normalize(cfg.Tags)
+	if err != nil {
+		return cfg, nil, err
+	}
+	cfg.Tags = t
+	warns := cfg.NormalizeLegacy()
+	if cfg.Into != "" && len(cfg.Tags) > 0 {
+		warns = append(warns, `"tags:" in an --into draft is ignored: the experiment keeps its tags (change them with runq tag <ex…> <tag…>)`)
+	}
+	return cfg, warns, nil
 }
 
 func (m *MultiBackend) draftResult(ctx context.Context, d *store.DraftRow) (*DraftResult, error) {
@@ -359,7 +369,7 @@ func (m *MultiBackend) DraftYAML(ctx context.Context, ref string) ([]byte, error
 
 func (m *MultiBackend) draftYAML(ctx context.Context, d *store.DraftRow, cfg job.JobConfig, rows []job.Row) ([]byte, error) {
 	in := job.ExportInput{DraftID: d.ID, Rev: d.Rev, Into: cfg.Into, Rerun: cfg.Rerun, Note: cfg.Note, Project: d.Project, Name: cfg.Name, Description: cfg.Description,
-		Section: cfg.Section, Target: d.Target, Command: cfg.Command, Overrides: cfg.Overrides,
+		Section: cfg.Section, Tags: cfg.Tags, Target: d.Target, Command: cfg.Command, Overrides: cfg.Overrides,
 		Baseline: cfg.Baseline, Rows: rows}
 	if proj, err := m.registry.GetCached(ctx, d.Project); err == nil {
 		for _, p := range proj.Params {

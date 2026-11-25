@@ -115,6 +115,7 @@ type ExtraCell struct {
 type Result struct {
 	Name        string            `json:"name"`
 	Title       string            `json:"title"`
+	Tags        []string          `json:"tags,omitempty"`
 	GeneratedAt int64             `json:"generated_at"`
 	Sources     []Source          `json:"sources"`
 	Extra       []ExtraCell       `json:"extra"`
@@ -217,7 +218,7 @@ func Render(s Spec, in Input, now int64) (*Result, error) {
 	if err := s.Validate(); err != nil {
 		return nil, err
 	}
-	out := &Result{Name: s.Name, Title: s.Title, GeneratedAt: now, Sources: in.Sources, Extra: []ExtraCell{}, Columns: append([]Column{}, s.Columns...), Rows: []Row{}, Legend: s.Legend, Charts: s.Charts, Highlight: s.Highlight, KeyFormats: s.KeyFormats}
+	out := &Result{Name: s.Name, Title: s.Title, Tags: s.Tags, GeneratedAt: now, Sources: in.Sources, Extra: []ExtraCell{}, Columns: append([]Column{}, s.Columns...), Rows: []Row{}, Legend: s.Legend, Charts: s.Charts, Highlight: s.Highlight, KeyFormats: s.KeyFormats}
 	if out.Title == "" {
 		out.Title = s.Name
 	}

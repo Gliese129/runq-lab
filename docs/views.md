@@ -79,6 +79,8 @@ on the version's filesystem. More than 50,000 identities produces a source warni
 ```yaml
 view: eval-progress
 project: example
+title: eval progress           # a few words; the section the view is filed under says the rest
+tags: [eval]                   # optional: kind of table, benchmark; a file without tags: keeps the saved ones
 section: eval
 rows: [split, condition]
 expect:

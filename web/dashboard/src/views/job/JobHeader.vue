@@ -6,6 +6,7 @@
         <span class="marker-dot" />{{ marker.text }}
       </span>
       <span v-if="detail.job.archived" class="marker archived">{{ t('job.archived_tag') }}</span>
+      <TagChips :tags="detail.job.tags" />
       <v-spacer />
       <v-btn
         v-if="isPoll" size="small" variant="text" icon
@@ -60,6 +61,7 @@ import type { CellView } from '@/utils/jobCells'
 import { useProjectColors } from '@/composables/useProjectColors'
 import { useSnackbar } from '@/composables/useSnackbar'
 import CellStrip from '@/components/CellStrip.vue'
+import TagChips from '@/components/TagChips.vue'
 import StaleStrip from '@/components/StaleStrip.vue'
 import { isFrozen } from '@/utils/freshness'
 import { statusStyle } from '@/components/statusGrammar'
