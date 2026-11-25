@@ -39,6 +39,8 @@ import (
 const (
 	markerScanInterval = 2 * time.Minute
 	probeAlignInterval = 15 * time.Minute
+	killRetryInterval  = 30 * time.Second
+	killAttemptBudget  = 15 * time.Second
 
 	// metricsIngestInterval: background incremental metrics pass (spec
 	// §8.1.4) — long interval spreads the IO into a steady trickle; the
@@ -142,6 +144,9 @@ type SSHBackend struct {
 	// nudgeCh wakes the sensor loop for one forced full pass. Capacity 1 +
 	// non-blocking send = concurrent nudges coalesce by construction.
 	nudgeCh chan struct{}
+	// killWake starts processing durable kill intent without waiting for a
+	// status or ingest pass. Multiple requests coalesce into one wakeup.
+	killWake chan struct{}
 
 	// admissionsInFlight counts SubmitJob and manual RetryTask calls between
 	// entry and return. It is incremented BEFORE the retired-gate check, so
@@ -248,6 +253,7 @@ func NewSSHBackend(cfg SSHBackendConfig) (*SSHBackend, error) {
 		scope:           store.NewLaneScope(t.Name, generation),
 		syncDone:        make(chan struct{}),
 		nudgeCh:         make(chan struct{}, 1),
+		killWake:        make(chan struct{}, 1),
 	}
 	// One scope, every query surface (RQ-75): the remote backend's probe/
 	// marker/heartbeat/orphan reads filter by the same ownership predicate.
@@ -272,8 +278,9 @@ func (b *SSHBackend) Start(ctx context.Context) error {
 	b.sched.Start()
 	loopCtx, cancel := context.WithCancel(ctx)
 	b.loopCancel = cancel
-	b.loopWG.Add(1)
+	b.loopWG.Add(2)
 	go b.sensorLoop(loopCtx)
+	go b.killLoop(loopCtx)
 	return nil
 }
 
@@ -371,14 +378,15 @@ func (b *SSHBackend) restoreLane(ctx context.Context) error {
 			continue
 		}
 		t := TaskRowToSchedulerTask(row)
+		if !t.MaxInflightExempt && (row.Status == "unknown" || row.ExternalID != "") {
+			b.pool.Reserve(row.ID)
+		}
 		switch {
 		case row.Status == "unknown":
-			b.pool.Reserve(row.ID)
 			t.Status = scheduler.StatusUnknown
 			b.queue.Restore(t)
 			restored++
 		case row.ExternalID != "":
-			b.pool.Reserve(row.ID)
 			t.Status = scheduler.StatusRunning
 			b.queue.Restore(t)
 			restored++
@@ -406,9 +414,7 @@ func (b *SSHBackend) restoreLane(ctx context.Context) error {
 //     don't leak) + background orphan detection (two-strike hysteresis)
 //
 // Both gated on HasInFlight: zero in-flight tasks = zero SSH traffic.
-// Request-driven verdict paths (kill and user-triggered refresh)
-// still arrive on API goroutines; the target's lifecycleMu serializes them
-// with this loop.
+// The separate cancellation loop shares the target's lifecycleMu.
 func (b *SSHBackend) sensorLoop(ctx context.Context) {
 	defer b.loopWG.Done()
 	ticker := time.NewTicker(markerScanInterval)
@@ -462,14 +468,10 @@ func withPassBudget(parent context.Context, stage func(context.Context)) {
 
 // sensorTick is one markerScanInterval's work.
 func (b *SSHBackend) sensorTick(parent context.Context, lastIngest, lastAlign *time.Time) {
-	inflight := false
-	withPassBudget(parent, func(ctx context.Context) {
-		var err error
-		if inflight, err = b.backend.HasInFlight(ctx); err == nil && inflight {
-			b.replayKillIntents(ctx)
-		}
-	})
-	if !inflight {
+	ctx, cancel := context.WithTimeout(parent, sensorPassBudget)
+	inflight, err := b.backend.HasInFlight(ctx)
+	cancel()
+	if err != nil || !inflight {
 		return
 	}
 
@@ -537,23 +539,42 @@ func (b *SSHBackend) sensorTick(parent context.Context, lastIngest, lastAlign *t
 	})
 }
 
-// replayKillIntents retries durable cancellations recovered after restart or
-// left pending by a transient scheduler error. Intents without an external id
-// remain owned and are settled by later evidence (or the explicit unknown
-// escape hatch); they are never converted into a false cancellation.
+func (b *SSHBackend) killLoop(ctx context.Context) {
+	defer b.loopWG.Done()
+	for {
+		b.replayKillIntents(ctx)
+		// Start the retry delay after a pass; a slow pass cannot accumulate
+		// ticks and immediately retry every failed cancellation.
+		timer := time.NewTimer(killRetryInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-b.killWake:
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
+}
+
+// Each version gets its own deadline. One slow scheduler command should
+// neither consume the rest of the batch's budget nor delay the next version.
 func (b *SSHBackend) replayKillIntents(ctx context.Context) {
-	rows, err := b.store.ListTasks(ctx, store.TaskFilter{Target: b.targetName, Scope: b.scope})
+	rows, err := b.store.ListTasks(ctx, store.TaskFilter{Scope: b.scope, KillRequested: true})
 	if err != nil {
-		b.logger.Warn("list durable kill intents failed", "error", err)
+		if ctx.Err() == nil {
+			b.logger.Warn("list durable kill intents failed", "error", err)
+		}
 		return
 	}
-	for i := range rows {
-		row := &rows[i]
-		terminal := row.Status == "success" || row.Status == "failed" || row.Status == "killed"
-		if !row.KillRequested || row.ExternalID == "" || terminal {
-			continue
+	for _, row := range rows {
+		if ctx.Err() != nil {
+			return
 		}
-		if _, err := b.backend.Kill(ctx, row.ID); err != nil {
+		attempt, cancel := context.WithTimeout(ctx, killAttemptBudget)
+		err := b.applyKillIntent(attempt, row)
+		cancel()
+		if err != nil && ctx.Err() == nil {
 			b.logger.Warn("replay durable kill intent failed", "task", row.ID, "error", err)
 		}
 	}
@@ -1144,7 +1165,10 @@ func (b *SSHBackend) SyncInfo(ctx context.Context) (refreshedAt int64, stale boo
 		return refreshedAt, false
 	}
 	age := time.Since(time.Unix(row.LastSuccess, 0))
-	if age > syncSoftTTL {
+	// Nudge only a lane that has not tried lately. One that keeps trying
+	// and failing (VPN down) is already on its own retry cadence; a nudge
+	// per read would turn every waiter's poll into a forced SSH pass.
+	if age > syncSoftTTL && time.Since(time.Unix(row.LastAttempt, 0)) > syncSoftTTL {
 		select {
 		case b.nudgeCh <- struct{}{}:
 		default: // a pass is already queued — coalesce
@@ -1306,74 +1330,77 @@ func (b *SSHBackend) KillTask(ctx context.Context, taskID string) error {
 		return fmt.Errorf("task %q moved to target generation %q; lane %q no longer owns it",
 			taskID, task.TargetGeneration, b.scope.Generation)
 	}
-	if settled, err := b.sched.TryKillPending(taskID, "runq"); err != nil {
-		return err
-	} else if settled {
+	defer b.wakeKillLoop()
+	return b.requestTaskKill(*task)
+}
+
+func (b *SSHBackend) wakeKillLoop() {
+	select {
+	case b.killWake <- struct{}{}:
+	default:
+	}
+}
+
+func (b *SSHBackend) requestTaskKill(task store.TaskRow) error {
+	if task.Settled(time.Now()) || (store.IsTerminalTaskStatus(task.Status) && task.ExternalID == "") {
 		return nil
 	}
-	// A manual retry can be between durable intent and pending publication.
-	// It owns no external process, so cancellation may terminalize that intent
-	// under the same lifecycle lock as RetryTask.
-	if settled, err := b.cancelRetryIntent(ctx, taskID); err != nil {
-		return err
-	} else if settled {
-		return nil
-	}
-	// Retry may have completed while cancelRetryIntent waited for the lock.
-	if settled, err := b.sched.TryKillPending(taskID, "runq"); err != nil {
-		return err
-	} else if settled {
-		return nil
-	}
-	if qt := b.queue.Get(taskID); qt != nil && (qt.Status == scheduler.StatusRunning || qt.Status == scheduler.StatusUnknown) {
-		if err := b.sched.RequestKill(taskID); err != nil {
+	if task.Status == "pending" && task.ExternalID == "" {
+		if settled, err := b.sched.TryKillPending(task.ID, "runq"); err != nil || settled {
 			return err
 		}
 	}
-	if err := b.backend.EnsureFresh(ctx, task.JobID, 0); err != nil {
-		return fmt.Errorf("reconcile before kill: %w", err)
+	return b.sched.RequestKill(task.ID)
+}
+
+func (b *SSHBackend) applyKillIntent(ctx context.Context, listed store.TaskRow) error {
+	if listed.ExternalID != "" {
+		return b.backend.ReplayKill(ctx, listed.ID)
 	}
-	task, err = b.store.GetTask(ctx, taskID)
+	if listed.Status == "pending" {
+		_, err := b.sched.TryKillRequestedPending(listed.ID, "runq")
+		return err
+	}
+	if listed.StatusSource == "retry" && listed.Status == "submitting" {
+		_, err := b.cancelRetryIntent(ctx, listed.ID)
+		return err
+	}
+	if listed.Status != "unknown" {
+		return nil // The in-flight submission will handle the intent on handoff.
+	}
+	ready, err := b.backend.ReconcileKillTask(ctx, listed.ID)
 	if err != nil {
-		return err
+		return fmt.Errorf("recover scheduler id before kill: %w", err)
 	}
-	// A settled terminal has nothing left to cancel; a guessed one (an
-	// inferred failure) may still run, so its cancel is sent (remote Kill).
-	if task == nil || task.Settled(time.Now()) {
+	if !ready {
 		return nil
 	}
-	if !b.scope.OwnsTask(*task) {
-		return fmt.Errorf("task %q moved to target generation %q during kill; lane %q no longer owns it",
-			taskID, task.TargetGeneration, b.scope.Generation)
-	}
-	// Reconciliation may have legally requeued a failed attempt.
-	if settled, err := b.sched.TryKillPending(taskID, "runq"); err != nil {
-		return err
-	} else if settled {
-		return nil
-	}
-	if qt := b.queue.Get(taskID); qt != nil && (qt.Status == scheduler.StatusRunning || qt.Status == scheduler.StatusUnknown) {
-		if err := b.sched.RequestKill(taskID); err != nil {
+	var hasExternalID bool
+	err = b.backend.WithLifecycleLock(func() error {
+		task, err := b.store.GetTask(ctx, listed.ID)
+		if err != nil || task == nil {
 			return err
 		}
-	}
-	// RQ-74: an `unknown` task with no external id has nothing to cancel and
-	// no verdict on the horizon if the submission truly never landed — the
-	// user's explicit kill is the escape hatch. Settling killed here is a
-	// DELIBERATE deviation from "killed only when no unmanaged job can
-	// exist": the user is taking responsibility for the (reconcile-checked,
-	// still-unresolved) residual risk. If a phantom cluster job does run,
-	// its marker is later swept as stale bookkeeping.
-	if task.Status == "unknown" && task.ExternalID == "" {
-		if qt := b.queue.Get(taskID); qt != nil && qt.Status == scheduler.StatusUnknown {
-			if err := b.sched.FinishTaskChecked(qt, scheduler.StatusKilled, map[string]any{"status_source": "runq"}); err != nil {
-				return fmt.Errorf("persist unknown task kill: %w", err)
-			}
+		if !task.KillRequested || !b.scope.OwnsTask(*task) || task.Settled(time.Now()) {
 			return nil
 		}
+		hasExternalID = task.ExternalID != ""
+		if hasExternalID || task.Status != "unknown" {
+			return nil
+		}
+		// Preserve the explicit escape hatch for an unknown submission
+		// after checking its receipt and wrapper for stronger evidence.
+		if qt := b.queue.Get(task.ID); qt != nil && qt.Status == scheduler.StatusUnknown {
+			fields := map[string]any{"status_source": "runq"}
+			store.FenceTaskStatusUpdate(fields, *task)
+			return b.sched.FinishTaskChecked(qt, scheduler.StatusKilled, fields)
+		}
+		return nil
+	})
+	if err != nil || !hasExternalID {
+		return err
 	}
-	_, err = b.backend.Kill(ctx, taskID)
-	return err
+	return b.backend.ReplayKill(ctx, listed.ID)
 }
 
 // cancelRetryIntent handles the durable pre-effect phase of a manual retry.
@@ -1386,7 +1413,7 @@ func (b *SSHBackend) cancelRetryIntent(ctx context.Context, taskID string) (bool
 			if err != nil {
 				return err
 			}
-			if row == nil || row.Status != "submitting" || row.StatusSource != "retry" || row.ExternalID != "" {
+			if row == nil || !row.KillRequested || row.Status != "submitting" || row.StatusSource != "retry" || row.ExternalID != "" {
 				return nil
 			}
 			if !b.scope.OwnsTask(*row) {
@@ -1558,88 +1585,23 @@ func (b *SSHBackend) JobResults(ctx context.Context, jobID string) (*JobResults,
 }
 
 func (b *SSHBackend) KillJob(ctx context.Context, jobID string) error {
-	// Kill supersedes the pause overlay. Clear the dispatch gate immediately,
-	// then always recompute the durable job projection after this cancellation
-	// pass, including partial-error paths that retain kill intent for replay.
-	b.sched.ClearPause(jobID)
-	defer b.sched.RefreshJobStatus(jobID)
-	var killErrs []error
-	// Settle locally-queued tasks first: they have no cluster job to cancel,
-	// and marking them killed here means backend.Kill (below) skips them as
-	// terminal instead of refusing over a missing external id. Queue-running
-	// tasks (submit in flight) get the kill flag instead (RQ-69): if the
-	// remote cancel below is refused for a missing external id, the flag
-	// settles them at their next lifecycle event instead of resubmitting.
-	for _, qt := range b.queue.ListByJob(jobID) {
-		switch qt.Status {
-		case scheduler.StatusPending:
-			settled, err := b.sched.TryKillPending(qt.ID, "runq")
-			if err != nil {
-				killErrs = append(killErrs, fmt.Errorf("persist queued task %s kill: %w", qt.ID, err))
-			} else if !settled {
-				if err := b.sched.RequestKill(qt.ID); err != nil {
-					killErrs = append(killErrs, err)
-				}
-			}
-		case scheduler.StatusRunning, scheduler.StatusUnknown:
-			if err := b.sched.RequestKill(qt.ID); err != nil {
-				killErrs = append(killErrs, err)
-			}
-		}
-	}
-	if err := b.backend.EnsureFresh(ctx, jobID, 0); err != nil {
-		killErrs = append(killErrs, fmt.Errorf("reconcile before kill: %w", err))
-		return errors.Join(killErrs...)
-	}
-	// Match KillTask's explicit escape hatch for outcome-unknown attempts
-	// whose submit handle was lost. A whole-job kill carries the same user
-	// intent and must not leave precisely those tasks behind forever.
 	rows, err := b.store.ListTasks(ctx, store.TaskFilter{JobID: jobID, Scope: b.scope})
 	if err != nil {
-		return fmt.Errorf("list tasks after reconcile: %w", err)
+		return err
 	}
-	for i := range rows {
-		task := &rows[i]
-		if task.Status == "pending" {
-			settled, err := b.sched.TryKillPending(task.ID, "runq")
-			if err != nil {
-				killErrs = append(killErrs, err)
-			} else if !settled {
-				if err := b.sched.RequestKill(task.ID); err != nil {
-					killErrs = append(killErrs, err)
-				}
-			}
-			continue
-		}
-		if task.Status == "submitting" && task.StatusSource == "retry" {
-			settled, err := b.cancelRetryIntent(ctx, task.ID)
-			if err != nil {
-				killErrs = append(killErrs, err)
-			} else if !settled {
-				if pending, err := b.sched.TryKillPending(task.ID, "runq"); err != nil {
-					killErrs = append(killErrs, err)
-				} else if !pending {
-					if err := b.sched.RequestKill(task.ID); err != nil {
-						killErrs = append(killErrs, err)
-					}
-				}
-			}
-			continue
-		}
-		if task.Status != "unknown" || task.ExternalID != "" {
-			continue
-		}
-		if qt := b.queue.Get(task.ID); qt != nil && qt.Status == scheduler.StatusUnknown {
-			if err := b.sched.FinishTaskChecked(qt, scheduler.StatusKilled, map[string]any{"status_source": "runq"}); err != nil {
-				killErrs = append(killErrs, fmt.Errorf("persist unknown task %s kill: %w", task.ID, err))
-			}
+	defer b.wakeKillLoop()
+	defer b.sched.RefreshJobStatus(jobID)
+	var killErrs []error
+	for _, task := range rows {
+		if err := b.requestTaskKill(task); err != nil {
+			killErrs = append(killErrs, fmt.Errorf("request task %s kill: %w", task.ID, err))
 		}
 	}
-	_, remoteErr := b.backend.Kill(ctx, jobID)
-	if remoteErr != nil {
-		killErrs = append(killErrs, remoteErr)
+	if err := errors.Join(killErrs...); err != nil {
+		return err
 	}
-	return errors.Join(killErrs...)
+	b.sched.ClearPause(jobID)
+	return nil
 }
 
 // ── Submit ────────────────────────────────────────────────────────────────

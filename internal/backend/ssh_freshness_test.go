@@ -230,3 +230,55 @@ func TestRefreshWaitsForItsOwnIssuedCycle(t *testing.T) {
 		t.Fatal("new pass did not wake waiter")
 	}
 }
+
+// A read of soft-stale data nudges the sensor only when the lane has not
+// tried lately: during an outage the lane keeps failing on its own cadence,
+// and readers (any number of `runq wait`s) must not add forced passes.
+func TestSyncInfoNudgesOnlyALaneThatHasNotTriedLately(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+	be := newFreshnessSSHBackend(t, st, "submit {{run_sh}}")
+	if _, err := st.DB().ExecContext(ctx, `INSERT INTO projects (name, config_json) VALUES ('p', '{}')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertJob(ctx, &store.JobRow{ID: "jb1", ProjectName: "p", Status: "running", TotalTasks: 1, Target: "hpc", CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertTask(ctx, &store.TaskRow{ID: "tk1", JobID: "jb1", ProjectName: "p", Command: "true", ParamsJSON: "{}",
+		Status: "running", ExternalID: "42", Target: "hpc", TargetGeneration: be.Generation(), TaskDir: t.TempDir(), EnqueuedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	be.recordTasksSync(errors.New("ssh: connect timed out"))
+	set := func(success, attempt time.Duration) {
+		now := time.Now()
+		if _, err := st.DB().ExecContext(ctx, `UPDATE sync_state SET last_success = ?, last_attempt = ? WHERE target = 'hpc'`,
+			now.Add(-success).Unix(), now.Add(-attempt).Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	drained := func() bool {
+		select {
+		case <-be.nudgeCh:
+			return true
+		default:
+			return false
+		}
+	}
+
+	set(time.Hour, 10*time.Second) // offline an hour, last try 10s ago
+	for range 20 {
+		be.SyncInfo(ctx)
+	}
+	if drained() {
+		t.Fatal("reads nudged a lane that is already retrying")
+	}
+	set(time.Hour, 10*time.Minute) // stale and nobody tried for 10 minutes
+	be.SyncInfo(ctx)
+	if !drained() {
+		t.Fatal("a stale lane that stopped trying was not nudged")
+	}
+}

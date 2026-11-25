@@ -39,7 +39,7 @@
   "task.observed_at": "观测于",
   "job.params": "参数",
   "job.step": "步骤",
-  "job.killed": "实验已终止",
+  "job.kill_requested": "已请求终止实验",
   "settings.title": "设置",
   "settings.appearance": "外观",
   "settings.theme": "主题",

@@ -106,6 +106,7 @@ export interface TimeEvidence {
 }
 
 export interface TaskView {
+  kill_requested?: boolean
   target?: string
   capabilities?: Capabilities
   refreshed_at?: number
@@ -289,9 +290,8 @@ export interface GPUSlot {
  * Backend self-description in three dimensions (mirrors Go Capabilities).
  * Feature bits: concept exists here at all → render or remove (never disable).
  * state_model: "poll" → surface staleness (refreshed_at) + manual refresh.
- * kill_async: kill is forwarded to an external scheduler; the task is marked
- *   "killed" as soon as the cancel command succeeds. Show a local transient
- *   "cancelling" state for the request; it clears on the next reconcile.
+ * kill_async: runq records the request before forwarding it to the scheduler.
+ *   A version keeps its confirmed status while kill_requested is set.
  */
 export interface Capabilities {
   gpu_map: boolean

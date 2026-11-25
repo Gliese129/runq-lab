@@ -95,6 +95,8 @@ type TaskRow struct {
 	// it) follows it, not the lane generation — which a config edit that
 	// moves no file (max_inflight) also changes. '' = not recorded.
 	Location string
+	// MaxInflightExempt is the slot policy captured when submit.cmd was rendered.
+	MaxInflightExempt bool
 }
 
 // TaskFilter holds optional filter criteria for ListTasks.
@@ -104,6 +106,8 @@ type TaskFilter struct {
 
 	// LiveOnly keeps each cell's selected version only (results and views).
 	LiveOnly bool
+	// KillRequested selects versions with a durable, unsettled cancellation.
+	KillRequested bool
 
 	Status string // filter by status; empty = no filter
 	JobID  string // filter by job; empty = no filter
@@ -123,7 +127,7 @@ const allTaskColumns = `id, job_id, project_name, command, params_json,
 	pid, start_time, log_path, working_dir, env_json,
 	resumable, extra_args, uid, timeout,
 	enqueued_at, started_at, finished_at, task_dir, target, external_id, status_source, kill_requested,
-	native_state, queue, failure_detail, target_generation, timing_json, run_name, batch_seq, superseded_by, version, location`
+	native_state, queue, failure_detail, target_generation, timing_json, run_name, batch_seq, superseded_by, version, location, max_inflight_exempt`
 
 // scanTask reads one result row into a TaskRow.
 // Column order must match allTaskColumns.
@@ -167,7 +171,7 @@ func scanTask(scanner interface{ Scan(dest ...any) error }) (*TaskRow, error) {
 		&resumable, &extraArgs, &uid, &timeout, &enqueuedAt, &startedAt, &finishedAt,
 		&taskDir, &target, &externalID, &statusSource, &killRequested,
 		&nativeState, &queue, &failureDetail, &targetGen, &timingJSON, &runName,
-		&batchSeq, &supersededBy, &version, &location,
+		&batchSeq, &supersededBy, &version, &location, &t.MaxInflightExempt,
 	)
 	if err != nil {
 		return nil, err
@@ -237,8 +241,8 @@ func (s *Store) InsertTaskTx(ctx context.Context, tx *sql.Tx, t *TaskRow) error 
 		pid, start_time, log_path, working_dir, env_json,
 		resumable, extra_args, uid, timeout,
 		enqueued_at, started_at, finished_at, task_dir, target, external_id, status_source, kill_requested,
-		native_state, queue, failure_detail, target_generation, timing_json, run_name, batch_seq, version, location
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		native_state, queue, failure_detail, target_generation, timing_json, run_name, batch_seq, version, location, max_inflight_exempt
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 	resumable := 0
 	if t.Resumable {
@@ -259,7 +263,7 @@ func (s *Store) InsertTaskTx(ctx context.Context, tx *sql.Tx, t *TaskRow) error 
 		nullTimeToUnix(t.StartedAt), nullTimeToUnix(t.FinishedAt),
 		nullString(t.TaskDir), targetOrDefault(t.Target), nullString(t.ExternalID), nullString(t.StatusSource), killRequested,
 		nullString(t.NativeState), nullString(t.Queue), nullString(t.FailureDetail),
-		t.TargetGeneration, nullString(t.TimingJSON), nullString(t.RunName), batchSeqOrFirst(t.BatchSeq), t.Version, t.Location,
+		t.TargetGeneration, nullString(t.TimingJSON), nullString(t.RunName), batchSeqOrFirst(t.BatchSeq), t.Version, t.Location, t.MaxInflightExempt,
 	)
 	return err
 }
@@ -326,16 +330,17 @@ func CarryTaskStatusFence(dst, src map[string]any) {
 }
 
 // SetTaskKillRequested durably records or clears user cancellation intent on
-// a non-terminal task. The conditional update prevents a racing request from
+// an unsettled task. The conditional update prevents a racing request from
 // attaching stale intent after the task has already settled.
 func (s *Store) SetTaskKillRequested(ctx context.Context, taskID string, requested bool) (bool, error) {
 	value := 0
 	if requested {
 		value = 1
 	}
+	settled, cutoff := SettledSQL(time.Now())
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE tasks SET kill_requested = ?
-		WHERE id = ? AND status NOT IN ('success', 'failed', 'killed')`, value, taskID)
+		WHERE id = ? AND NOT `+settled, value, taskID, cutoff)
 	if err != nil {
 		return false, err
 	}
@@ -514,6 +519,11 @@ func (s *Store) ListTasks(ctx context.Context, filter TaskFilter) ([]TaskRow, er
 	if filter.LiveOnly {
 		where = append(where, "superseded_by IS NULL")
 	}
+	if filter.KillRequested {
+		settled, cutoff := SettledSQL(time.Now())
+		where = append(where, "kill_requested = 1 AND NOT "+settled)
+		args = append(args, cutoff)
+	}
 	if filter.Target != "" {
 		where = append(where, "target = ?")
 		args = append(args, filter.Target)
@@ -569,6 +579,11 @@ func (s *Store) CountTasks(ctx context.Context, filter TaskFilter) (int, error) 
 	}
 	if filter.LiveOnly {
 		where = append(where, "superseded_by IS NULL")
+	}
+	if filter.KillRequested {
+		settled, cutoff := SettledSQL(time.Now())
+		where = append(where, "kill_requested = 1 AND NOT "+settled)
+		args = append(args, cutoff)
 	}
 	if filter.Target != "" {
 		where = append(where, "target = ?")

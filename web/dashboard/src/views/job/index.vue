@@ -605,7 +605,7 @@ async function killJob() {
   })
   if (!ok) return
   jobActions.kill.mutateAsync(props.jobId)
-    .then(() => snack.success(t('job.killed')))
+    .then(() => snack.info(t('job.kill_requested')))
     .catch((e: any) => snack.error(e?.message || t('common.error')))
 }
 

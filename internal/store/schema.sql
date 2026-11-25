@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     kill_requested INTEGER NOT NULL DEFAULT 0, -- durable user cancellation intent
     failure_detail TEXT,              -- RQ-74: verbatim failure evidence (scheduler stderr, exit code, rendered command) for pre-run failures
     target_generation TEXT NOT NULL DEFAULT '', -- RQ-75: semantic hash of the target config that owns this task (lane-generation routing)
+    max_inflight_exempt INTEGER NOT NULL DEFAULT 0, -- slot policy recorded with the rendered submission
     location     TEXT NOT NULL DEFAULT ''  -- the filesystem its task_dir is on: ssh:<user>@<host>:<port> | local:<controller id>
 );
 

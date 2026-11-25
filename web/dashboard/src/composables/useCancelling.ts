@@ -1,9 +1,7 @@
 import { ref } from 'vue'
 import type { TaskView } from '@/types/api'
 
-// Tasks with a kill in flight (kill_async backends only). Frontend-local
-// optimistic state — NEVER persisted (design philosophy #1: the DB records
-// only confirmed facts; "cancelling" is a hope, so it lives and dies here).
+// Optimistic state while the next poll loads the durable cancellation intent.
 // Module-level singleton so EVERY page (list, job detail, task detail)
 // renders the same transient state — the old copy lived inside the
 // jobDetail store and the list pages never saw it.
@@ -36,6 +34,7 @@ function prune(tasks: TaskView[]) {
 
 /** Status to render for a task: overlays the transient cancelling state. */
 function displayStatus(t: TaskView): string {
+  if (t.kill_requested) return 'cancelling'
   return cancelling.value.has(t.id) && t.status === 'running' ? 'cancelling' : t.status
 }
 

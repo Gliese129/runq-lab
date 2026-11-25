@@ -8,8 +8,8 @@ import (
 	"testing"
 )
 
-func TestMigrateAddsTimeoutToPreTimeoutTasksTable(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "pre-timeout.db")
+func TestMigrateAddsMissingTaskColumns(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-tasks.db")
 	oldSchema := strings.Replace(
 		schemaSQL,
 		"    timeout      INTEGER,            -- task timeout in seconds, nullable (0 = no timeout)\n",
@@ -19,6 +19,13 @@ func TestMigrateAddsTimeoutToPreTimeoutTasksTable(t *testing.T) {
 	if oldSchema == schemaSQL {
 		t.Fatal("test setup did not remove tasks.timeout from the old schema")
 	}
+	withoutExemption := strings.Replace(oldSchema,
+		"    max_inflight_exempt INTEGER NOT NULL DEFAULT 0, -- slot policy recorded with the rendered submission\n",
+		"", 1)
+	if withoutExemption == oldSchema {
+		t.Fatal("test setup did not remove tasks.max_inflight_exempt from the old schema")
+	}
+	oldSchema = withoutExemption
 
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
@@ -56,6 +63,9 @@ func TestMigrateAddsTimeoutToPreTimeoutTasksTable(t *testing.T) {
 	}
 	if task == nil || task.ID != "task" || task.Timeout != 0 {
 		t.Fatalf("GetTask after migration = %#v, want task with zero timeout", task)
+	}
+	if task.MaxInflightExempt {
+		t.Fatal("legacy task was exempted from max_inflight")
 	}
 
 	tasks, err := s.ListTasks(context.Background(), TaskFilter{JobID: "job"})

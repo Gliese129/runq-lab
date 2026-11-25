@@ -105,6 +105,53 @@ func (r *receiptRecorder) FinishTask(t *scheduler.Task, status scheduler.TaskSta
 func (r *receiptRecorder) ResumeUnknown(id string)  { r.resumed = append(r.resumed, id) }
 func (r *receiptRecorder) RequeueUnknown(id string) { r.requeued = append(r.requeued, id) }
 
+func TestReplayKillWaitsForSubmitReceipt(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	dir := t.TempDir()
+	_, taskID := seedTask(t, st, dir, "unknown", SourceSubmit)
+	if err := st.UpdateTaskStatus(ctx, taskID, "unknown", map[string]any{
+		"external_id": nil, "kill_requested": 1, "failure_detail": launchReceiptMarker + dir,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	base := receiptBase(dir)
+	if err := os.WriteFile(base+".started", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var commands []string
+	b := &Backend{
+		Cfg:   &config.TargetConfig{SubmitIDRegex: `Your job ([0-9]+)`, KillTemplate: "qdel {{ext_id}}"},
+		Store: st,
+		FS: newTestFSFromRunner(func(_ context.Context, command string) (string, error) {
+			commands = append(commands, command)
+			return "", nil
+		}),
+	}
+	if ready, err := b.ReconcileKillTask(ctx, taskID); err != nil || ready {
+		t.Fatalf("unfinished receipt ready=%v, err=%v", ready, err)
+	}
+	for suffix, value := range map[string]string{".out": "Your job 77\n", ".rc": "0\n"} {
+		if err := os.WriteFile(base+suffix, []byte(value), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ready, err := b.ReconcileKillTask(ctx, taskID); err != nil || !ready {
+		t.Fatalf("finished receipt ready=%v, err=%v", ready, err)
+	}
+	if err := b.ReplayKill(ctx, taskID); err != nil {
+		t.Fatal(err)
+	}
+	row, err := st.GetTask(ctx, taskID)
+	if err != nil || row.Status != "killed" || row.KillRequested || strings.Join(commands, ",") != "qdel '77'" {
+		t.Fatalf("replayed kill: row=%+v commands=%v err=%v", row, commands, err)
+	}
+}
+
 func TestUnknownLaunchSettledFromReceipt(t *testing.T) {
 	marker := "submit command interrupted mid-flight\n" + launchReceiptMarker + "<dir>/.submit.*"
 	for _, c := range []struct {

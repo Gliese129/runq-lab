@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/gliese129/runq-lab/internal/utils"
@@ -72,6 +73,15 @@ func (tc *TargetConfig) CheckHPC() []HPCCheckResult {
 	}
 
 	results = append(results, renderCheck("submit_template", "submit_template", tc.SubmitTemplate, true))
+	if len(tc.MaxInflightExemptParams) > 0 {
+		refs := HPCTemplateParamRefs(tc.SubmitTemplate)
+		for _, name := range tc.MaxInflightExemptParams {
+			if !slices.Contains(refs, name) {
+				results = append(results, HPCCheckResult{"max_inflight_exempt_params", "fail",
+					fmt.Sprintf("parameter %q is not used by submit_template", name)})
+			}
+		}
+	}
 
 	switch {
 	case tc.DataPath == "" && tc.Workspace != "":

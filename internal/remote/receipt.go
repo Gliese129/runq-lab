@@ -129,6 +129,10 @@ func (b *Backend) settleFromReceipt(ctx context.Context, loaded store.TaskRow) (
 	if err != nil {
 		return false, fmt.Errorf("task %s: %w", tk.ID, err)
 	}
+	return b.applySubmitReceipt(ctx, tk, r)
+}
+
+func (b *Backend) applySubmitReceipt(ctx context.Context, tk store.TaskRow, r submitReceipt) (bool, error) {
 	switch {
 	case r.finished && r.code == 0:
 		extID, perr := utils.ExtractSubmitID(r.out, b.Cfg.SubmitIDRegex)

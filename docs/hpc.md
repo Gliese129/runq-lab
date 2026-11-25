@@ -110,6 +110,19 @@ fixed_params: { group: your-group, ar_id: "9245", node_kind: node_f, h_rt: "4:00
 Leave `ar_id` out (or set it to `""`) and `-ar` is not passed. Confirm `-ar '9245'`
 appears in the submit line of `runq draft`.
 
+To let reserved jobs through when this target's ordinary queue is full,
+add this to the target entry in `~/.runq/config.yaml`:
+
+```yaml
+max_inflight_exempt_params: [ar_id]
+```
+
+A new version is exempt when the template renders a nonempty value or enabled
+switch for any listed parameter. Exempt versions can submit while the regular
+`max_inflight` slots are full. They use the same submission cadence and the
+cluster still enforces its own limits. runq saves the decision with each
+version at submission and restores it on restart.
+
 ## Optional segments in `submit_template`
 
 `[[...]]` is kept or dropped as a whole:

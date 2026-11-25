@@ -98,12 +98,24 @@ func SegmentSwitchParams(tmpl string) []string {
 // RenderSubmit is Render with optional [[...]] segments resolved first.
 // Params are looked up as vars["param.NAME"].
 func RenderSubmit(tmpl string, vars map[string]string) (string, error) {
+	cmd, _, err := renderSubmit(tmpl, vars, false)
+	return cmd, err
+}
+
+// RenderSubmitWithParams also reports which nonempty parameters and enabled
+// switches made it into the command after optional segments were resolved.
+func RenderSubmitWithParams(tmpl string, vars map[string]string) (string, []string, error) {
+	return renderSubmit(tmpl, vars, true)
+}
+
+func renderSubmit(tmpl string, vars map[string]string, collectParams bool) (string, []string, error) {
 	segs, err := parseSegments(tmpl)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	isSpace := func(c byte) bool { return c == ' ' || c == '\t' }
 	var out []byte
+	var params []string
 	last := 0
 	for _, s := range segs {
 		out = append(out, tmpl[last:s.start]...)
@@ -111,6 +123,9 @@ func RenderSubmit(tmpl string, vars map[string]string) (string, error) {
 		switch {
 		case s.flag != "" && Truthy(vars["param."+s.flagParam]):
 			out = append(out, s.flag...)
+			if collectParams {
+				params = append(params, s.flagParam)
+			}
 			continue
 		case s.param != "" && vars["param."+s.param] != "":
 			out = append(out, s.inner...)
@@ -127,7 +142,19 @@ func RenderSubmit(tmpl string, vars map[string]string) (string, error) {
 		}
 	}
 	out = append(out, tmpl[last:]...)
-	return Render(string(out), vars)
+	resolved := string(out)
+	cmd, err := Render(resolved, vars)
+	if err != nil {
+		return "", nil, err
+	}
+	if collectParams {
+		for _, match := range segmentParamRe.FindAllStringSubmatch(resolved, -1) {
+			if strings.TrimSpace(vars["param."+match[1]]) != "" {
+				params = append(params, match[1])
+			}
+		}
+	}
+	return cmd, params, nil
 }
 
 // Truthy reports whether a switch-style value means "on". Anything else —

@@ -192,8 +192,10 @@ func (s *Scheduler) ResumeUnknown(taskID string) {
 func (s *Scheduler) ReopenTask(taskID string) {
 	s.finishMu.Lock()
 	defer s.finishMu.Unlock()
-	if s.queue.Reopen(taskID) {
-		s.slots.Reserve(taskID)
+	if task := s.queue.Reopen(taskID); task != nil {
+		if !task.MaxInflightExempt {
+			s.slots.Reserve(taskID)
+		}
 		s.logger.Info("task reopened: live evidence after a provisional terminal", "task", taskID)
 	}
 }
@@ -366,6 +368,10 @@ func (s *Scheduler) finishTaskInner(task *Task, status TaskStatus, extra map[str
 		}
 		if merged["status_source"] != "inferred" {
 			merged["status_source"] = "runq"
+		} else {
+			// The background worker still owes this version a cancellation.
+			// A provisional failure does not prove the external job is gone.
+			merged["kill_requested"] = 1
 		}
 		extra = merged
 	}

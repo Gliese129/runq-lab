@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -43,6 +44,10 @@ type SubmitOpts struct {
 // facts of the task — exposed as {{param.*}} so per-task scheduler knobs
 // (walltime, queue, job name) can live in the sweep.
 func renderSubmitCmd(tmpl string, t submitplan.PlannedTask, plan submitplan.Plan, runsh string) (string, error) {
+	return utils.RenderSubmit(tmpl, submitTemplateVars(t, plan, runsh))
+}
+
+func submitTemplateVars(t submitplan.PlannedTask, plan submitplan.Plan, runsh string) map[string]string {
 	vars := map[string]string{
 		"run_sh":   runsh,
 		"gpus":     strconv.Itoa(t.GPUsNeeded),
@@ -61,7 +66,7 @@ func renderSubmitCmd(tmpl string, t submitplan.PlannedTask, plan submitplan.Plan
 		}
 		vars["param."+name] = fmt.Sprintf("%v", value)
 	}
-	return utils.RenderSubmit(tmpl, vars)
+	return vars
 }
 
 // envPrelude assembles this lane's execution environment through THE
@@ -315,7 +320,7 @@ func (b *Backend) Prepare(ctx context.Context, jobCfg job.JobConfig, proj *proje
 		if err := b.FS.WriteFile(runsh, []byte(b.buildRunScript(t, plan)), 0o755); err != nil {
 			return plan.JobID, rows, fmt.Errorf("write run.sh for %s: %w", t.TaskID, err)
 		}
-		cmd, err := renderSubmitCmd(b.Cfg.SubmitTemplate, t, plan, runsh)
+		cmd, renderedParams, err := utils.RenderSubmitWithParams(b.Cfg.SubmitTemplate, submitTemplateVars(t, plan, runsh))
 		if err != nil {
 			return plan.JobID, rows, fmt.Errorf("render submit_template for %s: %w", t.TaskID, err)
 		}
@@ -332,6 +337,9 @@ func (b *Backend) Prepare(ctx context.Context, jobCfg job.JobConfig, proj *proje
 		// happen until the job and every pending task commit together below.
 		row := planToTaskRow(t, plan, now, "", b.Cfg.Name, b.generation())
 		row.Location = b.Location
+		row.MaxInflightExempt = slices.ContainsFunc(b.Cfg.MaxInflightExemptParams, func(param string) bool {
+			return slices.Contains(renderedParams, param)
+		})
 		rows = append(rows, row)
 	}
 

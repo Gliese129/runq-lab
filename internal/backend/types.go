@@ -146,6 +146,7 @@ type TaskView struct {
 	LastOutputAt   *int64                        `json:"last_output_at,omitempty"`
 	Project        string                        `json:"project,omitempty"`
 	Status         string                        `json:"status"`
+	KillRequested  bool                          `json:"kill_requested,omitempty"`
 	Params         map[string]any                `json:"params"`
 	Metrics        map[string]float64            `json:"metrics,omitempty"`
 	CurrentStep    *int                          `json:"current_step,omitempty"`
@@ -315,11 +316,9 @@ type Capabilities struct {
 	StateModel string `json:"state_model"`
 	// Action semantics — kill is forwarded to an external scheduler (e.g.
 	// qdel/scancel) rather than signalling a local process. The task is
-	// marked "killed" locally as soon as the cancel command itself succeeds;
-	// it is never marked killed unless that command returned success (the
-	// kill never lies). UIs may show a transient local "cancelling" state for
-	// the duration of the request — it clears on the next reconcile, which
-	// usually already shows "killed".
+	// marked "killed" once cancellation is confirmed. A successful reply to
+	// a kill request acknowledges durable intent; kill_requested exposes it
+	// while the task's status still reflects the last confirmed observation.
 	KillAsync bool `json:"kill_async"`
 	// SubmitPreview — the backend can render exactly what WOULD be
 	// submitted (run.sh + submit command) with zero side effects.

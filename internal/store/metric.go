@@ -107,8 +107,13 @@ func mergeMetricSummariesTx(ctx context.Context, tx *sql.Tx, rows []MetricSummar
 // and "accounted" must be inseparable: a crash between merging a delta
 // and advancing the mark would replay the delta and inflate count/sum
 // (the exact disease that killed the markless full reap).
+//
+// latestStep, when set, is the newest step in this delta. It is saved in the
+// same transaction as the offset: once the offset moves past a line, that
+// line is never read again, so a step stored later (after the other files
+// of the pass) could be lost for good when one of them fails.
 func (s *Store) ApplyIngestDelta(ctx context.Context, taskID string, rebuild bool,
-	summaries []MetricSummaryRow, mark IngestMark) error {
+	summaries []MetricSummaryRow, mark IngestMark, latestStep *float64) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -136,6 +141,14 @@ func (s *Store) ApplyIngestDelta(ctx context.Context, taskID string, rebuild boo
 			final = excluded.final`,
 		taskID, mark.Size, mark.Offset, final); err != nil {
 		return err
+	}
+	if latestStep != nil {
+		// observed_at 0 = step known, no full observation receipt yet
+		// (readers see it as nil); ObserveSource fills it in later.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO source_observations(source_id, observed_at, step) VALUES(?, 0, ?)
+			ON CONFLICT(source_id) DO UPDATE SET step = excluded.step`, taskID, *latestStep); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
