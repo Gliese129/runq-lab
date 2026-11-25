@@ -548,9 +548,10 @@
   "views.empty_project": "このプロジェクトにはまだ保存されたビューがありません",
   "views.empty_filter": "一致するビューはありません。",
   "views.move_section": "セクションへ移動",
-  "views.open_section_jobs": "実験 {n} 件 →",
   "preview.toggle": "計画をプレビュー（Space）",
   "preview.close": "プレビューを閉じる",
   "keys.jump_short": "移動…",
-  "statusbar.target_hover": "{name} · 最終読み取り {read} · 確認 {checked}"
+  "statusbar.target_hover": "{name} · 最終読み取り {read} · 確認 {checked}",
+  "views.project_level_group": "プロジェクト全体のビュー",
+  "views.open_section": "このセクションを開く：ビューと実験"
 }

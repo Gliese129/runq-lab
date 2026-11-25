@@ -548,9 +548,10 @@
   "views.empty_project": "No saved views in this project yet",
   "views.empty_filter": "No views match this filter.",
   "views.move_section": "File under section",
-  "views.open_section_jobs": "{n} exp →",
   "preview.toggle": "Preview plan (Space)",
   "preview.close": "Close preview",
   "keys.jump_short": "Jump…",
-  "statusbar.target_hover": "{name} · last read {read} · checked {checked}"
+  "statusbar.target_hover": "{name} · last read {read} · checked {checked}",
+  "views.project_level_group": "Project-level views",
+  "views.open_section": "Open this section: its views and experiments"
 }

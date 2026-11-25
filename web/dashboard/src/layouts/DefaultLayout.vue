@@ -422,12 +422,13 @@ const breadcrumbs = computed(() => {
     items.push({ title: t('project.tab_views'), disabled: true })
   }
   if (route.name === 'view' && route.params.name) {
-    items.push({
-      title: t('project.tab_views'),
-      to: { name: 'project', params: { project: route.params.project }, query: { tab: 'views' } },
-    })
+    // project / section / view: the section links to its page; a view filed
+    // under no section goes to the project's views
     const viewName = String(route.params.name)
     const found = (crumbViews.data.value ?? []).find((v) => v.name === viewName)
+    items.push(found?.in_section
+      ? { title: found.in_section, to: { name: 'project', params: { project: route.params.project }, query: { section: found.in_section } } }
+      : { title: t('views.project_level_group'), to: { name: 'project', params: { project: route.params.project }, query: { tab: 'views' } } })
     items.push({
       title: middleEllipsis(found?.title || viewName, 52),
       disabled: true,

@@ -168,6 +168,66 @@ describe('Project UX overhaul', () => {
     expect(wrapper.text()).toContain('Seed fix comparison view 6')
   })
 
+  it('shows a section page as its views on top and its experiments below', async () => {
+    const { router, plugins } = createTestEnv()
+    await router.push('/projects/tij-slime?section=F-round')
+    const wrapper = mount({ template: '<router-view />' }, { global: { plugins } })
+    await flushPromises()
+
+    const block = wrapper.find('.section-views')
+    expect(block.exists()).toBe(true)
+    expect(block.findAll('.sv-row').length).toBe(5)
+    expect(block.text()).toContain('F round study view number 1')
+    // the experiments follow, and the old "Views N" shortcut is gone
+    expect(wrapper.text()).toContain('Peer full suite')
+    expect(wrapper.find('.section-views-chip').exists()).toBe(false)
+    expect(wrapper.html().indexOf('section-views')).toBeLessThan(wrapper.html().indexOf('Peer full suite'))
+  })
+
+  it('shows no empty views block for a section without views', async () => {
+    const { router, plugins } = createTestEnv()
+    await router.push('/projects/tij-slime?section=A1')
+    const wrapper = mount({ template: '<router-view />' }, { global: { plugins } })
+    await flushPromises()
+    expect(wrapper.find('.section-views').exists()).toBe(false)
+    expect(wrapper.text()).toContain('A1 baseline')
+  })
+
+  it('keeps the picked section when switching between experiments and the views index', async () => {
+    const { router, plugins } = createTestEnv()
+    await router.push('/projects/tij-slime?section=F-round')
+    const wrapper = mount({ template: '<router-view />' }, { global: { plugins } })
+    await flushPromises()
+    await wrapper.findAll('.mode-tab')[1].trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query).toMatchObject({ tab: 'views', section: 'F-round' })
+    expect(wrapper.findAll('.catalog-row').length).toBe(5)
+    // a group title opens that section's page
+    const title = wrapper.find('.group-title.link')
+    expect(title.attributes('href')).toContain('section=F-round')
+    await wrapper.findAll('.mode-tab')[0].trigger('click')
+    await new Promise((r) => setTimeout(r, 0))
+    await flushPromises()
+    expect(router.currentRoute.value.query.section).toBe('F-round')
+    expect(router.currentRoute.value.query.tab).toBeUndefined()
+  })
+
+  it('draws the sidebar as one tree of sections, opening the one the view belongs to', async () => {
+    const { router, plugins } = createTestEnv()
+    await router.push('/projects/tij-slime/views/f-round-3')
+    const wrapper = mount(ProjectSidebarTree, {
+      props: { project: 'tij-slime', jobCount: 2 },
+      global: { plugins },
+    })
+    await flushPromises()
+    const labels = wrapper.findAll('.tree-label').map((l) => l.text())
+    expect(labels).toEqual(['Unsorted', 'F-round', 'A1', 'Project-level views'])
+    // F-round is open (its 5 views), the project-level group is not
+    expect(wrapper.findAll('.tree-view-item').length).toBe(5)
+    expect(wrapper.find('.tree-view-item.on').text()).toContain('F round study view number 3')
+    expect(wrapper.text()).not.toContain('Experiments')
+  })
+
   it('expands views in ProjectSidebarTree automatically when visiting a View route', async () => {
     const { router, plugins } = createTestEnv()
     await router.push('/projects/tij-slime/views/seed-fix-6')

@@ -4,6 +4,14 @@
 
 ### Changed
 
+- Dashboard: a section is where its views and experiments meet. The
+  sidebar is one tree of the project's sections (experiment count, dot) with
+  each section's views under it, and a group for views filed under no
+  section; the section in view opens by itself. A section's page lists its
+  views (title, tags, last update) above its experiments; the Views mode is
+  the index of all views by section, each group heading opening its section,
+  and both modes keep the same `?section=`. A view's crumbs read project /
+  section / title, and its "Reads every experiment in …" line opens them.
 - A cell shows its pinned version, else its **latest** one, whatever its
   status (it used to prefer the latest success). A rerun is what the cell shows
   as soon as it is submitted, so an early-stopped success no longer hides the

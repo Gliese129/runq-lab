@@ -16,18 +16,20 @@
 
       <header class="view-header">
         <div class="min-w-0 flex-grow-1">
+          <!-- project / section: a view belongs to its section's page (its
+               views and experiments together) -->
           <div class="crumbs">
             <router-link :to="{ name: 'project', params: { project } }">{{ project }}</router-link>
             <span aria-hidden="true">/</span>
-            <router-link :to="{ name: 'project', params: { project }, query: { tab: 'views' } }">{{ t('project.tab_views') }}</router-link>
-            <span aria-hidden="true">/</span>
             <router-link v-if="inSection" :to="{ name: 'project', params: { project }, query: { section: inSection } }">{{ inSection }}</router-link>
-            <span v-else>{{ t('views.project_level') }}</span>
+            <router-link v-else :to="{ name: 'project', params: { project }, query: { tab: 'views' } }">{{ t('views.project_level_group') }}</router-link>
           </div>
           <h1 class="view-title">{{ title }} <TagChips :tags="tags" class="ml-1" /></h1>
-          <div class="view-scope">
-            {{ inSection ? t('views.scope_section', { section: inSection, n: sectionCount }) : t('views.scope_project') }}
-          </div>
+          <!-- what the view reads, linked to those experiments -->
+          <router-link
+            class="view-scope"
+            :to="inSection ? { name: 'project', params: { project }, query: { section: inSection } } : { name: 'project', params: { project } }"
+          >{{ inSection ? t('views.scope_section', { section: inSection, n: sectionCount }) : t('views.scope_project') }}</router-link>
           <div class="view-meta">
             <code>{{ name }}</code>
             <span v-for="e in result?.extra ?? []" :key="e.name" class="extra">{{ e.name }}<template v-if="e.agg">[{{ e.agg }}]</template> = {{ e.text }}</span>
@@ -169,7 +171,8 @@ const exportText = (format: 'latex' | 'markdown' | 'csv') => viewsApi.exportText
 .crumbs { display: flex; flex-wrap: wrap; gap: 6px; font-size: var(--fs-meta); color: rgb(var(--v-theme-on-surface-variant)); margin-bottom: 2px; }
 .crumbs a { color: inherit; text-decoration: none; }
 .crumbs a:hover { color: rgb(var(--v-theme-on-surface)); text-decoration: underline; }
-.view-scope { font-size: var(--fs-meta); color: rgb(var(--v-theme-on-surface-variant)); margin-top: 4px; }
+.view-scope { font-size: var(--fs-meta); color: rgb(var(--v-theme-on-surface-variant)); margin-top: 4px; display: inline-block; text-decoration: none; }
+.view-scope:hover { color: rgb(var(--v-theme-on-surface)); text-decoration: underline; text-underline-offset: 2px; }
 .view-header { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 14px; }
 .view-title { font-size: var(--fs-title); font-weight: 500; line-height: 1.35; margin: 0; }
 .view-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin-top: 4px; font-size: var(--fs-meta); color: rgb(var(--v-theme-on-surface-variant)); }

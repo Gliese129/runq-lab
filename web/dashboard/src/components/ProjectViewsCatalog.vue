@@ -53,15 +53,12 @@
       <template v-if="groups.length">
         <section v-for="g in groups" :key="g.key" class="catalog-group">
           <div class="group-head">
-            <span class="group-title">{{ g.label }}</span>
-            <span class="group-count">{{ g.views.length }}</span>
             <router-link
-              v-if="g.section && g.jobCount > 0"
-              class="group-jobs-link"
+              v-if="g.section" class="group-title link" :title="t('views.open_section')"
               :to="{ name: 'project', params: { project }, query: { section: g.section } }"
-            >
-              {{ t('views.open_section_jobs', { n: g.jobCount }) }}
-            </router-link>
+            >{{ g.label }}</router-link>
+            <span v-else class="group-title">{{ g.label }}</span>
+            <span class="group-count">{{ g.views.length }}</span>
           </div>
 
           <div class="row-list catalog-rows" role="list">
@@ -188,18 +185,9 @@ const sectionChips = computed(() => {
   }
   const projCount = counts.get(PROJECT_KEY) ?? 0
   if (projCount > 0 || draggingView.value) {
-    out.push({ key: PROJECT_KEY, label: t('views.project_level'), count: projCount })
+    out.push({ key: PROJECT_KEY, label: t('views.project_level_group'), count: projCount })
   }
   return out
-})
-
-const jobCountBySection = computed(() => {
-  const m = new Map<string, number>()
-  for (const j of props.jobs) {
-    const k = j.section || 'unsorted'
-    m.set(k, (m.get(k) ?? 0) + 1)
-  }
-  return m
 })
 
 const groups = computed(() => {
@@ -224,8 +212,7 @@ const groups = computed(() => {
     .map(([k, vs]) => ({
       key: k || PROJECT_KEY,
       section: k,
-      label: k ? sectionLabel(k) : t('views.project_level'),
-      jobCount: k ? (jobCountBySection.value.get(k) ?? 0) : 0,
+      label: k ? sectionLabel(k) : t('views.project_level_group'),
       views: vs,
     }))
 })
@@ -353,6 +340,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
   gap: 8px;
   padding: 0 4px 6px;
 }
+.group-title.link { text-decoration: none; color: inherit; }
+.group-title.link:hover { text-decoration: underline; text-underline-offset: 2px; }
 .group-title {
   font-size: var(--fs-base);
   font-weight: 500;
@@ -362,16 +351,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
   font-size: var(--fs-micro);
   font-variant-numeric: tabular-nums;
   color: rgb(var(--v-theme-on-surface-variant));
-}
-.group-jobs-link {
-  margin-left: auto;
-  font-size: var(--fs-meta);
-  color: rgb(var(--v-theme-on-surface-variant));
-  text-decoration: none;
-}
-.group-jobs-link:hover {
-  color: rgb(var(--v-theme-primary));
-  text-decoration: underline;
 }
 .catalog-row {
   display: flex;
