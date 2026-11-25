@@ -90,8 +90,7 @@ export const taskStatusStyles: Record<string, StatusStyle> = {
     icon: 'mdi-help-circle-outline',
     variant: 'outlined',
   },
-  // Frontend-only: shown between "kill requested" and the next poll/event
-  // confirming it. Never persisted (core philosophy #1).
+  // Display status while the cancellation request is outstanding.
   cancelling: {
     color: 'killed',
     css: KILLED,

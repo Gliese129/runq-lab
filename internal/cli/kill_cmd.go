@@ -62,7 +62,7 @@ func runKill(cmd *cobra.Command, args []string) error {
 				printJSON(map[string]bool{"ok": true})
 				return nil
 			}
-			fmt.Printf("version %s killed\n", id)
+			fmt.Printf("cancellation requested for version %s\n", id)
 			return nil
 		}
 		if !errors.Is(taskErr, backend.ErrNotFound) {
@@ -75,7 +75,7 @@ func runKill(cmd *cobra.Command, args []string) error {
 				printJSON(map[string]bool{"ok": true})
 				return nil
 			}
-			fmt.Printf("experiment %s killed\n", id)
+			fmt.Printf("cancellation requested for experiment %s\n", id)
 			return nil
 		}
 		if !errors.Is(jobErr, backend.ErrNotFound) {
@@ -109,7 +109,7 @@ func killOnTarget(ctx context.Context, be backend.Backend, id, target string, js
 			if err := be.KillTask(ctx, v.ID); err != nil {
 				return err
 			}
-			return done(fmt.Sprintf("version %s killed", v.ID))
+			return done(fmt.Sprintf("cancellation requested for version %s", v.ID))
 		case !errors.Is(err, backend.ErrNotFound):
 			return err
 		}
@@ -137,10 +137,10 @@ func killOnTarget(ctx context.Context, be backend.Backend, id, target string, js
 		return err
 	}
 	if len(on) > 1 {
-		return done(fmt.Sprintf("experiment %s killed on target %s (its versions on %s keep running)",
+		return done(fmt.Sprintf("cancellation requested for experiment %s on %s (its versions on %s keep running)",
 			d.Job.ID, target, strings.Join(slices.DeleteFunc(on, func(t string) bool { return t == target }), ", ")))
 	}
-	return done(fmt.Sprintf("experiment %s killed", d.Job.ID))
+	return done(fmt.Sprintf("cancellation requested for experiment %s on %s", d.Job.ID, target))
 }
 
 func init() {

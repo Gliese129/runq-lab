@@ -2,8 +2,10 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
 	"regexp"
@@ -13,13 +15,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gliese129/runq-lab/internal/api"
 	"github.com/gliese129/runq-lab/internal/backend"
 	"github.com/gliese129/runq-lab/internal/store"
 	"github.com/gliese129/runq-lab/internal/utils"
 	"github.com/spf13/cobra"
 )
 
-// ── runq wait (approach/wait-global-flag v2) ──
+// ── runq wait (approach/wait-global-flag v2, approach/wait-contract) ──
 //
 // Waiting is its own command, not a mode of ps/show: an agent waiting for
 // "step 119" or "something failed" wants the reason it woke up, not the
@@ -50,7 +53,12 @@ A condition is [version.]field op value:
 Fields: step (the step the version last reported), status. Ops: >= > <= < == !=
 (status takes == and != only).
 
-It reads the local runq service, so waiting costs the cluster nothing.`,
+It prints the main reason (failed > until > finished > changed > timeout) and
+every version behind any reason in that round. A named version must match
+exactly one watched version. Errors reaching the service are retried until
+--max; it exits 1 only if the service stayed unreachable to the end.
+
+It reads the local runq service, so more waiters add no SSH to the cluster.`,
 	Example: `  runq wait jb7817                           # next status change, a failure, or all done (max 30m)
   runq wait jb7817 --until 'step>=119' --max 8h --json
   runq wait tk63b36ff5 tk693acc28 --until 'tk63b36ff5.step>=119' --until 'tk693acc28.step>=10'`,
@@ -143,19 +151,20 @@ func (c waitCond) holds(t backend.TaskView) bool {
 	return v != c.Num
 }
 
-// ── the wait loop ──
+// ── the wait loop (approach/wait-contract) ──
 
 // waitResult is how a wait ended.
 type waitResult struct {
-	// Outcome: "until" (a condition holds), "failed" (a watched version
-	// turned failed/killed), "finished" (all watched versions are done),
-	// "changed" (a status changed; only without --until) or "timeout".
-	// "finished" also covers the versions an --until names all ending
-	// without it; tasks then lists them.
+	// Outcome is the one main reason, by priority: "failed" (a watched
+	// version turned failed/killed), "until" (a condition holds),
+	// "finished" (all watched versions are done, or the versions an --until
+	// names all ended without it), "changed" (a status changed; only
+	// without --until), "timeout". Tasks lists every version behind any of
+	// them in that round, so a failure next to a met condition is not lost.
 	Outcome     string         `json:"outcome"`
 	Matched     []string       `json:"matched,omitempty"` // the --until conditions that hold
 	WaitedSec   int64          `json:"waited_seconds"`
-	LastRefresh int64          `json:"last_refresh"`    // unix; the service's last scheduler poll
+	LastRefresh *int64         `json:"last_refresh"`    // unix; the service's last scheduler poll, null = unknown
 	Tasks       []waitTaskJSON `json:"tasks,omitempty"` // the versions behind the outcome
 	Counts      map[string]int `json:"counts"`          // watched versions by status
 	max         time.Duration
@@ -169,8 +178,8 @@ type waitTaskJSON struct {
 	Step    *int   `json:"step,omitempty"`
 }
 
-// waiter polls fetch until an outcome or max passes. now/after are
-// injectable so tests run on a fake clock.
+// waiter polls fetch until an outcome or the budget runs out. now/after
+// are injectable so tests run on a fake clock.
 type waiter struct {
 	max      time.Duration
 	interval time.Duration
@@ -183,96 +192,147 @@ func newWaiter(max time.Duration, conds []waitCond) waiter {
 	return waiter{max: max, interval: waitInterval, conds: conds, now: time.Now, after: time.After}
 }
 
-func (w waiter) wait(ctx context.Context, fetch func(context.Context) ([]backend.TaskView, error)) (*waitResult, error) {
-	start := w.now()
-	first, err := fetch(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for _, c := range w.conds {
-		if c.Target == "" {
-			continue
-		}
-		found := false
-		for _, t := range first {
-			found = found || c.targets(t)
-		}
-		if !found {
-			return nil, fmt.Errorf("--until %q: no watched version matches %q (use a tk… id prefix or a cell name)", c.Expr, c.Target)
-		}
-	}
-	initial := statusByID(first)
-	finish := func(outcome string, cur []backend.TaskView, hit []backend.TaskView, matched []string) (*waitResult, error) {
-		at := w.now()
-		res := &waitResult{Outcome: outcome, Matched: matched, max: w.max, Counts: map[string]int{},
-			WaitedSec: int64(at.Sub(start).Round(time.Second) / time.Second), LastRefresh: at.Unix()}
-		if r := refreshOf(cur); r != nil {
-			res.LastRefresh = *r
-		}
-		for _, t := range cur {
-			res.Counts[t.Status]++
-		}
-		for _, t := range hit {
-			res.Tasks = append(res.Tasks, waitTaskJSON{ID: t.ID, RunName: t.RunName, Status: t.Status, Step: t.CurrentStep})
-		}
-		for _, t := range cur {
-			res.all = append(res.all, waitTaskJSON{ID: t.ID, RunName: t.RunName, Status: t.Status, Step: t.CurrentStep})
-		}
-		return res, nil
-	}
+// errWaitFatal marks a read error that retrying cannot fix (an unknown or
+// ambiguous id); every other read error is treated as transient — the
+// local service restarting, a forwarded socket dropping with the VPN.
+type errWaitFatal struct{ error }
+
+func (e errWaitFatal) Unwrap() error { return e.error }
+
+// wait runs from start (taken before the refs were resolved, so the
+// budget covers that too). fetch gets a context bounded by the budget, so
+// a slow read overruns --max by at most itself.
+func (w waiter) wait(ctx context.Context, start time.Time, fetch func(context.Context) ([]backend.TaskView, error)) (*waitResult, error) {
 	deadline := start.Add(w.max)
-	cur := first
+	read := func() ([]backend.TaskView, error) {
+		rctx, cancel := context.WithDeadline(ctx, deadline)
+		defer cancel()
+		return fetch(rctx)
+	}
+	var first, cur []backend.TaskView
+	var initial map[string]string
+	var failingSince time.Time
+	var lastErr error
 	for {
-		if out, hit, matched := w.judge(initial, cur); out != "" {
-			return finish(out, cur, hit, matched)
+		ts, err := read()
+		switch {
+		case err == nil:
+			failingSince, lastErr = time.Time{}, nil
+			if first == nil {
+				first = ts
+				if first == nil {
+					first = []backend.TaskView{}
+				}
+				if err := w.checkTargets(first); err != nil {
+					return nil, err
+				}
+				initial = statusByID(first)
+			}
+			cur = ts
+			if out, hit, matched := w.judge(initial, cur); out != "" {
+				return w.result(out, start, cur, hit, matched), nil
+			}
+		case ctx.Err() != nil:
+			return nil, fmt.Errorf("wait interrupted")
+		case errors.As(err, new(errWaitFatal)):
+			return nil, err
+		case first != nil && errors.Is(err, context.DeadlineExceeded) && !w.now().Before(deadline):
+			// the budget cut a slow read short: that is a timeout, not an
+			// unreachable service
+		default:
+			if failingSince.IsZero() {
+				failingSince = w.now()
+			}
+			// a read the budget cut short says less than the error before it
+			if lastErr == nil || !errors.Is(err, context.DeadlineExceeded) {
+				lastErr = err
+			}
 		}
 		remaining := deadline.Sub(w.now())
 		if remaining <= 0 {
-			return finish("timeout", cur, w.progress(cur), nil)
+			if lastErr != nil {
+				return nil, fmt.Errorf("runq service unreachable since %s (%v); nothing seen since then", formatRefresh(failingSince, w.now()), lastErr)
+			}
+			return w.result("timeout", start, cur, w.progress(cur), nil), nil
 		}
 		select {
 		case <-ctx.Done():
 			return nil, fmt.Errorf("wait interrupted")
 		case <-w.after(min(w.interval, remaining)):
 		}
-		next, err := fetch(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, fmt.Errorf("wait interrupted")
-			}
-			return nil, err
-		}
-		cur = next
 	}
 }
 
+// checkTargets: a version an --until names must be exactly one watched
+// version, as everywhere else in runq an ambiguous prefix is an error.
+func (w waiter) checkTargets(first []backend.TaskView) error {
+	for _, c := range w.conds {
+		if c.Target == "" {
+			continue
+		}
+		var ids []string
+		for _, t := range first {
+			if c.targets(t) {
+				ids = append(ids, t.ID)
+			}
+		}
+		switch len(ids) {
+		case 0:
+			return fmt.Errorf("--until %q: no watched version matches %q (use a tk… id prefix or a cell name)", c.Expr, c.Target)
+		case 1:
+		default:
+			return fmt.Errorf("--until %q: %q matches %d watched versions (%s); use a longer prefix", c.Expr, c.Target, len(ids), strings.Join(ids, ", "))
+		}
+	}
+	return nil
+}
+
+func (w waiter) result(outcome string, start time.Time, cur, hit []backend.TaskView, matched []string) *waitResult {
+	at := w.now()
+	res := &waitResult{Outcome: outcome, Matched: matched, max: w.max, Counts: map[string]int{},
+		WaitedSec: int64(at.Sub(start).Round(time.Second) / time.Second), LastRefresh: refreshOf(cur)}
+	for _, t := range cur {
+		res.Counts[t.Status]++
+		res.all = append(res.all, waitTaskJSON{ID: t.ID, RunName: t.RunName, Status: t.Status, Step: t.CurrentStep})
+	}
+	for _, t := range hit {
+		res.Tasks = append(res.Tasks, waitTaskJSON{ID: t.ID, RunName: t.RunName, Status: t.Status, Step: t.CurrentStep})
+	}
+	return res
+}
+
 // judge decides whether cur ends the wait, against the statuses seen at
-// the start. A version that had already failed then does not end it.
+// the start (a version that had already failed then is not news). It
+// collects every reason of the round, then names the main one.
 func (w waiter) judge(initial map[string]string, cur []backend.TaskView) (string, []backend.TaskView, []string) {
-	var hit []backend.TaskView
+	var failed, met []backend.TaskView
 	var matched []string
+	for _, t := range cur {
+		if (t.Status == "failed" || t.Status == "killed") && initial[t.ID] != t.Status {
+			failed = append(failed, t)
+		}
+	}
 	for _, c := range w.conds {
 		ok := false
 		for _, t := range cur {
 			if c.targets(t) && c.holds(t) {
 				ok = true
-				hit = appendTask(hit, t)
+				met = appendTask(met, t)
 			}
 		}
 		if ok {
 			matched = append(matched, c.Expr)
 		}
 	}
-	if len(matched) > 0 {
+	hit := failed
+	for _, t := range met {
+		hit = appendTask(hit, t)
+	}
+	switch {
+	case len(failed) > 0:
+		return "failed", hit, matched
+	case len(matched) > 0:
 		return "until", hit, matched
-	}
-	for _, t := range cur {
-		if (t.Status == "failed" || t.Status == "killed") && initial[t.ID] != t.Status {
-			hit = append(hit, t)
-		}
-	}
-	if len(hit) > 0 {
-		return "failed", hit, nil
 	}
 	// Every condition can no longer come true: the versions it names have
 	// all finished without it. Waiting on would only run into --max.
@@ -297,13 +357,14 @@ func (w waiter) judge(initial map[string]string, cur []backend.TaskView) (string
 		return "finished", nil, nil
 	}
 	if len(w.conds) == 0 {
+		var changed []backend.TaskView
 		for _, t := range cur {
 			if initial[t.ID] != t.Status {
-				hit = append(hit, t)
+				changed = append(changed, t)
 			}
 		}
-		if len(hit) > 0 {
-			return "changed", hit, nil
+		if len(changed) > 0 {
+			return "changed", changed, nil
 		}
 	}
 	return "", nil, nil
@@ -344,7 +405,8 @@ func statusByID(ts []backend.TaskView) map[string]string {
 }
 
 // refreshOf is the honest freshness of a set: the oldest poll among
-// unfinished versions (finished ones are no longer polled), else among all.
+// unfinished versions (finished ones are no longer polled), else among all;
+// nil when none carries one.
 func refreshOf(ts []backend.TaskView) *int64 {
 	var live, all []*int64
 	for _, t := range ts {
@@ -370,6 +432,7 @@ func refreshOf(ts []backend.TaskView) *int64 {
 // ── command ──
 
 func runWaitCmd(cmd *cobra.Command, args []string) error {
+	start := time.Now() // the budget covers resolving the refs too
 	max, _ := cmd.Flags().GetDuration("max")
 	if max <= 0 {
 		return fmt.Errorf("--max wants a positive duration like 10m or 8h")
@@ -384,39 +447,32 @@ func runWaitCmd(cmd *cobra.Command, args []string) error {
 		conds = append(conds, c)
 	}
 	jsonOut, _ := cmd.Flags().GetBool("json")
-	return withBackend(cmd, func(be backend.Backend) error {
-		var jobs, versions []string
-		for _, ref := range args {
-			switch {
-			case isExperimentRef(ref):
-				id, err := resolveJobRef(cmd.Context(), be, ref)
-				if err != nil {
-					return err
-				}
-				jobs = append(jobs, id)
-			case isVersionRef(ref):
-				versions = append(versions, ref)
-			default:
-				return fmt.Errorf("runq wait takes experiments (ex…) and versions (tk…, ex…/cell), got %q", ref)
-			}
+	for _, ref := range args {
+		if !isExperimentRef(ref) && !isVersionRef(ref) {
+			return fmt.Errorf("runq wait takes experiments (ex…) and versions (tk…, ex…/cell), got %q", ref)
 		}
+	}
+	return withBackend(cmd, func(be backend.Backend) error {
+		// Refs resolve inside the first read, so a dropped service at the
+		// start is retried like any other read.
 		fetch := func(ctx context.Context) ([]backend.TaskView, error) {
 			var out []backend.TaskView
-			for _, id := range jobs {
-				d, err := be.GetJob(ctx, id)
-				if err != nil {
-					return nil, err
-				}
-				for _, t := range d.Tasks {
-					if t.SupersededBy == "" { // history no longer counts
-						out = appendTask(out, t)
+			for _, ref := range args {
+				if isExperimentRef(ref) {
+					d, err := be.GetJob(ctx, ref)
+					if err != nil {
+						return nil, classifyWaitErr(err)
 					}
+					for _, t := range d.Tasks {
+						if t.SupersededBy == "" { // history no longer counts
+							out = appendTask(out, t)
+						}
+					}
+					continue
 				}
-			}
-			for _, ref := range versions {
 				t, err := be.GetTask(ctx, ref)
 				if err != nil {
-					return nil, err
+					return nil, classifyWaitErr(err)
 				}
 				out = appendTask(out, *t)
 			}
@@ -425,20 +481,35 @@ func runWaitCmd(cmd *cobra.Command, args []string) error {
 		}
 		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		res, err := newWaiter(max, conds).wait(ctx, fetch)
+		res, err := newWaiter(max, conds).wait(ctx, start, fetch)
 		if err != nil {
 			return err
 		}
-		if jsonOut && wantDetail(cmd) {
-			res.Tasks = res.all // --detail: every watched version, not just the ones behind the outcome
-		}
 		if jsonOut {
+			if wantDetail(cmd) {
+				res.Tasks = res.all // --detail: every watched version, not just the ones behind the outcome
+			}
 			printJSON(res)
 			return nil
 		}
 		res.print(os.Stdout)
 		return nil
 	})
+}
+
+// classifyWaitErr: an unknown or ambiguous id — any request the service
+// refused (4xx) — will not fix itself; transport errors and 5xx may.
+func classifyWaitErr(err error) error {
+	var amb *store.AmbiguousRefError
+	var apiErr *api.APIError
+	switch {
+	case backend.IsNotFound(err), errors.As(err, &amb):
+		return errWaitFatal{err}
+	case errors.As(err, &apiErr) && apiErr.Status >= 400 && apiErr.Status < 500 &&
+		apiErr.Status != http.StatusRequestTimeout && apiErr.Status != http.StatusTooManyRequests:
+		return errWaitFatal{err}
+	}
+	return err
 }
 
 // ── output ──
@@ -467,7 +538,16 @@ func (r *waitResult) line() string {
 	case "until":
 		head = fmt.Sprintf("%s after %s", strings.Join(r.Matched, ", "), waited)
 	case "failed":
-		head = fmt.Sprintf("%d version(s) failed after %s", len(r.Tasks), waited)
+		n := 0
+		for _, t := range r.Tasks {
+			if t.Status == "failed" || t.Status == "killed" {
+				n++
+			}
+		}
+		head = fmt.Sprintf("%d version(s) failed after %s", n, waited)
+		if len(r.Matched) > 0 {
+			head += "; also " + strings.Join(r.Matched, ", ")
+		}
 	case "finished":
 		head = fmt.Sprintf("finished after %s", waited)
 		if len(r.Tasks) > 0 {
@@ -478,7 +558,11 @@ func (r *waitResult) line() string {
 	default:
 		head = fmt.Sprintf("nothing yet in %s", shortDuration(r.max))
 	}
-	return fmt.Sprintf("%s · %s · last refresh %s", head, countsLine(r.Counts), formatRefresh(time.Unix(r.LastRefresh, 0), time.Now()))
+	refresh := "unknown"
+	if r.LastRefresh != nil {
+		refresh = formatRefresh(time.Unix(*r.LastRefresh, 0), time.Now())
+	}
+	return fmt.Sprintf("%s · %s · last refresh %s", head, countsLine(r.Counts), refresh)
 }
 
 func countsLine(c map[string]int) string {

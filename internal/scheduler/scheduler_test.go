@@ -55,7 +55,7 @@ func seedTask(t *testing.T, s *store.Store, task *Task) {
 		ID: task.ID, JobID: task.JobID, ProjectName: task.ProjectName,
 		Command: task.Command, ParamsJSON: "{}", GPUsNeeded: task.GPUsNeeded,
 		Status: "pending", LogPath: task.LogPath,
-		WorkingDir: task.WorkingDir, EnqueuedAt: time.Now(),
+		WorkingDir: task.WorkingDir, EnqueuedAt: time.Now(), MaxInflightExempt: task.MaxInflightExempt,
 	}); err != nil {
 		t.Fatalf("seed task: %v", err)
 	}
@@ -91,6 +91,46 @@ func TestSchedulerUsesOneSlotPerRemoteTask(t *testing.T) {
 	s.wg.Wait()
 	if got := launcher.launchedIDs(); len(got) != 2 || got[1] != second.ID {
 		t.Fatalf("launches after slot release = %v, want second task dispatched", got)
+	}
+}
+
+func TestSchedulerExemptTaskBypassesFullSlots(t *testing.T) {
+	q := NewQueue()
+	st := testStore(t)
+	launcher := &fakeRemoteLauncher{}
+	pool := testPool(1)
+	s := New(DefaultConfig(), q, pool, launcher, st, testLogger())
+	first := &Task{ID: "regular-1", JobID: "j1", ProjectName: "test"}
+	second := &Task{ID: "regular-2", JobID: "j1", ProjectName: "test"}
+	reserved := &Task{ID: "reserved", JobID: "j1", ProjectName: "test", MaxInflightExempt: true}
+	seedJob(t, st, "j1", "test", 3)
+	for _, task := range []*Task{first, second, reserved} {
+		seedTask(t, st, task)
+		q.Push(task)
+	}
+	tick := func() {
+		s.tick()
+		s.wg.Wait()
+	}
+	tick()
+	if got := launcher.launchedIDs(); len(got) != 1 || got[0] != first.ID {
+		t.Fatalf("first tick launches = %v, want [%s]", got, first.ID)
+	}
+	tick()
+	tick()
+	if got := launcher.launchedIDs(); len(got) != 2 || got[1] != reserved.ID {
+		t.Fatalf("launches with full slots = %v, want the reserved task to bypass %s", got, second.ID)
+	}
+
+	s.FinishTask(reserved, StatusFailed, map[string]any{"status_source": "inferred"})
+	s.ReopenTask(reserved.ID)
+	if got := pool.FreeCount(); got != 0 {
+		t.Fatalf("reviving the reserved task changed free regular slots to %d", got)
+	}
+	s.FinishTask(first, StatusSuccess, map[string]any{"status_source": "wrapper"})
+	tick()
+	if got := launcher.launchedIDs(); len(got) != 3 || got[2] != second.ID {
+		t.Fatalf("launches after regular task finishes = %v, want %s to launch while reservation is live", got, second.ID)
 	}
 }
 

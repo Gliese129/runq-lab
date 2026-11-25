@@ -2,23 +2,22 @@ package scheduler
 
 import (
 	"context"
-	"github.com/gliese129/runq-lab/internal/store"
 	"time"
+
+	"github.com/gliese129/runq-lab/internal/store"
 )
 
 // tick is one iteration of the scheduling loop.
 //
-// If a submission slot is free, dispatch the oldest pending task whose job
-// is not paused. Execution-resource policy belongs to runqd or the external
-// cluster scheduler, not this handoff queue.
+// Dispatch at most one task per tick. A full slot pool skips ordinary tasks
+// while still admitting the oldest eligible exempt task.
 func (s *Scheduler) tick() {
-	pending := s.queue.ListPending()
-	if len(pending) == 0 || s.slots.FreeCount() <= 0 {
-		return
-	}
-
-	for _, task := range pending {
-		if s.isJobPaused(task.JobID) {
+	hasSlot := s.slots.FreeCount() > 0
+	for _, task := range s.queue.ListPending() {
+		if !hasSlot && !task.MaxInflightExempt {
+			continue
+		}
+		if s.isJobPaused(task.JobID) || s.killPending(task.ID) {
 			continue
 		}
 		s.dispatch(task)
@@ -26,7 +25,7 @@ func (s *Scheduler) tick() {
 	}
 }
 
-// dispatch acquires one remote-submission slot, persists pre-effect intent,
+// dispatch acquires a slot for an ordinary task, persists pre-effect intent,
 // publishes in-memory ownership, then launches the external command.
 func (s *Scheduler) dispatch(task *Task) {
 	// Serialize the pending→submitting publication with kill/retry/verdict
@@ -36,7 +35,7 @@ func (s *Scheduler) dispatch(task *Task) {
 	s.finishMu.Lock()
 	defer s.finishMu.Unlock()
 	current := s.queue.Get(task.ID)
-	if current == nil || current.Status != StatusPending {
+	if current == nil || current.Status != StatusPending || s.killPending(task.ID) {
 		return
 	}
 	task = current
@@ -57,10 +56,11 @@ func (s *Scheduler) dispatch(task *Task) {
 		}
 	}()
 
-	err := s.slots.Acquire(task.ID)
-	if err != nil {
-		s.logger.Debug("submission slot unavailable", "task", task.ID, "free", s.slots.FreeCount())
-		return
+	if !task.MaxInflightExempt {
+		if err := s.slots.Acquire(task.ID); err != nil {
+			s.logger.Debug("submission slot unavailable", "task", task.ID, "free", s.slots.FreeCount())
+			return
+		}
 	}
 
 	// Persist the pre-effect submitting state before starting the external
@@ -77,9 +77,8 @@ func (s *Scheduler) dispatch(task *Task) {
 			fields[k] = v
 		}
 	}
-	if readErr != nil {
-		err = readErr
-	} else {
+	err := readErr
+	if err == nil {
 		err = s.store.UpdateTaskStatus(dbCtx, task.ID, string(StatusSubmitting), fields)
 	}
 

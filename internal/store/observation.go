@@ -20,7 +20,7 @@ func (s *Store) ObserveSource(ctx context.Context, id string, step *float64, out
 }
 func (s *Store) SourceObservation(ctx context.Context, id string) (Observation, error) {
 	o := Observation{}
-	err := s.db.QueryRowContext(ctx, `SELECT observed_at,step,last_output_at,last_heartbeat_at FROM source_observations WHERE source_id=?`, id).Scan(&o.ObservedAt, &o.Step, &o.LastOutputAt, &o.LastHeartbeatAt)
+	err := s.db.QueryRowContext(ctx, `SELECT NULLIF(observed_at,0),step,last_output_at,last_heartbeat_at FROM source_observations WHERE source_id=?`, id).Scan(&o.ObservedAt, &o.Step, &o.LastOutputAt, &o.LastHeartbeatAt)
 	if err == sql.ErrNoRows {
 		err = nil
 	}
@@ -38,7 +38,7 @@ func (s *Store) Observations(ctx context.Context, ids []string) (map[string]Obse
 		for i, id := range chunk {
 			args[i], marks[i] = id, "?"
 		}
-		rows, err := s.db.QueryContext(ctx, `SELECT source_id, observed_at, step, last_output_at, last_heartbeat_at FROM source_observations WHERE source_id IN (`+strings.Join(marks, ",")+`)`, args...)
+		rows, err := s.db.QueryContext(ctx, `SELECT source_id, NULLIF(observed_at,0), step, last_output_at, last_heartbeat_at FROM source_observations WHERE source_id IN (`+strings.Join(marks, ",")+`)`, args...)
 		if err != nil {
 			return nil, err
 		}

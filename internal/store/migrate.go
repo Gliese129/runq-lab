@@ -206,6 +206,9 @@ func (s *Store) addMissingColumns(ctx context.Context) error {
 	if err := addColumnIfMissing(ctx, s.db, "tasks", "kill_requested", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return fmt.Errorf("add tasks.kill_requested: %w", err)
 	}
+	if err := addColumnIfMissing(ctx, s.db, "tasks", "max_inflight_exempt", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("add tasks.max_inflight_exempt: %w", err)
+	}
 	// note: user-supplied experiment note (--note flag or job.yaml note: field).
 	if err := addColumnIfMissing(ctx, s.db, "jobs", "note", "TEXT"); err != nil {
 		return fmt.Errorf("add jobs.note: %w", err)

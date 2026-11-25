@@ -139,17 +139,23 @@ end — wait with one call:
 runq wait ex3e2b --until 'tk63b3.step>=119' --until 'tk693a.step>=10' --max 8h --json
 ```
 
-It prints why it returned (`outcome`: `until`, `failed`, `finished`, `changed`,
-`timeout`), the versions behind it with status and step, and counts by status.
-It reads the local runq service, so the cluster sees no extra SSH and your
-context gets a few lines.
+It prints the main reason it returned (`outcome`, by priority `failed`,
+`until`, `finished`, `changed`, `timeout`), every version behind any reason
+in that round with status and step, the conditions that hold (`matched`), and
+counts by status. It reads the local runq service, so more waiters add no SSH
+and your context gets a few lines. `last_refresh` is when the service last
+reached the scheduler; `null` means unknown — treat the answer as unconfirmed.
 
-- Write conditions on `step` and `status`, for one version (`tk…` prefix or cell
-  name) or for any watched one (`step>=119`). When you wait for a file the run
+- Write conditions on `step` and `status`, for one version (a `tk…` prefix or
+  cell name that names exactly one watched version) or for any watched one
+  (`step>=119`). When you wait for a file the run
   writes (an eval at step 119), wait on the step that produces it. `step` is the
   last `runq.log(..., step=)`; a version that logs no step can start doing so.
 - A version that fails or is killed during the wait always ends it, so you can
   wait on the mainline cell and still hear about the others.
+- A dropped connection to the service (a VPN blip on a login node) is retried
+  until `--max`; only if the service stays unreachable to the end does it exit 1
+  with the time it was last reached.
 - Run it in the background where your tool can (Claude Code: `run_in_background`,
   which wakes you when it exits); otherwise pick a `--max` below your command
   timeout and call again after a `timeout`. Each call costs one short reply.

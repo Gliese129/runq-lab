@@ -39,7 +39,7 @@
   "task.observed_at": "観測",
   "job.params": "パラメータ",
   "job.step": "ステップ",
-  "job.killed": "実験を停止しました",
+  "job.kill_requested": "実験の停止を受け付けました",
   "settings.title": "設定",
   "settings.appearance": "外観",
   "settings.theme": "テーマ",

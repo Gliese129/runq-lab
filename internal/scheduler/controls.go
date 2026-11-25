@@ -92,6 +92,21 @@ func (s *Scheduler) RestoreKillRequest(taskID string) {
 func (s *Scheduler) TryKillPending(taskID, source string) (bool, error) {
 	s.finishMu.Lock()
 	defer s.finishMu.Unlock()
+	return s.tryKillPending(taskID, source)
+}
+
+// TryKillRequestedPending settles a queued version only if its cancellation
+// still belongs to the current attempt.
+func (s *Scheduler) TryKillRequestedPending(taskID, source string) (bool, error) {
+	s.finishMu.Lock()
+	defer s.finishMu.Unlock()
+	if !s.killPending(taskID) {
+		return false, nil
+	}
+	return s.tryKillPending(taskID, source)
+}
+
+func (s *Scheduler) tryKillPending(taskID, source string) (bool, error) {
 	task := s.queue.Get(taskID)
 	if task == nil || task.Status != StatusPending {
 		return false, nil

@@ -365,7 +365,7 @@ func reapMetricsFile(ctx context.Context, st *store.Store, target Target, fsys r
 	size, offset, frozen := sc.mark(final)
 	if err := st.ApplyIngestDelta(ctx, target.TaskID, sc.rebuild,
 		c.summaryRows(),
-		store.IngestMark{Size: size, Offset: offset, Final: frozen}); err != nil {
+		store.IngestMark{Size: size, Offset: offset, Final: frozen}, c.result.LatestStep); err != nil {
 		return err
 	}
 	res.MetricCount += c.result.MetricCount

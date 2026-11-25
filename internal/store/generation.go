@@ -202,11 +202,12 @@ func (s *Store) CountUnfinishedGenerationTasks(ctx context.Context, target, gene
 	// ALL non-terminal rows count (review round 4): pending rows leave
 	// the generation via forwarding (rotation) or funnel-settle (removal),
 	// and the sweep must not close the lane until that has happened.
+	settled, cutoff := SettledSQL(time.Now())
 	err := s.db.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM tasks
 		WHERE target = ? AND target_generation = ?
-		  AND status NOT IN ('success', 'failed', 'killed')`,
-		target, generation).Scan(&n)
+		  AND (status NOT IN ('success', 'failed', 'killed') OR (kill_requested = 1 AND NOT `+settled+`))`,
+		target, generation, cutoff).Scan(&n)
 	return n, err
 }
 

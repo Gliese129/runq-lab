@@ -39,7 +39,7 @@
   "task.observed_at": "Observed",
   "job.params": "Params",
   "job.step": "Step",
-  "job.killed": "Experiment killed",
+  "job.kill_requested": "Experiment cancellation requested",
   "settings.title": "Settings",
   "settings.appearance": "Appearance",
   "settings.theme": "Theme",

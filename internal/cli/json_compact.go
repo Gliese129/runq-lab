@@ -81,6 +81,7 @@ type taskJSON struct {
 	Project       string             `json:"project,omitempty"`
 	SupersededBy  string             `json:"superseded_by,omitempty"`
 	Status        string             `json:"status"`
+	KillRequested bool               `json:"kill_requested,omitempty"`
 	CurrentStep   *int               `json:"current_step,omitempty"`
 	Metrics       map[string]float64 `json:"metrics,omitempty"`
 	StartedAt     *int64             `json:"started_at,omitempty"`
@@ -98,7 +99,8 @@ type taskJSON struct {
 
 func compactTask(t backend.TaskView) taskJSON {
 	return taskJSON{ID: t.ID, RunName: t.RunName, Version: t.Version, Status: t.Status,
-		CurrentStep: t.CurrentStep, Metrics: t.Metrics, StartedAt: t.StartedAt, FinishedAt: t.FinishedAt,
+		KillRequested: t.KillRequested,
+		CurrentStep:   t.CurrentStep, Metrics: t.Metrics, StartedAt: t.StartedAt, FinishedAt: t.FinishedAt,
 		QueueSec: t.QueueSec, SchedulerSec: t.SchedulerSec, ElapsedSec: t.ElapsedSec, ExitCode: t.ExitCode, RefreshedAt: t.RefreshedAt, Stale: t.Stale, URL: t.URL}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/gliese129/runq-lab/internal/rfs"
@@ -165,5 +166,53 @@ func TestReapProducerReadErrorRetries(t *testing.T) {
 	n, err = ReapProducerResults(ctx, st, Target{TaskID: "t1", JobID: "j1", Dir: dir}, "score", info.Size())
 	if err != nil || n != 1 {
 		t.Fatalf("healthy retry = %d, %v; want the 1 unread line", n, err)
+	}
+}
+
+// linksFailFS fails only the links file, like links.json timing out over a
+// flaky VPN after metrics.jsonl was read.
+type linksFailFS struct{ rfs.FS }
+
+func (f linksFailFS) Open(path string) (rfs.File, error) {
+	if strings.HasSuffix(path, "links.json") {
+		return nil, errTransport
+	}
+	return f.FS.Open(path)
+}
+
+func (f linksFailFS) Stat(path string) (os.FileInfo, error) {
+	if strings.HasSuffix(path, "links.json") {
+		return nil, errTransport
+	}
+	return f.FS.Stat(path)
+}
+
+// The step of a metrics delta lands with its offset. Once the offset moves
+// past a line it is never read again, so a step that waited for the other
+// files of the pass would be lost for good when one of them fails —
+// `runq wait --until 'step>=N'` would then miss the milestone.
+func TestReapKeepsStepWhenAnotherFileFails(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	writeTaskFile(t, workspace.MetricsPath(dir), []string{metricLine1, metricLine2})
+	writeTaskFile(t, dir+"/links.json", []string{`{"wandb":"https://example.invalid/run"}`})
+	st := openMemoryStoreAndSeed(t, "t1", "j1", dir)
+
+	if _, err := ReapIncremental(ctx, st, Target{TaskID: "t1", JobID: "j1", Dir: dir, FS: linksFailFS{rfs.NewLocalFS()}}, false); !errors.Is(err, errTransport) {
+		t.Fatalf("pass with a failing links file: got %v, want the transport error", err)
+	}
+	o, err := st.SourceObservation(ctx, "t1")
+	if err != nil || o.Step == nil || *o.Step != 2 {
+		t.Fatalf("step after the failed pass = %v, %v; want 2", o.Step, err)
+	}
+	if o.ObservedAt != nil {
+		t.Fatalf("a failed pass is no observation receipt, got observed_at %v", *o.ObservedAt)
+	}
+	if _, err := ReapIncremental(ctx, st, Target{TaskID: "t1", JobID: "j1", Dir: dir}, false); err != nil {
+		t.Fatalf("healthy pass: %v", err)
+	}
+	o, _ = st.SourceObservation(ctx, "t1")
+	if o.Step == nil || *o.Step != 2 || o.ObservedAt == nil {
+		t.Fatalf("after recovery step = %v, observed_at = %v; want 2 and a receipt", o.Step, o.ObservedAt)
 	}
 }

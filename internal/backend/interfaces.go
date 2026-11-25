@@ -135,6 +135,7 @@ type Backend interface {
 	// filesystem access — archived jobs stay queryable. Poll-model
 	// backends refresh ingest first (EnsureFresh) so the store is current.
 	JobResults(ctx context.Context, jobID string) (*JobResults, error)
+	// KillTask and KillJob acknowledge durable cancellation requests.
 	KillTask(ctx context.Context, taskID string) error
 	KillJob(ctx context.Context, jobID string) error
 

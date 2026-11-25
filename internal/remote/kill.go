@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gliese129/runq-lab/internal/rfs"
 	"github.com/gliese129/runq-lab/internal/store"
 	"github.com/gliese129/runq-lab/internal/utils"
 )
@@ -26,6 +27,17 @@ import (
 // returns how many were killed plus an error summarizing the ones it could not
 // (so a single stuck task doesn't block cancelling the rest of a job).
 func (b *Backend) Kill(ctx context.Context, target string) (killed int, err error) {
+	return b.kill(ctx, target, false)
+}
+
+// ReplayKill honors only an intent still attached to the current task. Retry
+// may have reset the attempt since the replay worker listed its pending work.
+func (b *Backend) ReplayKill(ctx context.Context, taskID string) error {
+	_, err := b.kill(ctx, taskID, true)
+	return err
+}
+
+func (b *Backend) kill(ctx context.Context, target string, replay bool) (killed int, err error) {
 	b.lifecycleMu.Lock()
 	defer b.lifecycleMu.Unlock()
 	tasks, jobID, rerr := b.resolveTargets(ctx, target)
@@ -48,6 +60,9 @@ func (b *Backend) Kill(ctx context.Context, target string) (killed int, err erro
 	var problems []string
 	now := time.Now()
 	for _, tk := range tasks {
+		if replay && !tk.KillRequested {
+			continue
+		}
 		// A terminal that is not settled (a guessed failure) may hide a
 		// live job: its cancel is sent too. A cancel that fails means it
 		// did end, as guessed — not a problem; one that succeeds proves
@@ -70,9 +85,27 @@ func (b *Backend) Kill(ctx context.Context, target string) (killed int, err erro
 			problems = append(problems, fmt.Sprintf("%s: render kill_template: %v", tk.ID, rErr))
 			continue
 		}
-		if out, xerr := b.shellRun(ctx, cmd); xerr != nil && guessed {
-			continue
-		} else if xerr != nil {
+		out, code, xerr := b.shellRunClassified(ctx, cmd)
+		if guessed && (xerr != nil || code != 0) {
+			if !replay {
+				continue
+			}
+			if xerr == nil {
+				// A definitive rejection leaves the provisional result in
+				// place, just as a direct kill does.
+				if _, err := b.Store.SetTaskKillRequested(ctx, tk.ID, false); err != nil {
+					return killed, err
+				}
+				if finisher, ok := b.Finisher.(interface{ ClearKillRequest(string) }); ok {
+					finisher.ClearKillRequest(tk.ID)
+				}
+				continue
+			}
+		}
+		if xerr == nil && code != 0 {
+			xerr = fmt.Errorf("exit status %d", code)
+		}
+		if xerr != nil {
 			opLog("KILL FAIL task=%s ext=%s\ncmd: %s\nerr: %v\noutput: %s", tk.ID, tk.ExternalID, cmd, xerr, out)
 			problems = append(problems, fmt.Sprintf(
 				"%s (ext id %s): cancel failed (may have already finished): %v %s",
@@ -97,6 +130,48 @@ func (b *Backend) Kill(ctx context.Context, target string) (killed int, err erro
 			killed, len(problems), strings.Join(problems, "\n  "))
 	}
 	return killed, nil
+}
+
+// ReconcileKillTask looks for the missing handle or a wrapper verdict on
+// one version. A receipt that may still produce an ID defers the cancellation.
+func (b *Backend) ReconcileKillTask(ctx context.Context, taskID string) (ready bool, err error) {
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+	tk, err := b.Store.GetTask(ctx, taskID)
+	if err != nil || tk == nil {
+		return false, err
+	}
+	if !tk.KillRequested || (b.Scope != nil && !b.Scope.OwnsTask(*tk)) {
+		return false, nil
+	}
+	if tk.Status != "unknown" || tk.ExternalID != "" {
+		return true, nil
+	}
+	fsys := rfs.WithContext(b.FS, ctx)
+	if strings.Contains(tk.FailureDetail, launchReceiptMarker) {
+		r, err := readSubmitReceipt(fsys, tk.TaskDir)
+		if err != nil {
+			return false, err
+		}
+		settled, err := b.applySubmitReceipt(ctx, *tk, r)
+		if err != nil || (settled && r.finished) {
+			return settled, err
+		}
+		if !r.finished && (r.started || time.Since(launchAttemptAt(*tk)) < receiptGrace) {
+			return false, nil
+		}
+	}
+	sf, err := readStatusObserved(fsys, tk.TaskDir)
+	if err != nil || !isTerminal(sf.Status) {
+		return err == nil, err
+	}
+	fields := observationTimeFields(*tk, sf, ProbeResult{})
+	fields["status_source"] = SourceWrapper
+	fields["finished_at"] = nowUnix()
+	if sf.FinishedAt > 0 {
+		fields["finished_at"] = sf.FinishedAt
+	}
+	return true, b.persistDecision(ctx, *tk, Decision{Status: sf.Status, Source: SourceWrapper}, fields)
 }
 
 // resolveTargets interprets target as a job id (returns all its tasks) or, if

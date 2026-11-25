@@ -2,7 +2,10 @@ package backend
 
 import (
 	"context"
+	"fmt"
+	"io/fs"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,7 +36,7 @@ func TestSSHRestoreNeverResubmitsDurableSubmittingAttempt(t *testing.T) {
 	t.Cleanup(func() { _ = be.Close() })
 	if err := st.InsertJob(ctx, &store.JobRow{
 		ID: "job-submitting", ProjectName: "p", ConfigJSON: "{}",
-		Status: "running", TotalTasks: 1, Target: "hpc", CreatedAt: time.Now(),
+		Status: "running", TotalTasks: 3, Target: "hpc", CreatedAt: time.Now(),
 	}); err != nil {
 		t.Fatalf("insert job: %v", err)
 	}
@@ -43,6 +46,18 @@ func TestSSHRestoreNeverResubmitsDurableSubmittingAttempt(t *testing.T) {
 		Target: "hpc", TargetGeneration: be.Generation(), EnqueuedAt: time.Now(),
 	}); err != nil {
 		t.Fatalf("insert task: %v", err)
+	}
+	for _, row := range []store.TaskRow{
+		{ID: "reserved-submitting", Status: "submitting"},
+		{ID: "reserved-queued", Status: "pending", ExternalID: "scheduler-42"},
+	} {
+		row.JobID, row.ProjectName, row.Command, row.ParamsJSON = "job-submitting", "p", "true", "{}"
+		row.Target, row.TargetGeneration = "hpc", be.Generation()
+		row.MaxInflightExempt = true
+		row.EnqueuedAt = time.Now()
+		if err := st.InsertTask(ctx, &row); err != nil {
+			t.Fatalf("insert reserved task: %v", err)
+		}
 	}
 
 	if err := be.restoreLane(ctx); err != nil {
@@ -64,7 +79,16 @@ func TestSSHRestoreNeverResubmitsDurableSubmittingAttempt(t *testing.T) {
 		t.Fatalf("recovered attempt became launchable: %+v", queued)
 	}
 	if be.pool.FreeCount() != 0 {
-		t.Fatal("recovered ambiguous attempt did not retain its submission slot")
+		t.Fatalf("free regular slots = %d, want only the ordinary attempt to hold a slot", be.pool.FreeCount())
+	}
+	for id, status := range map[string]scheduler.TaskStatus{
+		"reserved-submitting": scheduler.StatusUnknown,
+		"reserved-queued":     scheduler.StatusRunning,
+	} {
+		task := be.queue.Get(id)
+		if task == nil || task.Status != status || !task.MaxInflightExempt {
+			t.Fatalf("recovered reserved attempt %s = %+v, want %s and slot exemption", id, task, status)
+		}
 	}
 }
 
@@ -267,6 +291,7 @@ func TestSSHKillJobSettlesUnknownAttemptWithoutExternalID(t *testing.T) {
 	if err := be.KillJob(ctx, row.JobID); err != nil {
 		t.Fatalf("kill job: %v", err)
 	}
+	be.replayKillIntents(ctx)
 	got, err := st.GetTask(ctx, row.ID)
 	if err != nil {
 		t.Fatalf("get task: %v", err)
@@ -277,6 +302,103 @@ func TestSSHKillJobSettlesUnknownAttemptWithoutExternalID(t *testing.T) {
 	if be.pool.FreeCount() != 1 {
 		t.Fatal("whole-job kill did not release the unknown attempt's slot")
 	}
+}
+
+// A blocked scheduler call must not hold up the HTTP request or consume the
+// rest of the experiment's cancellation budget.
+func TestSSHKillJobAcknowledgesBeforeSchedulerAndDrainsBatch(t *testing.T) {
+	t.Setenv("RUNQ_DATA_DIR", t.TempDir())
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	const count = 64
+	fsys := &blockedKillFS{
+		FS: rfs.NewLocalFS(), started: make(chan struct{}), release: make(chan struct{}),
+	}
+	be, err := NewSSHBackend(SSHBackendConfig{
+		Target: config.TargetConfig{Name: "hpc", SubmitTemplate: "submit {{run_sh}}",
+			SubmitIDRegex: `job ([0-9]+)`, KillTemplate: "qdel {{ext_id}}", MaxInflight: count},
+		Store: st, FS: fsys,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = be.Close() })
+	jobID := "job-bulk-kill"
+	if err := st.InsertJob(ctx, &store.JobRow{ID: jobID, ProjectName: "p", ConfigJSON: "{}", Status: "running", TotalTasks: count, Target: "hpc", CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range count {
+		if err := st.InsertTask(ctx, &store.TaskRow{
+			ID: fmt.Sprintf("task-%d", i), JobID: jobID, ProjectName: "p", Command: "true",
+			ParamsJSON: "{}", Status: "pending", ExternalID: fmt.Sprint(i + 1),
+			Target: "hpc", TargetGeneration: be.Generation(), EnqueuedAt: time.Now().Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := be.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	request, cancelRequest := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelRequest()
+	if err := be.KillJob(request, jobID); err != nil {
+		t.Fatalf("request kill: %v", err)
+	}
+	cancelRequest()
+	select {
+	case <-fsys.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("fresh cancellation did not wake the worker")
+	}
+	pending, err := st.CountTasks(ctx, store.TaskFilter{JobID: jobID, KillRequested: true, Status: "pending"})
+	if err != nil || pending != count {
+		t.Fatalf("pending cancellations %d, err %v, want %d", pending, err, count)
+	}
+	close(fsys.release)
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		killed, err := st.CountTasks(ctx, store.TaskFilter{JobID: jobID, Status: "killed"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if killed == count-1 {
+			row, err := st.GetTask(ctx, "task-0")
+			if err != nil || row == nil || !row.KillRequested || row.Status != "pending" {
+				t.Fatalf("unconfirmed cancellation: %+v, %v", row, err)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("one interrupted qdel prevented the remaining versions from being cancelled")
+}
+
+type blockedKillFS struct {
+	rfs.FS
+	started chan struct{}
+	release chan struct{}
+	start   sync.Once
+}
+
+func (f *blockedKillFS) ReadFile(string) ([]byte, error) { return nil, fs.ErrPermission }
+
+func (f *blockedKillFS) Exec(ctx context.Context, command string, args ...string) ([]byte, []byte, int, error) {
+	if command != "sh" || len(args) != 2 || !strings.HasPrefix(args[1], "qdel ") {
+		return nil, nil, -1, fmt.Errorf("unexpected command: %s %v", command, args)
+	}
+	if args[1] == "qdel '1'" {
+		f.start.Do(func() { close(f.started) })
+		select {
+		case <-f.release:
+		case <-ctx.Done():
+		}
+		return nil, nil, -1, context.DeadlineExceeded
+	}
+	return nil, nil, 0, nil
 }
 
 func TestSSHKillTaskReportsPersistenceFailure(t *testing.T) {

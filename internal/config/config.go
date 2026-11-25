@@ -87,6 +87,9 @@ type TargetConfig struct {
 	// submit limits (e.g. Slurm MaxSubmitJobs) on huge sweeps, and keeps
 	// not-yet-submitted tasks cancellable at zero cost. 0 = unlimited.
 	MaxInflight int `yaml:"max_inflight,omitempty" json:"max_inflight,omitempty"`
+	// MaxInflightExemptParams are submit-template parameters whose rendered
+	// values or switches exempt a version from the target's slot limit.
+	MaxInflightExemptParams []string `yaml:"max_inflight_exempt_params,omitempty" json:"max_inflight_exempt_params,omitempty"`
 
 	// RemoteCLI enables the reverse socket forward for this target: the
 	// daemon keeps its runq.sock listening on the remote host, so a

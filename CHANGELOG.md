@@ -117,6 +117,11 @@
   service, so an agent can wait for "step 119" without polling the cluster
   over ssh. The global `--wait` on `ps`/`show` is removed and points at
   `runq wait`.
+- `ps`/`show` now give remote versions their `current_step`, and a step read
+  from metrics is saved with the metrics offset, so a failed read of another
+  file (links.json over a flaky VPN) can no longer lose it.
+- Reading soft-stale data nudges a target's sensor only when it has not tried
+  for five minutes; during an outage, readers no longer add forced SSH passes.
 - The skill's heartbeat reference is folded into SKILL.md ("Waiting and long
   runs"): unattended runs now wait with `runq wait` instead of scheduled ticks.
 

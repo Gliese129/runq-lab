@@ -512,9 +512,10 @@ func TestSingleTaskKillResolutionRejectsAnotherGeneration(t *testing.T) {
 // out of the training command (a reservation id is for the scheduler).
 func TestSubmitCommandOptionalSegments(t *testing.T) {
 	cfg := &config.TargetConfig{
-		SubmitTemplate: "qsub [[-ar {{param.ar_id}}]] [[--no-requeue]] -N {{name}} {{run_sh}}",
-		SubmitIDRegex:  `job ([0-9]+)`,
-		KillTemplate:   "cancel {{ext_id}}",
+		SubmitTemplate:          "qsub [[-ar {{param.ar_id}}]] [[--no-requeue]] -N {{name}} {{run_sh}}",
+		SubmitIDRegex:           `job ([0-9]+)`,
+		KillTemplate:            "cancel {{ext_id}}",
+		MaxInflightExemptParams: []string{"ar_id", "no-requeue"},
 	}
 	runner := func(ctx context.Context, command string) (string, error) { return "", nil }
 	b, proj, jobCfg := newTestBackend(t, cfg, runner)
@@ -522,6 +523,18 @@ func TestSubmitCommandOptionalSegments(t *testing.T) {
 
 	jobCfg.FixedParams = map[string]any{"ar_id": 9245, "no-requeue": true}
 	_, rows := prepareTasks(t, b, proj, jobCfg)
+	checkExempt := func(row store.TaskRow, want bool) {
+		t.Helper()
+		persisted, err := b.Store.GetTask(context.Background(), row.ID)
+		if err != nil || persisted == nil {
+			t.Fatalf("load scheduled version %s: row=%v, err=%v", row.ID, persisted, err)
+		}
+		if row.MaxInflightExempt != want || persisted.MaxInflightExempt != want {
+			t.Errorf("max_inflight exemption for %s: prepared=%v, persisted=%v, want %v",
+				row.ID, row.MaxInflightExempt, persisted.MaxInflightExempt, want)
+		}
+	}
+	checkExempt(rows[0], true)
 	captured := readSubmitCommand(t, b, rows[0])
 	if !strings.Contains(captured, "qsub -ar '9245' --no-requeue -N ") {
 		t.Errorf("segments not rendered: %q", captured)
@@ -532,6 +545,7 @@ func TestSubmitCommandOptionalSegments(t *testing.T) {
 
 	jobCfg.FixedParams = map[string]any{"ar_id": "", "no-requeue": false}
 	_, rows = prepareTasks(t, b, proj, jobCfg)
+	checkExempt(rows[0], false)
 	captured = readSubmitCommand(t, b, rows[0])
 	if !strings.Contains(captured, "qsub -N ") {
 		t.Errorf("empty/falsy segments not dropped: %q", captured)
@@ -539,8 +553,18 @@ func TestSubmitCommandOptionalSegments(t *testing.T) {
 
 	jobCfg.FixedParams = nil
 	_, rows = prepareTasks(t, b, proj, jobCfg)
+	checkExempt(rows[0], false)
 	captured = readSubmitCommand(t, b, rows[0])
 	if !strings.Contains(captured, "qsub -N ") {
 		t.Errorf("unset segments not dropped: %q", captured)
 	}
+
+	jobCfg.FixedParams = map[string]any{"no-requeue": true}
+	_, rows = prepareTasks(t, b, proj, jobCfg)
+	checkExempt(rows[0], true)
+
+	cfg.MaxInflightExemptParams = []string{"lr"}
+	jobCfg.FixedParams = map[string]any{"ar_id": 9245}
+	_, rows = prepareTasks(t, b, proj, jobCfg)
+	checkExempt(rows[0], false) // lr is set, but not consumed by submit_template.
 }

@@ -47,6 +47,10 @@ type Task struct {
 	StartedAt   *time.Time
 	FinishedAt  *time.Time
 
+	// MaxInflightExempt skips the target's regular slots while retaining the
+	// same submission cadence and lifecycle bookkeeping.
+	MaxInflightExempt bool
+
 	// Resume support
 
 	// B1: task timeout (seconds); 0 = no timeout
@@ -193,19 +197,19 @@ func (q *Queue) ResumeUnknown(taskID string) error {
 
 // Reopen moves a terminal task back to running: reconcile found live
 // evidence behind a provisional terminal (an inferred failure, a submit
-// failure whose job did reach the scheduler). It reports whether the task
-// was terminal; any other state is left alone.
-func (q *Queue) Reopen(taskID string) bool {
+// failure whose job did reach the scheduler). It returns the reopened task,
+// or nil if it made no transition.
+func (q *Queue) Reopen(taskID string) *Task {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
 	t := q.findLocked(taskID)
 	if t == nil || (t.Status != StatusSuccess && t.Status != StatusFailed && t.Status != StatusKilled) {
-		return false
+		return nil
 	}
 	t.Status = StatusRunning
 	t.FinishedAt = nil
-	return true
+	return t
 }
 
 // Complete transitions a task to a terminal state (success/failed/killed).

@@ -126,8 +126,9 @@ func TestKillFlagKeepsInferredFailureProvisional(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if row.Status != "killed" || row.StatusSource != "inferred" || row.Settled(time.Now()) {
-		t.Fatalf("got %s/%s settled=%v, want killed/inferred, not settled", row.Status, row.StatusSource, row.Settled(time.Now()))
+	if row.Status != "killed" || row.StatusSource != "inferred" || row.Settled(time.Now()) || !row.KillRequested {
+		t.Fatalf("got %s/%s settled=%v kill_requested=%v, want provisional with cancellation still pending",
+			row.Status, row.StatusSource, row.Settled(time.Now()), row.KillRequested)
 	}
 }
 

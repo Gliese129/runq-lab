@@ -471,6 +471,7 @@ func buildTaskView(task store.TaskRow, files bool) TaskView {
 		Project:       task.ProjectName,
 		Target:        task.Target,
 		Status:        task.Status,
+		KillRequested: task.KillRequested && !task.Settled(time.Now()),
 		Params:        params,
 		Metrics:       artifacts.Metrics,
 		CurrentStep:   artifacts.CurrentStep,
@@ -652,6 +653,8 @@ func TaskRowToSchedulerTask(row *store.TaskRow) *scheduler.Task {
 		TaskDir:       row.TaskDir,
 		CheckpointDir: ckptDir,
 		ExternalID:    row.ExternalID,
+
+		MaxInflightExempt: row.MaxInflightExempt,
 	}
 }
 

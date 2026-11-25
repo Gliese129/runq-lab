@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -18,11 +19,12 @@ func TestTargetConfigJSONWireShape(t *testing.T) {
 		Workspace: "/scratch/u",
 		SSH:       &SSHTargetConfig{Host: "login1", User: "u", Key: "/k", Port: 22, ProxyJump: "jump"},
 
-		MaxInflight:    4,
-		SubmitTemplate: "sbatch {{run_sh}}",
-		SubmitIDRegex:  `job ([0-9]+)`,
-		KillTemplate:   "scancel {{ext_id}}",
-		StatusParser:   []string{"head -1"},
+		MaxInflight:             4,
+		MaxInflightExemptParams: []string{"reservation"},
+		SubmitTemplate:          "sbatch {{run_sh}}",
+		SubmitIDRegex:           `job ([0-9]+)`,
+		KillTemplate:            "scancel {{ext_id}}",
+		StatusParser:            []string{"head -1"},
 	}
 	b, err := json.Marshal(cfg)
 	if err != nil {
@@ -33,7 +35,7 @@ func TestTargetConfigJSONWireShape(t *testing.T) {
 	wantKeys := []string{
 		`"name"`, `"gpus"`, `"scheduler"`, `"workspace"`, `"ssh"`,
 		`"host"`, `"user"`, `"key"`, `"port"`, `"proxy_jump"`,
-		`"max_inflight"`, `"submit_template"`, `"submit_id_regex"`,
+		`"max_inflight"`, `"max_inflight_exempt_params"`, `"submit_template"`, `"submit_id_regex"`,
 		`"kill_template"`, `"status_parser"`,
 	}
 	for _, k := range wantKeys {
@@ -55,5 +57,8 @@ func TestTargetConfigJSONWireShape(t *testing.T) {
 	}
 	if back.Name != cfg.Name || back.Scheduler != cfg.Scheduler || back.SSH == nil || back.SSH.Host != cfg.SSH.Host {
 		t.Errorf("round trip lost fields: %+v", back)
+	}
+	if !slices.Equal(back.MaxInflightExemptParams, cfg.MaxInflightExemptParams) {
+		t.Errorf("round trip exemption params = %v, want %v", back.MaxInflightExemptParams, cfg.MaxInflightExemptParams)
 	}
 }
