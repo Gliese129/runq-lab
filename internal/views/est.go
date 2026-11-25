@@ -11,8 +11,8 @@ import (
 // MetricKey is the row key metric_rows adds: the metric a row shows.
 const MetricKey = "metric"
 
-// CellKey is the row key naming a record's cell. Views use it where the
-// params alone do not tell two cells apart.
+// CellKey is the row key naming a record's cell: what the default views
+// tell cells apart by.
 const CellKey = "cell"
 
 // cellOf is the record's cell name, or its task id when it has none.

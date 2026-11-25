@@ -1,5 +1,5 @@
 import type { DraftView, JobSummary } from '@/types/api'
-import { isFrozen, staleTargets } from './freshness'
+import { frozenTargets, isFrozen } from './freshness'
 
 // The overview answers "what needs me, what is running" across projects;
 // browsing a study's experiments is the project page's job. Pure, so the
@@ -44,7 +44,7 @@ export function buildOverview(jobs: readonly JobSummary[], drafts: readonly Draf
   // a target gone quiet first (it puts every state below in doubt), then
   // failures newest first, then drafts to review
   const attention: Attention[] = []
-  for (const [target, since] of staleTargets(jobs)) attention.push({ kind: 'stale', target, since })
+  for (const [target, since] of frozenTargets(jobs)) attention.push({ kind: 'stale', target, since })
   const failed: Attention[] = []
   for (const j of jobs) {
     const at = j.finished_at ?? 0

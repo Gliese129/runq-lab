@@ -15,14 +15,21 @@ function save(key: string, value: unknown) {
   localStorage.setItem(PREFIX + key, JSON.stringify(value))
 }
 
-// --- Preferred metric key per job ---
+// --- Metrics shown beside the cells, per job (a list; older entries hold
+// one key as a plain string) ---
 
-const preferredMetrics = ref<Record<string, string>>(load('preferred-metrics', {}))
+const preferredMetrics = ref<Record<string, string | string[]>>(load('preferred-metrics', {}))
 
 watch(preferredMetrics, (v) => save('preferred-metrics', v), { deep: true })
 
-function setPreferredMetric(jobId: string, key: string) {
-  preferredMetrics.value[jobId] = key
+function getPreferredMetrics(jobId: string): string[] {
+  const v = preferredMetrics.value[jobId]
+  return Array.isArray(v) ? v : v ? [v] : []
+}
+
+function setPreferredMetrics(jobId: string, keys: string[]) {
+  if (keys.length) preferredMetrics.value[jobId] = keys
+  else delete preferredMetrics.value[jobId]
   // Keep map small — only last 50 jobs
   const entries = Object.entries(preferredMetrics.value)
   if (entries.length > 50) {
@@ -87,8 +94,8 @@ function getResultLabelTemplate(project: string): string {
 
 export function usePreferences() {
   return {
-    preferredMetrics,
-    setPreferredMetric,
+    getPreferredMetrics,
+    setPreferredMetrics,
     lastStatusFilter,
     compareSortDesc,
     showHiddenFiles,

@@ -79,13 +79,17 @@ func TestExportTakesOneSubmissionPerRow(t *testing.T) {
 }
 
 // The audit's case: the latest submission ran python b.py on b, but every
-// shown version came from the first one on a. The file never pairs b's
+// shown version came from the first one on a (the researcher pinned the
+// earlier success over the failed rerun). The file never pairs b's
 // command with a's target: it is b's throughout, and each row says it ran
 // a's command on a.
 func TestExportDoesNotMixSubmissions(t *testing.T) {
 	m, _, st := newDraftBackend(t)
 	rows := seedJob(t, st, "ex11112222", "success", "success")
 	seedSecondSubmission(t, st, rows, 1, "failed")
+	if _, err := st.PinVersion(context.Background(), "ex11112222", rows[1].RunName, rows[1].ID); err != nil {
+		t.Fatal(err)
+	}
 
 	raw, doc := exportDoc(t, m, "ex11112222")
 	if doc["target"] != "b" || doc["command"] != "python b.py" {

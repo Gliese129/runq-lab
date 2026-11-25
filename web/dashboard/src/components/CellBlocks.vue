@@ -1,7 +1,8 @@
 <template>
   <!-- One block per cell, in outcome order (succeeded, failed, killed,
-       running, unknown, queued); queued cells are hollow. Past MAX cells
-       the blocks would be slivers, so it falls back to the bar. -->
+       running, unknown, queued) — for cards that only know the counts.
+       Queued and killed cells are outlines. Past MAX cells the blocks would
+       be slivers, so it falls back to the bar. -->
   <div v-if="counts.total <= MAX" class="cell-blocks" role="img" :aria-label="label">
     <span v-for="(b, i) in blocks" :key="i" :style="b" />
   </div>
@@ -12,10 +13,10 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { TaskCountGroup } from '@/types/api'
-import { barColor } from './statusGrammar'
+import { blockStyle } from './statusGrammar'
 import SegmentedProgress from './SegmentedProgress.vue'
+import { MAX_BLOCKS as MAX } from './cellStrip'
 
-const MAX = 40
 const props = defineProps<{ counts: TaskCountGroup }>()
 const { t } = useI18n()
 
@@ -24,11 +25,7 @@ const blocks = computed(() => {
   const killed = c.killed ?? 0
   const out: Record<string, string>[] = []
   const add = (n: number, status: string) => {
-    for (let i = 0; i < n; i++) {
-      out.push(status === 'pending'
-        ? { border: `1px solid ${barColor('task', status)}` }
-        : { background: barColor('task', status) })
-    }
+    for (let i = 0; i < n; i++) out.push(blockStyle('task', status))
   }
   add(c.completed, 'success')
   add(c.failed - killed, 'failed')

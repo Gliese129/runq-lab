@@ -33,8 +33,10 @@ cell's parameters (only scheduler-only ones such as walltime may change).
 A **version** is one execution of a cell (a task, `tk…`). Each version gets its
 own workspace, log and parameter snapshot, and succeeds, fails or is killed on
 its own. A cell that failed and was fixed has several versions; it shows one —
-the version the researcher pinned, else the latest success, else the latest —
-and the experiment's status, counts, results and views follow that one.
+the version the researcher pinned, else the latest, whatever its status — and
+the experiment's status, counts, results and views follow that one. A rerun
+that fails or is killed is therefore what the cell shows; the dashboard notes
+an earlier success under it, and pinning that version brings it back.
 
 A **submission** is one `runq submit dr…`: the first creates the experiment,
 each `--into` adds versions. It carries its own target, command, overrides and

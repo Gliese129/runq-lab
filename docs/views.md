@@ -32,9 +32,13 @@ the rows, with nothing guessed from names:
 | no index axis | a metric / value list | none |
 | two or more index axes | a plain table, axes as row keys | none |
 
-Several cells add their varying params as row keys, so rows group by metric,
-then cell; when two cells share every param (a rerun under another name), the
-`cell` key (the cell's name) is added so both rows stay. Each value prints with its own `show` (± std, ± stderr, [CI95], n),
+Several cells add one row key, `cell` (the cell's name), so rows group by
+metric, then cell. The cells' params are not row keys in a default view: the
+name is the cell's identity, the params are attributes the Cells tab and
+`runq show` list, and scheduler-only params (walltime, reservation …) never
+tell cells apart. To get a column per param, save the spec and write
+`rows: [param.<name>, …]`. Only an experiment from before cells had names
+falls back to its varying params (scheduler-only ones left out). Each value prints with its own `show` (± std, ± stderr, [CI95], n),
 `unit` (pct: ×100 with %, the decimal point moved in the digits) and `better`
 (the best cell per metric and column in bold). The value prints in full
 decimal and its error with two significant digits: `43.05% ± 2.3%`,

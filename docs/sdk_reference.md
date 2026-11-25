@@ -116,8 +116,10 @@ with runq.log_group("val"):
     runq.log({"loss": 0.35})   # key → "val/loss"
 ```
 
-The experiment's Curves tab shows one collapsible section per prefix; any curve
-can be pinned there for the whole project (a viewing preference, no code).
+The experiment's Curves tab shows one collapsible section per prefix, sections
+and curves in the order they were first logged — log the curves that answer
+the experiment's question first. Any curve can be pinned there for the whole
+project (a viewing preference, no code).
 
 ## Results
 

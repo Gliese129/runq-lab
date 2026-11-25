@@ -25,6 +25,26 @@ import (
 	"github.com/gliese129/runq-lab/internal/workspace"
 )
 
+// Freshness thresholds — the one place that decides how old a live job's
+// state may be. Clients add no threshold of their own.
+const (
+	staleAfter  = 90 * time.Second // getting old: one quiet line
+	frozenAfter = 10 * time.Minute // runq can no longer vouch for it
+)
+
+// freshness grades a live job's last read (unix seconds; nil = never read).
+// A settled job is never stale: nothing remote can change it.
+func freshness(live bool, refreshedAt *int64) (stale, frozen bool) {
+	if !live {
+		return false, false
+	}
+	if refreshedAt == nil {
+		return true, true
+	}
+	age := time.Since(time.Unix(*refreshedAt, 0))
+	return age > staleAfter, age > frozenAfter
+}
+
 // ---- builders: store rows → view types ----
 
 func BuildJobSummary(job store.JobRow, tasks []store.TaskRow) JobSummary {
@@ -67,9 +87,11 @@ func BuildJobSummary(job store.JobRow, tasks []store.TaskRow) JobSummary {
 		TargetSource string `json:"target_source"`
 	}
 	_ = json.Unmarshal([]byte(job.ConfigJSON), &cfg)
+	stale, frozen := freshness(!store.IsTerminalJobStatus(job.Status), refreshedAt)
 	return JobSummary{
 		TargetSource: cfg.TargetSource,
-		Stale:        !store.IsTerminalJobStatus(job.Status) && (refreshedAt == nil || time.Now().Unix()-*refreshedAt > 90),
+		Stale:        stale,
+		Frozen:       frozen,
 		ID:           job.ID,
 		Project:      job.ProjectName,
 		Name:         job.Name,

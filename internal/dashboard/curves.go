@@ -18,6 +18,8 @@ type curve struct {
 
 // jobCurves is GET /jobs/{id}/curves: every runq.log curve of the
 // experiment's cells (selected versions), and the project's pinned keys.
+// Curves are in the order they were first logged: each cell's in its file's
+// order, a later cell adding the ones the earlier cells did not log.
 type jobCurves struct {
 	JobID  string   `json:"job_id"`
 	Pins   []string `json:"pins"`

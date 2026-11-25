@@ -1,9 +1,11 @@
 package views
 
 import (
-	"gopkg.in/yaml.v3"
+	"fmt"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 // A job with no saved view: the task's own records and a scorer's are
@@ -179,8 +181,9 @@ func TestDefaultViewAxisNamedMetric(t *testing.T) {
 	}
 }
 
-// Two cells may share every param (a rerun under another name): the
-// default view keeps both, keyed by the cell's name.
+// Named cells are keyed by their name, whatever their params say: two that
+// share every param (a rerun under another name) stay two rows, and params
+// that differ do not become row keys of their own.
 func TestDefaultViewCellsWithEqualParams(t *testing.T) {
 	in := Input{Records: []Record{
 		{SourceID: "tk1", Cell: "R1", JobID: "ex1", Section: "eval", TS: 1, Params: map[string]any{"lr": 0.1}, Metrics: map[string]any{"acc": 0.2}},
@@ -200,11 +203,55 @@ func TestDefaultViewCellsWithEqualParams(t *testing.T) {
 	if got["R1"] != 0.2 || got["R2"] != 0.9 {
 		t.Fatalf("values by cell: %v", got)
 	}
-	// Params that do tell cells apart stay the only cell key.
 	in.Records[1].Params = map[string]any{"lr": 0.2}
 	_, specs, _ = JobViews("p", in, []string{"lr"}, 1)
-	if contains(specs[0].Rows, CellKey) {
-		t.Fatalf("rows %v: cell key not needed", specs[0].Rows)
+	if strings.Join(specs[0].Rows, ",") != CellKey {
+		t.Fatalf("rows %v, want the cell name alone", specs[0].Rows)
+	}
+	// One cell needs no cell key at all.
+	_, specs, _ = JobViews("p", Input{Records: in.Records[:1]}, nil, 1)
+	if len(specs[0].Rows) != 0 {
+		t.Fatalf("one cell: rows %v", specs[0].Rows)
+	}
+	// Records written before cells had names fall back to the params that
+	// tell their cells apart.
+	in.Records[0].Cell, in.Records[1].Cell = "", ""
+	_, specs, _ = JobViews("p", in, []string{"lr"}, 1)
+	if strings.Join(specs[0].Rows, ",") != "param.lr" {
+		t.Fatalf("unnamed cells: rows %v, want param.lr", specs[0].Rows)
+	}
+}
+
+// The researcher's training table: six named cells that differ in a dozen
+// params. The default view is keyed by axis and cell name — not by a column
+// per param, which pushed the numbers off the screen — and a chart along an
+// index is coloured by cell.
+func TestDefaultViewNamedCellsKeyByName(t *testing.T) {
+	var records []Record
+	for i, cell := range []string{"G1", "G12", "G0-simple-lr3"} {
+		for _, k := range []float64{1, 2} {
+			records = append(records, Record{SourceID: "tk" + cell, Cell: cell, JobID: "ex1", Section: "dev", TS: 1,
+				Axes: map[string]any{"condition": "EN-plain", "k": k}, Index: []string{"k"},
+				Metrics: map[string]any{"accuracy": est(0.7+0.01*float64(i), 0.05, 40)},
+				Params:  map[string]any{"learning_rate": 1e-6 * float64(i+1), "assets": "/home/u/" + cell + ".yaml", "h_rt": "59:45:00"}})
+		}
+	}
+	out, specs, err := JobViews("p", Input{Records: records}, []string{"assets", "learning_rate"}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(specs[0].Rows, ","); got != "condition,k,cell" {
+		t.Fatalf("spec rows = %s", got)
+	}
+	if got := strings.Join(out[0].RowKeys, ","); got != "metric,condition,cell" || len(out[0].Rows) != 3 {
+		t.Fatalf("row keys = %s, %d rows", got, len(out[0].Rows))
+	}
+	if c := specs[0].Charts; len(c) != 1 || fmt.Sprint(c[0]["color"]) != "[condition cell]" {
+		t.Fatalf("charts = %v", c)
+	}
+	text, err := Export(out[0], "csv", false, false)
+	if err != nil || !strings.Contains(text, "G0-simple-lr3") || strings.Contains(text, "learning_rate") {
+		t.Fatalf("csv keeps the cell name and no param column: %v\n%s", err, text)
 	}
 }
 

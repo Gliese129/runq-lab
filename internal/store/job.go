@@ -340,8 +340,8 @@ func TerminalJobStatus(success, failed, killed int) string {
 }
 
 // Counts reports whether a version counts toward its job's status and
-// counts: its cell's selected version, or any version still live (a rerun
-// of a succeeded cell runs while the success stays selected). One rule for
+// counts: its cell's selected version, or any version still live (a newer
+// version of a pinned cell runs while the pin stays selected). One rule for
 // the job status (ProjectJobStatus) and every count shown with it.
 func (t TaskRow) Counts() bool {
 	return t.SupersededBy == "" || !IsTerminalTaskStatus(t.Status)

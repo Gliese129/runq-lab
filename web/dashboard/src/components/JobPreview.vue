@@ -20,11 +20,11 @@
         <SegmentedProgress :counts="detail.job.tasks" :height="4" style="width: 120px" />
         <span class="text-caption text-on-surface-variant">{{ detail.job.tasks.completed }}/{{ detail.job.tasks.total }}</span>
       </div>
-      <PlanTable
+      <!-- the same rows as the experiment's Cells tab, without selection:
+           name, state, version, what the cell changes -->
+      <CellsTable
         v-if="detail.plan"
-        :plan="detail.plan"
-        :statuses="cells.map((x) => x.status)"
-        :row-links="cells.map(() => true)"
+        :plan="detail.plan" :cells="cells" :status-of="(v) => v.status" :metrics="[]" compact
         @open="(i) => openTask(i)"
       />
     </template>
@@ -38,7 +38,7 @@ import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { useJobDetailQuery } from '@/queries/useJobQueries'
 import { inPlanOrder, jobCells } from '@/utils/jobCells'
-import PlanTable from './PlanTable.vue'
+import CellsTable from './CellsTable.vue'
 import StatusDot from './StatusDot.vue'
 import SegmentedProgress from './SegmentedProgress.vue'
 
@@ -47,12 +47,12 @@ const { t } = useI18n()
 const router = useRouter()
 const query = useJobDetailQuery(() => props.jobId)
 const detail = computed(() => query.data.value ?? null)
-const cells = computed(() => inPlanOrder(jobCells(detail.value?.tasks ?? [], detail.value?.pinned), detail.value?.plan).map((c) => c.selected))
+const cells = computed(() => inPlanOrder(jobCells(detail.value?.tasks ?? [], detail.value?.pinned), detail.value?.plan))
 
 function openTask(i: number) {
   const d = detail.value
   if (!d) return
-  router.push({ name: 'task-detail', params: { project: d.job.project, jobId: d.job.id, taskId: cells.value[i].id } })
+  router.push({ name: 'task-detail', params: { project: d.job.project, jobId: d.job.id, taskId: cells.value[i].selected.id } })
 }
 </script>
 

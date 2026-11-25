@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -188,7 +189,23 @@ func (s *Server) handleJobView(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal([]byte(t.ParamsJSON), &p)
 		rows = append(rows, job.Row{Params: p})
 	}
-	results, specs, err := views.JobViews(j.ProjectName, input, job.VaryingKeys(rows), time.Now().Unix())
+	// Scheduler-only params say how a cell was queued, not what it is:
+	// they never tell cells apart in a view.
+	varying := job.VaryingKeys(rows)
+	if sp, ok := s.backend.(interface {
+		JobSchedulerParams(context.Context, string) (map[string]bool, error)
+	}); ok {
+		if sched, err := sp.JobSchedulerParams(r.Context(), j.ID); err == nil {
+			kept := varying[:0]
+			for _, k := range varying {
+				if !sched[k] {
+					kept = append(kept, k)
+				}
+			}
+			varying = kept
+		}
+	}
+	results, specs, err := views.JobViews(j.ProjectName, input, varying, time.Now().Unix())
 	if err != nil {
 		viewError(w, err)
 		return

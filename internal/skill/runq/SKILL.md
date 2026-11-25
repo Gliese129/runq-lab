@@ -200,6 +200,14 @@ Use `runq.log` for training curves and `runq.result` for the rows a table shows;
 `runq.link("wandb", run)` right after `wandb.init(**ctx.wandb_like_cfg)`. Declare a
 view once, then read `runq view <name>` at each check.
 
+Curves are read by a person, so choose them like figures: decide the 3–6
+mainline curves that answer the experiment's question and log them first (the
+Curves tab keeps first-logged order), then suggest them to the researcher as
+pins. One chart answers one question; per-question and per-sample values go to
+`runq.result` or a file; diagnostics (perf, memory) get a `log_group` of their
+own; every `runq.log` carries `step=` with the same meaning in every cell.
+Details → `references/sdk.md`.
+
 ## References
 
 - Experiments: model, planning the table, parameters, reading a draft, repository habits → `references/experiments.md`

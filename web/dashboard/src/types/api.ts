@@ -24,7 +24,11 @@ export interface TaskCountGroup {
 }
 
 export interface JobSummary {
+  /** live state is getting old (older than the backend's first threshold) */
   stale?: boolean
+  /** runq can no longer vouch for the live state: the target is
+   *  unreachable or was not read for ten minutes (implies stale) */
+  frozen?: boolean
   target_source?: string
   archived: boolean
   id: string
@@ -105,6 +109,7 @@ export interface TaskView {
   capabilities?: Capabilities
   refreshed_at?: number
   stale?: boolean
+  frozen?: boolean
 
   id: string
   /** the cell this task is a version of (cells: name, or derived from the baseline) */

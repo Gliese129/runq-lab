@@ -12,9 +12,30 @@
       </v-btn>
     </div>
 
+    <!-- First what is going on with the version in focus: why it failed
+         (the exception, the line in the researcher's own code, exit code
+         and run time), else its state, step and time in one line. -->
+    <div v-if="failure" class="failure">
+      <div class="exc">✕ {{ failure.exception }}</div>
+      <div class="row mono se">
+        <span v-if="cell.versions.length > 1">v{{ focus.version ?? 1 }} · </span>
+        <span v-if="failure.where">{{ failure.where }} · </span>
+        <span v-if="focus.current_step != null">{{ t('cells.step', { n: focus.current_step }) }} · </span>
+        <span v-if="focus.exit_code != null">exit {{ focus.exit_code }} · </span>
+        <span v-if="focus.elapsed_seconds != null">{{ formatDuration(focus.elapsed_seconds) }}</span>
+      </div>
+      <button type="button" class="copy" @click="copyFailure">{{ copied ? t('task.copied') : t('task.copy_detail') }}</button>
+    </div>
+    <div v-else class="state">
+      <StatusDot :status="statusOf(focus)" :size="8" />
+      <span :style="{ color: statusStyle('task', statusOf(focus)).css }">{{ t('status.task.' + statusOf(focus)) }}</span>
+      <span v-for="part in stateParts" :key="part" class="se">· {{ part }}</span>
+    </div>
+
     <!-- Versions, newest first: the one the cell shows is marked; clicking a
          row only changes what this panel details. "Show this one" pins a
-         version (results and views read it); unpinning goes back to latest. -->
+         version (results and views read it); unpinning goes back to latest.
+         A version that ran another command than the one before says so. -->
     <div class="versions">
       <div
         v-for="v in newestFirst" :key="v.id"
@@ -27,6 +48,7 @@
         <StatusDot :status="statusOf(v)" :size="12" />
         <span class="mono se dur">{{ v.elapsed_seconds != null ? formatDuration(v.elapsed_seconds) : '—' }}</span>
         <span v-if="v.id === cell.selected.id" class="shown">{{ cell.pinned ? t('cells.shown_pinned') : t('cells.shown') }}</span>
+        <span v-if="commandChanged(v)" class="shown">{{ t('cells.command_changed') }}</span>
         <v-spacer />
         <template v-if="cell.versions.length > 1">
           <button v-if="v.id === cell.selected.id && cell.pinned" type="button" class="pin" @click.stop="emit('pin', '')">{{ t('cells.unpin') }}</button>
@@ -40,26 +62,23 @@
     </div>
 
     <div class="detail">
-      <!-- Why it failed, before anything else: the exception, the line in
-           the researcher's own code, exit code and run time. -->
-      <div v-if="failure" class="failure">
-        <div class="exc">✕ {{ failure.exception }}</div>
-        <div class="row mono se">
-          <span v-if="failure.where">{{ failure.where }} · </span>
-          <span v-if="focus.exit_code != null">exit {{ focus.exit_code }} · </span>
-          <span v-if="focus.elapsed_seconds != null">{{ formatDuration(focus.elapsed_seconds) }}</span>
-        </div>
-        <button type="button" class="copy" @click="copyFailure">{{ copied ? t('task.copied') : t('task.copy_detail') }}</button>
+      <!-- This version ran another command than the one before it: what
+           the change added and removed (the whole command is on its page). -->
+      <div v-if="commandChange" class="cmd-change">
+        <div class="row se">{{ t('cells.command_changed_from', { v: commandChange.from }) }}</div>
+        <div v-if="commandChange.removed" class="row mono cmd-line" :title="commandChange.removed">− {{ commandChange.removed }}</div>
+        <div v-if="commandChange.added" class="row mono cmd-line" :title="commandChange.added">+ {{ commandChange.added }}</div>
       </div>
-      <div v-if="changed" class="row mono se">{{ changed }}</div>
-      <div v-if="focus.external_id || focus.native_state" class="row se">
+      <div v-if="focus.external_id || focus.queue" class="row se">
         <span v-if="focus.external_id">{{ t('cells.sched_job') }} <span class="mono">{{ focus.external_id }}</span></span>
-        <span v-if="focus.native_state"> · {{ nativeState(focus.native_state) }}</span>
         <span v-if="focus.queue"> · {{ focus.queue }}</span>
       </div>
-      <div v-if="focus.last_output_at" class="row se">
-        {{ t('task.last_output') }} · {{ relativeTime(focus.last_output_at) }}
-      </div>
+      <!-- How it was queued differently from the version before (walltime,
+           reservation …): the cell is the same, so this stays folded. -->
+      <details v-if="queuedDiff.length" class="queued">
+        <summary class="row se">{{ t('cells.queued_diff', { v: previous?.version ?? 1, n: queuedDiff.length }) }}</summary>
+        <div v-for="c in queuedDiff" :key="c.key" class="row mono se">{{ c.key }} {{ c.from }} → {{ c.to }}</div>
+      </details>
       <pre v-if="tail.length" class="tail"><span
         v-for="(l, i) in tail" :key="i" :class="{ err: isError(l) }"
       >{{ l }}
@@ -72,16 +91,19 @@
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useQuery } from '@tanstack/vue-query'
-import type { TaskView } from '@/types/api'
+import type { JobBatch, TaskView } from '@/types/api'
 import type { CellView } from '@/utils/jobCells'
-import { changesLine } from '@/utils/jobCells'
+import { commandChanged, commandDiff } from '@/utils/jobCells'
 import { tasksApi } from '@/apis/tasks'
 import { FRAMEWORK_PATH, stripAnsi, TB_ERROR, TB_FILE } from '@/utils/log/lex'
 import { formatDuration, relativeTime } from '@/utils/relativeTime'
 import StatusDot from '@/components/StatusDot.vue'
+import { statusStyle } from '@/components/statusGrammar'
 
 const props = defineProps<{
   cell: CellView
+  /** the experiment's submissions (each version's command is its submission's) */
+  batches?: JobBatch[]
   /** the status to show for a version (overlays the local cancelling state) */
   statusOf: (v: TaskView) => string
 }>()
@@ -102,7 +124,31 @@ const killable = (v: TaskView) => LIVE.has(props.statusOf(v))
 // The scheduler's own state words in plain language where runq knows them.
 const nativeState = (s: string) => (te(`cells.native_${s}`) ? t(`cells.native_${s}`) : s)
 const copied = ref(false)
-const changed = computed(() => changesLine(focus.value.changes))
+// The version before the one in focus: what its changes are against.
+const previous = computed(() => props.cell.versions[props.cell.versions.findIndex((x) => x.id === focus.value.id) - 1])
+// Everything but the command that changed: a cell keeps its params, so
+// these are scheduler params, the target and resource overrides.
+const queuedDiff = computed(() => (focus.value.changes ?? []).filter((c) => c.key !== 'command'))
+const commandOf = (v: TaskView) => props.batches?.find((b) => b.seq === (v.batch_seq ?? 1))?.command ?? ''
+const commandChange = computed(() => {
+  const v = focus.value
+  if (!commandChanged(v) || !previous.value) return null
+  return { from: previous.value.version ?? 1, ...commandDiff(commandOf(previous.value), commandOf(v)) }
+})
+// The state line after the status word: which version (when the cell has
+// several), its step, how long, what the scheduler says, its last output.
+const stateParts = computed(() => {
+  const v = focus.value
+  const st = props.statusOf(v)
+  const secs = st === 'pending' ? v.queue_seconds : v.elapsed_seconds
+  return [
+    props.cell.versions.length > 1 ? `v${v.version ?? 1}` : '',
+    v.current_step != null ? t('cells.step', { n: v.current_step }) : '',
+    secs != null && secs > 0 ? formatDuration(secs) : '',
+    v.native_state && LIVE.has(st) ? nativeState(v.native_state) : '',
+    v.last_output_at ? `${t('task.last_output')} ${relativeTime(v.last_output_at)}` : '',
+  ].filter(Boolean)
+})
 
 // The log's last lines; live versions refresh with the job poll cadence.
 const tailQuery = useQuery({
@@ -158,6 +204,8 @@ async function copyFailure() {
 }
 .head { display: flex; align-items: center; gap: 4px; margin-bottom: 8px; }
 .name { font-size: var(--fs-heading); font-weight: 500; min-width: 0; }
+.state { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; font-size: var(--fs-base); margin-bottom: 8px; }
+.state .se { font-size: var(--fs-meta); }
 .versions { display: flex; flex-direction: column; margin-bottom: 10px; }
 .ver {
   display: flex; align-items: center; gap: 10px; height: var(--row-h);
@@ -174,8 +222,12 @@ async function copyFailure() {
 .se { color: rgb(var(--v-theme-on-surface-variant)); }
 .detail { display: flex; flex-direction: column; gap: 4px; }
 .row { font-size: var(--fs-meta); }
-.failure { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border-radius: var(--radius-sm); background: rgb(var(--v-theme-error), 0.06); }
+.failure { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; margin-bottom: 8px; border-radius: var(--radius-sm); background: rgb(var(--v-theme-error), 0.06); }
+.queued > summary { cursor: pointer; }
+.queued > div { padding-left: 14px; }
 .exc { color: rgb(var(--v-theme-error)); font-weight: 500; font-size: var(--fs-base); word-break: break-word; }
+.cmd-change { display: flex; flex-direction: column; gap: 1px; }
+.cmd-line { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .copy { align-self: flex-start; font-size: var(--fs-meta); background: none; border: none; padding: 0; cursor: pointer; color: rgb(var(--v-theme-on-surface-variant)); text-decoration: underline; text-underline-offset: 2px; }
 .tail {
   margin: 6px 0 0; font-family: var(--font-mono); font-size: var(--fs-micro); line-height: 1.55;

@@ -42,9 +42,12 @@ func JobViews(project string, in Input, varying []string, now int64) ([]*Result,
 //   - two or more index axes: a plain table with the axes as row keys, no
 //     default chart.
 //
-// Several cells add the params in varying the records carry as row keys
-// (one row per cell); in holds this job's records only. groups[i] are the
-// records specs[i] reads.
+// Several cells add one row key, the cell's name (`cell`): the name is the
+// cell's identity, its params are attributes the plan table shows. Only
+// records written before cells had names fall back to the params in varying
+// that the records carry (the caller leaves scheduler-only params out), plus
+// `cell` when those do not tell two cells apart. in holds this job's records
+// only. groups[i] are the records specs[i] reads.
 func DefaultSpecs(project string, in Input, varying []string) (specs []Spec, groups [][]Record) {
 	type group struct{ producer, section string }
 	byGroup := map[group][]Record{}
@@ -103,13 +106,19 @@ func DefaultSpecs(project string, in Input, varying []string) (specs []Spec, gro
 			}
 		}
 		cells := []string{}
-		for _, k := range varying {
-			if params[k] {
-				cells = append(cells, "param."+k)
+		if named, several := cellNames(records); named {
+			if several {
+				cells = append(cells, CellKey)
 			}
-		}
-		if !paramsSeparate(records, cells) {
-			cells = append(cells, CellKey)
+		} else {
+			for _, k := range varying {
+				if params[k] {
+					cells = append(cells, "param."+k)
+				}
+			}
+			if !paramsSeparate(records, cells) {
+				cells = append(cells, CellKey)
+			}
 		}
 		spec.Rows = append(append(append([]string{}, plainAxes...), indexAxes...), cells...)
 		for _, m := range metrics {
@@ -145,9 +154,23 @@ func DefaultSpecs(project string, in Input, varying []string) (specs []Spec, gro
 	return specs, groups
 }
 
-// paramsSeparate reports whether the param keys tell every two cells in
-// records apart. Cells may share all their params (a rerun under another
-// name); then the cell's name has to be a row key too.
+// cellNames reports whether a cell's name can be the row key: every record
+// names its cell and a name means one cell (the same name in two jobs is
+// two cells). several says the records come from more than one cell.
+func cellNames(records []Record) (named, several bool) {
+	owner := map[string]string{}
+	for _, r := range records {
+		if r.Cell == "" {
+			return false, false
+		}
+		if job, ok := owner[r.Cell]; ok && job != r.JobID {
+			return false, false
+		}
+		owner[r.Cell] = r.JobID
+	}
+	return true, len(owner) > 1
+}
+
 // metricOrder lists the records' metrics in the order they were written:
 // each record's MetricOrder (its keys sorted when it has none), first
 // appearance across records.
@@ -174,6 +197,9 @@ func metricOrder(records []Record) []string {
 	return out
 }
 
+// paramsSeparate reports whether the param keys tell every two cells in
+// records apart. Cells may share all their params (a rerun under another
+// name); then the cell's name has to be a row key too.
 func paramsSeparate(records []Record, keys []string) bool {
 	seen := map[string]string{}
 	for _, r := range records {

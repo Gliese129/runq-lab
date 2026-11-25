@@ -15,6 +15,12 @@ describe('buildOverview', () => {
     expect(buildOverview([j], [], { a: NOW - 60 }, NOW).attention).toHaveLength(0)
     expect(buildOverview([{ ...j, finished_at: NOW - 10 }], [], { a: NOW - 60 }, NOW).attention).toHaveLength(1)
   })
+  it('asks about a target only once its state is frozen, not when it is just getting old', () => {
+    const old = job('a', 'running', { stale: true, refreshed_at: NOW - 200 })
+    expect(buildOverview([old], [], {}, NOW).attention).toEqual([])
+    const frozen = { ...old, frozen: true, refreshed_at: NOW - 900 }
+    expect(buildOverview([frozen], [], {}, NOW).attention).toEqual([{ kind: 'stale', target: 't', since: NOW - 900 }])
+  })
   it('lets old failures rest', () => {
     expect(buildOverview([job('a', 'failed', { finished_at: NOW - 30 * 86400 })], [], {}, NOW).attention).toHaveLength(0)
   })

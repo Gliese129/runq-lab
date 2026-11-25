@@ -1,6 +1,6 @@
 <template>
   <div class="vt-wrap">
-    <table ref="table" class="vt" :style="{ '--vt-head1': head1 + 'px' }">
+    <table ref="table" class="vt" :class="{ 'vt-loose': !pinKeys }" :style="{ '--vt-head1': head1 + 'px' }">
       <thead>
         <tr v-if="groups.length" class="vt-top">
           <th v-for="k in rowKeys" :key="k" rowspan="2" :colspan="keyParts[k]" class="vt-key vt-bottom vt-fix" :class="edge(k)" :style="stick(keyStart[k])">{{ keyLabel(k) }}</th>
@@ -27,7 +27,7 @@
           <template v-for="(k, ki) in rowKeys" :key="k">
             <td v-if="keyParts[k] === 1" class="vt-key vt-fix" :class="edge(k)" :style="stick(keyStart[k])">
               <template v-if="!repeated(ri, ki)">
-                <span>{{ formatKey(row.key[k], result.key_formats?.[k]) }}</span>
+                <span :title="whole(keyText(row, k))">{{ short(keyText(row, k)) }}</span>
                 <span v-if="k === 'metric' && rowBetter(row)" class="vt-arrow" :title="t('views.better_' + rowBetter(row))">{{ rowBetter(row) === 'higher' ? '↑' : '↓' }}</span>
               </template>
             </td>
@@ -38,7 +38,7 @@
                 v-for="(p, pi) in keyCells(row, ri, ki, k)" :key="pi" class="vt-key vt-part vt-fix"
                 :class="pi === keyParts[k] - 1 ? edge(k) : ''" :style="stick(keyStart[k] + pi)"
               >
-                <span v-if="pi > 0 && p !== null" class="vt-bar" aria-hidden="true">|</span>{{ p }}
+                <span v-if="pi > 0 && p !== null" class="vt-bar" aria-hidden="true">|</span><span v-if="p" :title="whole(p)">{{ short(p) }}</span>
               </td>
             </template>
           </template>
@@ -76,6 +76,7 @@ import { useI18n } from 'vue-i18n'
 import type { ViewCell, ViewColumn, ViewResult, ViewRow } from '@/types/views'
 import { cellNumber, formatKey, keyLabel as baseKeyLabel, keyPartCount, splitKey } from './viewFormat'
 import { isHot, useViewHover } from './viewHover'
+import { middleEllipsis } from '@/utils/middleEllipsis'
 
 const props = defineProps<{ result: ViewResult }>()
 const { t } = useI18n()
@@ -93,6 +94,12 @@ const rowKeys = computed(() => {
 })
 
 const keyText = (row: ViewRow, k: string) => formatKey(row.key[k], props.result.key_formats?.[k])
+// A text key is as wide as it needs up to KEY_MAX characters; a longer one
+// (a path, a long name) is cut in the middle — its ends tell values apart —
+// with the whole value on hover. The numbers must stay on screen.
+const KEY_MAX = 32
+const short = (text: string) => middleEllipsis(text, KEY_MAX)
+const whole = (text: string) => (text.length > KEY_MAX ? text : undefined)
 const keyParts = computed<Record<string, number>>(() => Object.fromEntries(rowKeys.value.map((k) =>
   [k, keyPartCount(props.result.rows.map((r) => keyText(r, k)))])))
 /** The parts of a row key, padded to its sub-columns; null where the
@@ -110,15 +117,24 @@ const keyStart = computed<Record<string, number>>(() => {
   return Object.fromEntries(rowKeys.value.map((k) => { const s = at; at += keyParts.value[k]; return [k, s] }))
 })
 const keyCols = computed(() => rowKeys.value.reduce((n, k) => n + keyParts.value[k], 0))
+// They stick only while they leave room for the values: keys wider than
+// PIN_SHARE of the visible width scroll away with the rest, so no value is
+// ever hidden behind them for good.
+const PIN_SHARE = 0.6
 const table = ref<HTMLTableElement>()
 const lefts = ref<number[]>([])
 const head1 = ref(0)
+const pinKeys = ref(true)
 function measure() {
   const el = table.value
   if (!el) return
-  const tds = [...el.querySelectorAll<HTMLElement>('tbody tr:first-child > td')].slice(0, keyCols.value)
+  const all = [...el.querySelectorAll<HTMLElement>('tbody tr:first-child > td')]
+  const tds = all.slice(0, keyCols.value)
   const x0 = tds[0]?.offsetLeft ?? 0
   lefts.value = tds.map((td) => td.offsetLeft - x0)
+  const keysWidth = (all[keyCols.value]?.offsetLeft ?? x0) - x0
+  const room = el.parentElement?.clientWidth ?? 0
+  pinKeys.value = !room || keysWidth <= room * PIN_SHARE
   head1.value = groups.value.length ? (el.querySelector<HTMLElement>('thead tr:first-child > th.vt-group')?.offsetHeight ?? 0) : 0
 }
 const stick = (col: number) => ({ left: `${lefts.value[col] ?? 0}px` })
@@ -288,6 +304,9 @@ function cellTitle(cell: ViewCell): string {
 .vt thead tr.vt-mid:not(.vt-top) th { top: var(--vt-head1); }
 .vt .vt-fix { position: sticky; z-index: 1; background: var(--vt-bg); }
 .vt th.vt-fix { z-index: 3; }
+.vt.vt-loose td.vt-fix { position: static; }
+.vt.vt-loose th.vt-fix { left: auto !important; z-index: 2; }
+.vt.vt-loose .vt-edge { box-shadow: none; }
 .vt .vt-edge { box-shadow: inset -1px 0 0 rgb(var(--v-theme-outline-variant)); }
 .vt tbody tr:hover td.vt-fix { background: linear-gradient(rgb(var(--v-theme-on-surface), 0.035), rgb(var(--v-theme-on-surface), 0.035)), var(--vt-bg); }
 .vt td { border-bottom: 0.5px solid rgb(var(--v-theme-outline-variant), 0.5); }

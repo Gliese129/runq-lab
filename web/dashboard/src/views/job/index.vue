@@ -3,12 +3,14 @@
     <JobHeader
       :detail="detail"
       :swept-params="comparedParams"
-      :cells="cells.map((c) => c.selected)"
+      :cells="cells"
+      :status-of="displayStatus"
       :is-poll="caps.state_model === 'poll'"
       :refreshing="refreshing"
       :killing="killing"
       :archiving="archiving"
       @kill="killJob"
+      @open-cell="openCellNamed"
       @refresh="onRefresh"
       @archive="archiveJob"
       @unarchive="unarchiveJob"
@@ -24,19 +26,19 @@
     </v-tabs>
 
     <!-- Cells: each cell (row name) once, with the version it shows — the
-         pinned one, else latest (pinning happens in the cell panel). A row
-         opens the cell panel beside the table (?cell=); narrow screens show
-         the panel alone. -->
+         pinned one, else the latest (pinning happens in the cell panel). A
+         row opens the cell panel beside the table (?cell=); narrow screens
+         show the panel alone. -->
     <div v-if="tab === 'cells'" class="cells-layout" :class="{ split: !!currentCell && !narrow }">
       <div v-show="!(currentCell && narrow)" class="cells-main">
-        <!-- A logged metric beside the cells (picked here, remembered per
+        <!-- Logged metrics beside the cells (picked here, remembered per
              experiment); results tables live in the Results tab. -->
         <div v-if="detail.metric_keys?.length" class="metric-pick">
           <v-menu v-model="metricMenu" :close-on-content-click="false" location="bottom end" max-height="420">
             <template #activator="{ props: menu }">
               <button v-bind="menu" type="button" class="metric-btn">
-                <v-icon size="14">{{ shownMetric ? 'mdi-chart-bar' : 'mdi-plus' }}</v-icon>
-                <span>{{ shownMetric ? t('cells.metric_shown', { name: shownMetric }) : t('cells.show_metric') }}</span>
+                <v-icon size="14">{{ shownMetrics.length ? 'mdi-chart-bar' : 'mdi-plus' }}</v-icon>
+                <span>{{ shownMetrics.length ? t('cells.metrics_n', { n: shownMetrics.length }) : t('cells.show_metric') }}</span>
               </button>
             </template>
             <v-card min-width="320" max-width="460">
@@ -45,10 +47,11 @@
                 prepend-inner-icon="mdi-magnify" hide-details autofocus class="px-3"
               />
               <v-list density="compact">
-                <v-list-item v-if="shownMetric" @click.stop="pickMetric('')">
+                <v-list-item v-if="shownMetrics.length" @click.stop="clearMetrics">
                   <v-list-item-title class="text-body-2">{{ t('cells.hide_metric') }}</v-list-item-title>
                 </v-list-item>
-                <v-list-item v-for="k in metricChoices" :key="k" :active="k === shownMetric" @click.stop="pickMetric(k)">
+                <v-list-item v-for="k in metricChoices" :key="k" :active="shownMetrics.includes(k)" @click.stop="toggleMetric(k)">
+                  <template #prepend><v-icon size="14" class="mr-2">{{ shownMetrics.includes(k) ? 'mdi-check' : '' }}</v-icon></template>
                   <v-list-item-title class="text-body-2 mono">{{ k }}</v-list-item-title>
                 </v-list-item>
               </v-list>
@@ -62,45 +65,55 @@
           </v-btn>
           <v-btn size="small" variant="text" @click="picked = cells.map(() => false)">{{ t('cells.clear') }}</v-btn>
         </div>
-        <PlanTable
+        <CellsTable
           v-if="detail.plan"
           :plan="detail.plan"
-          :statuses="cells.map((c) => displayStatus(c.selected))"
-          :status-detail="cells.map((c) => statusDetail(c.selected))"
-          :hint="t('cells.hint')"
-          :command="detail.config?.command"
-          fold-setup
-          :metric="shownMetric ? { name: shownMetric, values: cells.map((c) => c.selected.metrics?.[shownMetric]) } : undefined"
-          :row-links="cells.map(() => true)"
+          :cells="cells"
+          :status-of="displayStatus"
+          :metrics="shownMetrics"
+          :selected="picked"
+          :current="currentIndex"
+          :compact="!!currentCell && !narrow"
           :tags="cellTags"
           :accent="cellAccent"
           :dim="cellDim"
-          :extra-header="multiVersion ? t('cells.version') : undefined"
-          :narrow="!!currentCell && !narrow"
-          :selected="picked"
-          :current="currentIndex"
           :flash="cells.map((c) => cellFlash.flashing.value.has(c.name))"
+          :version-title="whyOf"
+          :hint="t('cells.hint')"
           @open="openCell"
           @toggle="(i) => (picked[i] = !picked[i])"
           @toggle-all="(on) => (picked = cells.map(() => on))"
-        >
-          <template v-if="multiVersion" #extra="{ index }">
-            <span v-if="cells[index].versions.length > 1" class="ver" :title="whyOf(cells[index])">
-              v{{ cells[index].selected.version ?? cells[index].versions.length }}/{{ cells[index].versions.length }}
-              <v-icon v-if="cells[index].pinned" size="13" :title="t('cells.pinned')">mdi-pin-outline</v-icon>
-            </span>
+        />
+
+        <!-- Looked at when something seems off, so folded: the full plan
+             table (every param, scheduler ones included, and the command)
+             and the submissions. A pending append opens the timeline. -->
+        <div class="folds">
+          <template v-if="detail.plan">
+            <button type="button" class="fold" :aria-expanded="paramsOpen" @click="paramsOpen = !paramsOpen">
+              <v-icon size="14">{{ paramsOpen ? 'mdi-chevron-down' : 'mdi-chevron-right' }}</v-icon>
+              <span>{{ t('cells.all_params') }}</span>
+              <span v-if="!paramsOpen" class="fold-sum">{{ paramsSummary }}</span>
+            </button>
+            <PlanTable v-if="paramsOpen" class="fold-body" :plan="detail.plan" :command="detail.config?.command" />
           </template>
-        </PlanTable>
-        <div v-if="batches.length" class="batches mt-4">
-          <div class="text-caption font-weight-medium mb-1">{{ t('plan.batches') }}</div>
-          <SubmissionTimeline :stops="stops" @focus="onStop" />
-          <div v-if="focusDraft && draftNewCells.length" class="focus-hint text-caption text-on-surface-variant">
-            {{ t('drafts.new_cells', { cells: draftNewCells.join(', ') }) }}
-          </div>
-          <div v-if="focusSeq" class="focus-hint text-caption text-on-surface-variant">
-            {{ t('plan.batch_focused', { seq: focusSeq, n: cellDim.filter((d) => !d).length }) }}
-            <button type="button" class="link" @click="focusSeq = 0">{{ t('plan.batch_unfocus') }}</button>
-          </div>
+          <template v-if="stops.length">
+            <button type="button" class="fold" :aria-expanded="timelineOpen" @click="timelineOpen = !timelineOpen">
+              <v-icon size="14">{{ timelineOpen ? 'mdi-chevron-down' : 'mdi-chevron-right' }}</v-icon>
+              <span>{{ t('plan.batches') }}</span>
+              <span v-if="!timelineOpen" class="fold-sum">{{ timelineSummary }}</span>
+            </button>
+            <div v-if="timelineOpen" class="fold-body batches">
+              <SubmissionTimeline :stops="stops" @focus="onStop" />
+              <div v-if="focusDraft && draftNewCells.length" class="focus-hint text-caption text-on-surface-variant">
+                {{ t('drafts.new_cells', { cells: draftNewCells.join(', ') }) }}
+              </div>
+              <div v-if="focusSeq" class="focus-hint text-caption text-on-surface-variant">
+                {{ t('plan.batch_focused', { seq: focusSeq, n: cellDim.filter((d) => !d).length }) }}
+                <button type="button" class="link" @click="focusSeq = 0">{{ t('plan.batch_unfocus') }}</button>
+              </div>
+            </div>
+          </template>
         </div>
 
         <!-- W&B external link -->
@@ -117,6 +130,7 @@
       <CellPanel
         v-if="currentCell"
         :cell="currentCell"
+        :batches="batches"
         :status-of="displayStatus"
         @pin="(id: string) => pin(currentCell!.name, id)"
         @close="closeCell"
@@ -210,8 +224,9 @@ import { useConfirm } from '@/composables/useConfirm'
 import { useCancelling } from '@/composables/useCancelling'
 import { useConnection } from '@/composables/useConnection'
 import { useCellFlash } from '@/composables/useFailureWatch'
+import { NAV_ROOM_BELOW, useNavRoom } from '@/composables/useNavRoom'
 import { useJobDetailQuery, useJobResultsQuery, useJobActions, useJobDefaultViewsQuery } from '@/queries/useJobQueries'
-import { jobCells, commandVaries, changesLine, inPlanOrder, type CellView } from '@/utils/jobCells'
+import { jobCells, changesLine, inPlanOrder, type CellView } from '@/utils/jobCells'
 import { useQueryClient } from '@tanstack/vue-query'
 import { qk } from '@/queries/keys'
 import { useTaskActions } from '@/queries/useTaskQueries'
@@ -232,9 +247,9 @@ import ResultsEmpty from './ResultsEmpty.vue'
 import JobCurves from './JobCurves.vue'
 import DefaultViewBlock from '@/components/views/DefaultViewBlock.vue'
 import PlanTable from '@/components/PlanTable.vue'
+import CellsTable from '@/components/CellsTable.vue'
 import type { TaskView } from '@/types/api'
 import { wandbProjectUrl } from '@/utils/wandbUrl'
-import { formatDuration } from '@/utils/relativeTime'
 import { useSeenFailures } from '@/composables/useSeenFailures'
 
 const props = defineProps<{ project: string; jobId: string }>()
@@ -303,7 +318,8 @@ const batches = computed(() => detail.value?.batches ?? [])
 // in the backend plan's row order, so the per-row props line up with it
 const cells = computed(() => inPlanOrder(jobCells(detail.value?.tasks ?? [], detail.value?.pinned), detail.value?.plan))
 // A focused submission (its sN clicked) fades the cells it did not touch
-// and tags the others with the version it made. A focused pending append
+// and says in words what it did to the others ("new in s8" / "rerun in
+// s8"). A focused pending append
 // (an open --into draft) tags each cell with what submitting would do.
 const focusSeq = ref(0)
 const focusDraft = ref('')
@@ -324,7 +340,7 @@ const cellDim = computed(() => cells.value.map((c) => {
 }))
 const cellAccent = computed(() => cells.value.map((c) => {
   if (focusDraft.value) return draftVerdict.value.has(c.name) && draftVerdict.value.get(c.name) !== 'skipped'
-  return focusSeq.value ? !!madeBy(c) : commandVaries(c)
+  return !!focusSeq.value && !!madeBy(c)
 }))
 const cellTags = computed(() => cells.value.map((c) => {
   if (focusDraft.value) {
@@ -332,14 +348,12 @@ const cellTags = computed(() => cells.value.map((c) => {
     return verdict ? t('drafts.cell_' + verdict) : undefined
   }
   const made = focusSeq.value ? madeBy(c) : undefined
-  if (made) return `s${focusSeq.value} → v${made.version ?? 1}`
-  return commandVaries(c) ? t('cells.commands_differ') : undefined
+  return made ? t((made.version ?? 1) === 1 ? 'cells.new_in' : 'cells.rerun_in', { seq: focusSeq.value }) : undefined
 }))
-// ── Versions: the column appears only when some cell ran more than once;
-// it says which version a cell shows (vN/M, a pin when pinned). Pinning is
-// done in the cell panel, where the versions are listed. ──
+// ── Versions: the table's version column says which version a cell shows
+// (vN/M, a pin when pinned); its hover says why that version was made.
+// Pinning is done in the cell panel, where the versions are listed. ──
 const qc = useQueryClient()
-const multiVersion = computed(() => cells.value.some((c) => c.versions.length > 1))
 function whyOf(c: CellView): string {
   if (c.versions.length < 2) return ''
   const v = c.selected
@@ -355,12 +369,6 @@ async function pin(cell: string, taskId: string) {
   } catch (e: any) {
     snack.error(e?.message || t('common.error'))
   }
-}
-// How long a cell's version has run or waited, or ran.
-function statusDetail(v: TaskView): string {
-  const s = displayStatus(v)
-  const secs = s === 'pending' ? v.queue_seconds : v.elapsed_seconds
-  return secs != null && secs > 0 ? formatDuration(secs) : ''
 }
 // A submission said in words: which cells it made new and which it ran
 // again ("2 new: a, b · 1 rerun: c").
@@ -443,24 +451,50 @@ function varying(tasks: TaskView[], skip: Set<string> = new Set()): string[] {
 }
 const comparedParams = computed(() => varying(cells.value.map((c) => c.selected), new Set(detail.value?.scheduler_params ?? [])))
 
-// ── Metric beside the cells: none until picked (the first logged key is
-// rarely the one that matters); the pick is remembered per experiment. ──
+// ── Metrics beside the cells: none until picked (the first logged key is
+// rarely the one that matters), a few at most — each is a column; the
+// picks are remembered per experiment. ──
+const MAX_METRICS = 4
 const metricMenu = ref(false)
 const metricFilter = ref('')
-const shownMetric = computed(() => {
-  const k = prefs.preferredMetrics.value[props.jobId]
-  return k && (detail.value?.metric_keys ?? []).includes(k) ? k : ''
+const shownMetrics = computed(() => {
+  const known = new Set(detail.value?.metric_keys ?? [])
+  return prefs.getPreferredMetrics(props.jobId).filter((k) => known.has(k))
 })
 const metricChoices = computed(() => {
   const q = metricFilter.value.trim().toLowerCase()
   return (detail.value?.metric_keys ?? []).filter((k) => !q || k.toLowerCase().includes(q)).slice(0, 200)
 })
-function pickMetric(k: string) {
+// A pick past the limit replaces the oldest one.
+function toggleMetric(k: string) {
+  const now = shownMetrics.value
+  prefs.setPreferredMetrics(props.jobId, now.includes(k) ? now.filter((x) => x !== k) : [...now, k].slice(-MAX_METRICS))
+}
+function clearMetrics() {
   metricMenu.value = false
-  if (k) prefs.setPreferredMetric(props.jobId, k)
-  else delete prefs.preferredMetrics.value[props.jobId]
+  prefs.setPreferredMetrics(props.jobId, [])
 }
 watch(metricMenu, (open) => { if (!open) metricFilter.value = '' })
+
+// ── Folded under the table: every parameter, and the submissions. ──
+const paramsOpen = ref(false)
+const timelineOpen = ref(false)
+const paramsSummary = computed(() => {
+  const p = detail.value?.plan
+  if (!p) return ''
+  return [
+    p.columns.length ? t('cells.n_vary', { n: p.columns.length }) : '',
+    p.fixed.length ? t('plan.n_same', { n: p.fixed.length }) : '',
+    p.scheduler.length ? t('plan.n_sched', { n: p.scheduler.length }) : '',
+  ].filter(Boolean).join(' · ')
+})
+const timelineSummary = computed(() => {
+  const last = batches.value[batches.value.length - 1]
+  return [
+    last ? t('cells.submissions_sum', { n: batches.value.length, when: shortDate(last.submitted_at) }) : '',
+    intoDrafts.value.length ? t('drafts.pending_tag') : '',
+  ].filter(Boolean).join(' · ')
+})
 
 // ── Submissions as timeline stops (a pending append is the next one) ──
 const stops = computed<Stop[]>(() => [
@@ -474,6 +508,8 @@ const stops = computed<Stop[]>(() => [
     title: d.note || d.id, draft: d.id, pending: true, on: focusDraft.value === d.id,
   })),
 ])
+// An append waiting to be submitted is the next stop: show the timeline.
+watch(() => intoDrafts.value.length, (n) => { if (n) timelineOpen.value = true }, { immediate: true })
 function onStop(key: string) {
   const seq = /^s(\d+)$/.exec(key)
   if (seq) { focusSeq.value = focusSeq.value === Number(seq[1]) ? 0 : Number(seq[1]); return }
@@ -487,8 +523,15 @@ const { width } = useDisplay()
 const narrow = computed(() => width.value < 960)
 const currentIndex = computed(() => cells.value.findIndex((c) => c.name === route.query.cell))
 const currentCell = computed(() => (currentIndex.value >= 0 ? cells.value[currentIndex.value] : null))
+// Navigation, table and panel are three bands: on a window that cannot hold
+// all three at a useful width, the open panel takes the navigation's room.
+useNavRoom(() => tab.value === 'cells' && !!currentCell.value && !narrow.value && width.value < NAV_ROOM_BELOW)
 function openCell(i: number) {
   router.replace({ query: { ...route.query, cell: cells.value[i]?.name } })
+}
+function openCellNamed(name: string) {
+  tab.value = 'cells'
+  router.replace({ query: { ...route.query, tab: undefined, cell: name } })
 }
 function closeCell() {
   router.replace({ query: { ...route.query, cell: undefined } })
@@ -627,6 +670,15 @@ function onClickTask(id: string) {
 }
 .pick-bar .kill { color: rgb(var(--v-theme-error)); }
 .batches { display: flex; flex-direction: column; gap: 2px; font-size: var(--fs-meta); }
+.folds { display: flex; flex-direction: column; gap: 6px; margin-top: 14px; }
+.fold {
+  display: flex; align-items: center; gap: 6px; max-width: 100%; padding: 0; border: none; background: none;
+  cursor: pointer; font-size: var(--fs-meta); color: rgb(var(--v-theme-on-surface-variant)); text-align: left;
+}
+.fold:hover { color: rgb(var(--v-theme-on-surface)); }
+.fold > span:not(.fold-sum), .fold > .v-icon { flex: none; white-space: nowrap; }
+.fold-sum { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: 0.8; }
+.fold-body { margin: 2px 0 10px 20px; }
 .focus-hint { margin-top: 4px; }
 .metric-pick { display: flex; justify-content: flex-end; margin-bottom: 4px; }
 .metric-btn {
@@ -636,7 +688,6 @@ function onClickTask(id: string) {
 .metric-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .metric-btn:hover { color: rgb(var(--v-theme-on-surface)); background: rgb(var(--v-theme-on-surface), 0.05); }
 .focus-hint .link { background: none; border: none; padding: 0 0 0 6px; cursor: pointer; color: rgb(var(--v-theme-primary)); font-size: inherit; }
-.ver { display: inline-flex; align-items: center; gap: 3px; font-family: var(--font-mono); font-size: var(--fs-meta); color: rgb(var(--v-theme-on-surface-variant)); }
 .view-pick {
   font-size: var(--fs-base); padding: 3px 12px; border-radius: 999px; cursor: pointer; background: none;
   color: rgb(var(--v-theme-on-surface)); border: 0.5px solid rgb(var(--v-theme-outline-variant));

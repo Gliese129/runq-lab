@@ -163,7 +163,10 @@ def run():
                 return None
             if stream == "metrics":
                 series = []
-                for key, item in sorted(index["series"].items()):
+                # In the order the curves were first logged (a curve's first
+                # point has its lowest file offset): what the script logs
+                # first is what its author reads first.
+                for key, item in sorted(index["series"].items(), key=lambda kv: kv[1]["points"][0][0]):
                     # x: the step, else the point's write-order position.
                     points = [[p[2] if p[2] is not None else i, p[0], p[1]] for i, p in enumerate(item["points"])]
                     # Alignment is based on the complete actual x sequence,
