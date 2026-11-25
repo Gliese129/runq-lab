@@ -63,6 +63,17 @@
   first, one chart per question, per-question values in `runq.result` or a
   file, diagnostics in their own groups, `step=` on every call; the agent
   suggests the mainline, the researcher pins.
+- Tags on experiments and saved views: `tags: [eval, polymath]` in job.yaml or
+  a view file (lower-case words; an `--into` draft keeps the experiment's tags;
+  a view file without `tags:` keeps the saved ones). `runq tag <ex…> <tag…>`
+  and `runq tag --view <name> <tag…>` replace them on existing ones (`--clear`
+  removes them); `runq tag ls <project>` lists the tags in use with counts.
+  `runq ps --json`, `runq show`, `runq export`, `runq view ls` and view
+  `--json` carry them. The dashboard shows them as small neutral labels after
+  experiment names and view titles, and the project page filters experiments
+  and views by them (`?tag=a,b`, several = all of them). The skill asks for
+  short names (2–4 words, no project or section in them) and 1–3 tags reused
+  from the project's words.
 - Freshness has two steps, both decided by the service (`stale`, and the new
   `frozen` on experiments and versions). State that is only getting old (90 s)
   is one line in the status bar and a running experiment still says Running;

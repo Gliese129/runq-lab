@@ -56,6 +56,7 @@ while the researcher is away, read "Waiting and long runs" below first.
 | Kill | `runq kill <ex…\|ex…/<cell>[@vN]\|tk…>` |
 | An experiment back as job.yaml | `runq export <ex…> [-o file]` |
 | Rename (ids never change) | `runq rename <ex…\|pj…\|project-name> "<new name>"` |
+| Tags (kind of run, benchmark) | `runq tag ls <project>` first, then `tags: [eval, polymath]` in job.yaml / view YAML · existing: `runq tag <ex…> <tag…>` · `runq tag --view <name> <tag…>` |
 | Sections | `runq section ls <project>` · `runq draft job.yaml -s <section>` · `runq section move <section> <ex…>` · a view: `runq section move <section> --view <name>` |
 | Register / update a project | `runq project project.yaml` (re-run after editing the file) |
 | Targets / service | `runq target show [name]` · `runq target check <name>` · `runq serve -d` · `runq serve restart` |

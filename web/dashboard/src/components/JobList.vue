@@ -16,7 +16,10 @@
     >
       <code class="rl-id">{{ j.id.slice(0, 8) }}</code>
       <div class="job-text">
-        <JobNote class="job-note" :note="j.name" :description="j.description" :common="common.get(j.project)" />
+        <div class="job-name">
+          <JobNote class="job-note" :note="j.name" :description="j.description" :common="common.get(j.project)" />
+          <TagChips :tags="j.tags" :active="activeTags" />
+        </div>
         <div v-if="phraseOf(j) || showProject || j.description" class="job-sub">
           <span v-if="phraseOf(j)" class="phrase" :style="{ color: phraseOf(j)!.css }">{{ phraseOf(j)!.text }}</span>
           <span v-if="showProject">{{ j.project }}</span>
@@ -39,6 +42,7 @@ import { useI18n } from 'vue-i18n'
 import type { JobSummary } from '@/types/api'
 import { useProjectColors } from '@/composables/useProjectColors'
 import JobNote from './JobNote.vue'
+import TagChips from './TagChips.vue'
 import StatusDot from './StatusDot.vue'
 import SegmentedProgress from './SegmentedProgress.vue'
 import { relativeTime } from '@/utils/relativeTime'
@@ -55,7 +59,9 @@ withDefaults(defineProps<{
   selectedId?: string
   /** rows can be dragged onto a section */
   draggable?: boolean
-}>(), { common: () => new Map(), showProject: true, selectedId: '', draggable: false })
+  /** tags the page filters by (their chips are drawn stronger) */
+  activeTags?: string[]
+}>(), { common: () => new Map(), showProject: true, selectedId: '', draggable: false, activeTags: () => [] })
 const emit = defineEmits<{ open: [job: JobSummary] }>()
 const { t } = useI18n()
 const color = useProjectColors()
@@ -90,7 +96,9 @@ function onDragStart(j: JobSummary, e: DragEvent) {
    Compact density keeps one line (name · description) and no phrase. */
 .job-row { padding-top: 6px; padding-bottom: 6px; }
 .job-text { min-width: 0; white-space: nowrap; overflow: hidden; }
-.job-note { display: block; font-size: var(--row-fs); overflow: hidden; text-overflow: ellipsis; }
+.job-name { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.job-note { display: block; min-width: 0; font-size: var(--row-fs); overflow: hidden; text-overflow: ellipsis; }
+.job-name > .tag-chips { flex: none; flex-wrap: nowrap; }
 .job-sub {
   margin-top: 1px; font-size: var(--fs-meta);
   color: rgb(var(--v-theme-on-surface-variant));
@@ -99,7 +107,7 @@ function onDragStart(j: JobSummary, e: DragEvent) {
 .job-sub > span + span::before { content: ' · '; color: rgb(var(--v-theme-on-surface-variant)); }
 .appearance-density-compact .job-row { padding-top: 0; padding-bottom: 0; }
 .appearance-density-compact .job-text { display: flex; align-items: baseline; gap: 8px; }
-.appearance-density-compact .job-note { flex: none; max-width: 70%; }
+.appearance-density-compact .job-name { flex: none; max-width: 70%; }
 .appearance-density-compact .job-sub { margin-top: 0; }
 .appearance-density-compact .phrase { display: none; }
 .appearance-density-compact .phrase + span::before { content: none; }

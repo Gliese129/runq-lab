@@ -8,6 +8,7 @@ import (
 	"github.com/gliese129/runq-lab/internal/preflight"
 	"github.com/gliese129/runq-lab/internal/project"
 	"github.com/gliese129/runq-lab/internal/store"
+	"github.com/gliese129/runq-lab/internal/tags"
 	"github.com/gliese129/runq-lab/internal/workspace"
 )
 
@@ -175,6 +176,15 @@ type SubmitOptions struct {
 // and returns the resolved job id. Implemented by the service and its proxy.
 type JobRenamer interface {
 	RenameJob(ctx context.Context, ref, newName string) (string, error)
+}
+
+// Tagger sets the tags of experiments and saved views (a list replaces
+// the old one; empty clears) and lists a project's tags with their counts.
+// projectRef "" finds the one project with a view of that name.
+type Tagger interface {
+	SetJobTags(ctx context.Context, ref string, tags []string) (id string, stored []string, err error)
+	SetViewTags(ctx context.Context, projectRef, view string, tags []string) (project string, stored []string, err error)
+	ProjectTags(ctx context.Context, projectRef string) (project string, counts []tags.Count, err error)
 }
 
 // VersionPinner chooses which version a cell shows (taskID "" = back to

@@ -42,6 +42,7 @@ func (s *Server) registerViews() {
 	s.mux.HandleFunc("GET /api/v1/projects/{p}/views/{name}/render", s.handleRenderView)
 	s.mux.HandleFunc("GET /api/v1/jobs/{id}/view", s.handleJobView)
 	s.mux.HandleFunc("POST /api/v1/views/{name}/section", s.handleMoveView)
+	s.registerTags()
 }
 func (s *Server) handleListViews(w http.ResponseWriter, r *http.Request) {
 	st := s.viewStore(w)

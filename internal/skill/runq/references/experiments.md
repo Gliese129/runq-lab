@@ -169,16 +169,27 @@ Each file you add is one more thing the researcher reads or cleans up later. Goo
   each cell's shown version, and runq keeps the full record.
 - Make a smoke test an experiment in `smoke`: the same command with small
   `fixed_params` (`max_steps: 2`) and `name: smoke`.
-- Give each experiment a `name` that says what it compares, in a few words
-  (`A1 最终点 vs 原模型`, `kl=0.1 无 std`, `c0 dev eval`). Free text is fine. It is
-  the first column of `runq ps` and the dashboard, the W&B group, and the marker in
-  the experiment directory, and the researcher scans a list of them. Leave out what
-  runq already records — target or reservation, date, shard number, attempt count,
-  the bug a retry fixed. A retry or extra cells go `--into <ex…>` (see above), so the
+- Give each experiment a `name` of 2–4 words that tell it apart from its
+  neighbours (`A1 最终点 vs 原模型`, `kl=0.1 无 std`, `wait opener`). It is the first
+  column of `runq ps` and the dashboard, the W&B group, and the marker in the
+  experiment directory, and the researcher scans a list of them. Leave out what is
+  said elsewhere: the project and the section (`F-round`, `AB-merge`) are already
+  around it, and the kind of run and the benchmark are tags (below). Leave out what
+  runq records too — target or reservation, date, shard number, attempt count, the
+  bug a retry fixed. A retry or extra cells go `--into <ex…>` (see above), so the
   experiment stays one table; the preview warns when a name is taken. Put the full
-  sentence (what it tests, which checkpoint) in `description:` — written for the
-  researcher, not as your pre-submit checklist. Rename later with
+  sentence (what it tests, which checkpoint, the background) in `description:` —
+  written for the researcher, not as your pre-submit checklist. Rename later with
   `runq rename <ex…> "<name>"`.
+- Give each experiment 1–3 `tags:` for what cuts across sections: the kind of run
+  (`train`, `eval`, `probe`, `baseline`, `smoke`) and the benchmark (`polymath`,
+  `math-dev40`). Look at the words the project already uses first
+  (`runq tag ls <project>`) and reuse them; add a new tag when none fits. A section
+  says which part of the report an experiment belongs to (one); tags let the
+  researcher filter across parts (several), so a round or study name stays a
+  section, not a tag. Set them in job.yaml (`tags: [eval, polymath]`); change them
+  on an existing experiment with `runq tag <ex…> <tag…>` (the list replaces the
+  old one). An `--into` draft keeps the experiment's tags.
 - Let runq be the run record — name, params, logs, results, links, plus the git
   commit. Write a separate handoff or status document when the researcher asks for one.
 - Write outputs to `ctx.output_dir` and scratch files inside the task directory, so

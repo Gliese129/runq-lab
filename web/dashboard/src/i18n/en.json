@@ -531,5 +531,7 @@
   "task.params_vary": "Varies between cells",
   "task.params_baseline_value": "baseline {v}",
   "task.params_same": "{n} same as baseline",
-  "task.params_rest": "{n} others"
+  "task.params_rest": "{n} others",
+  "tags.filter": "Filter by tag",
+  "tags.clear": "Clear"
 }

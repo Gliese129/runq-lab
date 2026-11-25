@@ -16,6 +16,7 @@ import (
 	"github.com/gliese129/runq-lab/internal/logfile"
 	"github.com/gliese129/runq-lab/internal/project"
 	"github.com/gliese129/runq-lab/internal/store"
+	"github.com/gliese129/runq-lab/internal/tags"
 	"github.com/gliese129/runq-lab/internal/workspace"
 )
 
@@ -720,6 +721,40 @@ func (p *Proxy) MoveView(ctx context.Context, projectRef, view, section string) 
 	}
 	err := p.do(ctx, "POST", "/api/v1/views/"+url.PathEscape(view)+"/section", map[string]string{"project": projectRef, "section": section}, &out)
 	return out.Project, err
+}
+
+func (p *Proxy) SetJobTags(ctx context.Context, ref string, list []string) (string, []string, error) {
+	var out struct {
+		ID   string   `json:"id"`
+		Tags []string `json:"tags"`
+	}
+	err := p.do(ctx, "PUT", "/api/v1/jobs/"+url.PathEscape(ref)+"/tags", map[string]any{"tags": nonNilTags(list)}, &out)
+	return out.ID, out.Tags, err
+}
+
+func (p *Proxy) SetViewTags(ctx context.Context, projectRef, view string, list []string) (string, []string, error) {
+	var out struct {
+		Project string   `json:"project"`
+		Tags    []string `json:"tags"`
+	}
+	err := p.do(ctx, "PUT", "/api/v1/views/"+url.PathEscape(view)+"/tags", map[string]any{"project": projectRef, "tags": nonNilTags(list)}, &out)
+	return out.Project, out.Tags, err
+}
+
+func (p *Proxy) ProjectTags(ctx context.Context, projectRef string) (string, []tags.Count, error) {
+	var out struct {
+		Project string       `json:"project"`
+		Tags    []tags.Count `json:"tags"`
+	}
+	err := p.do(ctx, "GET", "/api/v1/projects/"+url.PathEscape(projectRef)+"/tags", nil, &out)
+	return out.Project, out.Tags, err
+}
+
+func nonNilTags(list []string) []string {
+	if list == nil {
+		return []string{}
+	}
+	return list
 }
 
 func (p *Proxy) ExportJob(ctx context.Context, ref string) ([]byte, error) {

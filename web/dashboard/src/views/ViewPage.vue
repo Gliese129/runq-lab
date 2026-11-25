@@ -15,7 +15,7 @@
             v-for="v in g.views" :key="v.name" class="rail-item" :class="{ on: v.name === name }"
             :title="v.title || v.name" :aria-current="v.name === name ? 'page' : undefined"
             :to="{ name: 'view', params: { project, name: v.name } }"
-          >{{ v.title || v.name }}</router-link>
+          ><span class="rail-text">{{ v.title || v.name }}</span><TagChips v-if="v.tags?.length" :tags="v.tags" class="rail-tags" /></router-link>
         </template>
       </nav>
     </aside>
@@ -40,7 +40,7 @@
             <router-link v-if="inSection" :to="{ name: 'project', params: { project }, query: { section: inSection } }">{{ inSection }}</router-link>
             <span v-else>{{ t('views.project_level') }}</span>
           </div>
-          <h1 class="view-title">{{ title }}</h1>
+          <h1 class="view-title">{{ title }} <TagChips :tags="tags" class="ml-1" /></h1>
           <div class="view-scope">
             {{ inSection ? t('views.scope_section', { section: inSection, n: sectionCount }) : t('views.scope_project') }}
           </div>
@@ -85,6 +85,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useDisplay } from 'vuetify'
 import { NAV_ROOM_BELOW, useNavRoom } from '@/composables/useNavRoom'
 import ProjectDot from '@/components/ProjectDot.vue'
+import TagChips from '@/components/TagChips.vue'
 import ViewPanel from '@/components/views/ViewPanel.vue'
 import ViewCharts from '@/components/views/ViewCharts.vue'
 import CustomView from '@/components/views/CustomView.vue'
@@ -171,6 +172,7 @@ const compared = computed(() => (result.value
   ? intersectColumns(result.value, selected.value)
   : { empty: [] as string[], hiddenCharts: [] as number[] }))
 const title = computed(() => result.value?.title || views.value.find((v) => v.name === props.name)?.title || props.name)
+const tags = computed(() => views.value.find((v) => v.name === props.name)?.tags ?? result.value?.tags ?? [])
 const exportText = (format: 'latex' | 'markdown' | 'csv') => viewsApi.exportText(props.project, props.name, format, { jobs: selected.value })
 </script>
 
@@ -189,11 +191,13 @@ const exportText = (format: 'latex' | 'markdown' | 'csv') => viewsApi.exportText
 .crumbs a:hover { color: rgb(var(--v-theme-on-surface)); text-decoration: underline; }
 .view-scope { font-size: var(--fs-meta); color: rgb(var(--v-theme-on-surface-variant)); margin-top: 4px; }
 .rail-item {
-  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+  display: block;
   font-size: var(--fs-base); line-height: 1.4; padding: 6px 10px; margin-bottom: 2px; border-radius: 8px;
   text-decoration: none; color: rgb(var(--v-theme-on-surface-variant));
 }
 .rail-item:hover { background: rgb(var(--v-theme-on-surface), 0.05); color: rgb(var(--v-theme-on-surface)); }
+.rail-text { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.rail-tags { display: flex; margin-top: 3px; font-weight: 400; }
 .rail-item.on { background: rgb(var(--v-theme-primary), 0.12); color: rgb(var(--v-theme-primary)); font-weight: 500; }
 .view-select { display: none; }
 .view-header { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 14px; }

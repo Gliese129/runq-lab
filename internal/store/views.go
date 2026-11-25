@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gliese129/runq-lab/internal/tags"
 	"github.com/gliese129/runq-lab/internal/views"
 )
 
@@ -24,12 +25,13 @@ type SavedView struct {
 	InSection string `json:"in_section,omitempty"`
 }
 type ViewSummary struct {
-	Project    string `json:"project"`
-	Name       string `json:"name"`
-	Title      string `json:"title"`
-	UpdatedAt  int64  `json:"updated_at"`
-	SourcePath string `json:"source_path"`
-	InSection  string `json:"in_section,omitempty"`
+	Project    string   `json:"project"`
+	Name       string   `json:"name"`
+	Title      string   `json:"title"`
+	Tags       []string `json:"tags,omitempty"`
+	UpdatedAt  int64    `json:"updated_at"`
+	SourcePath string   `json:"source_path"`
+	InSection  string   `json:"in_section,omitempty"`
 }
 
 // viewSectionName is the SQL for a view row's section name ("" if none).
@@ -39,7 +41,7 @@ func (s *Store) SaveView(ctx context.Context, v SavedView) error {
 	if err := v.Spec.Validate(); err != nil {
 		return err
 	}
-	raw, err := json.Marshal(v.Spec)
+	norm, err := tags.Normalize(v.Spec.Tags)
 	if err != nil {
 		return err
 	}
@@ -56,6 +58,16 @@ func (s *Store) SaveView(ctx context.Context, v SavedView) error {
 	_ = tx.QueryRowContext(ctx, `SELECT spec_json FROM views WHERE project_name=? AND name=?`, v.Spec.Project, v.Spec.Name).Scan(&oldRaw)
 	var old views.Spec
 	_ = json.Unmarshal([]byte(oldRaw), &old)
+	// A file that says nothing about tags keeps the saved ones; tags: []
+	// (a non-nil empty list) clears them.
+	if v.Spec.Tags == nil {
+		norm = old.Tags
+	}
+	v.Spec.Tags = norm
+	raw, err := json.Marshal(v.Spec)
+	if err != nil {
+		return err
+	}
 	oldSources, _ := json.Marshal(old.Sources)
 	newSources, _ := json.Marshal(v.Spec.Sources)
 	if string(oldSources) != string(newSources) {
@@ -102,7 +114,7 @@ func (s *Store) ListViews(ctx context.Context, project string) ([]ViewSummary, e
 		if err = json.Unmarshal([]byte(raw), &spec); err != nil {
 			return nil, err
 		}
-		v.Title = spec.Title
+		v.Title, v.Tags = spec.Title, spec.Tags
 		out = append(out, v)
 	}
 	return out, rows.Err()
@@ -153,6 +165,93 @@ func (s *Store) FindViewProject(ctx context.Context, name string) (string, error
 		return found[0], nil
 	}
 	return "", fmt.Errorf("view %q is in several projects (%s); pass --project", name, strings.Join(found, ", "))
+}
+
+// SetViewTags replaces a saved view's tags (normalized; an empty list
+// clears them) and returns them.
+func (s *Store) SetViewTags(ctx context.Context, project, name string, list []string) ([]string, error) {
+	norm, err := tags.Normalize(list)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var raw string
+	if err := tx.QueryRowContext(ctx, `SELECT spec_json FROM views WHERE project_name=? AND name=?`, project, name).Scan(&raw); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, fmt.Errorf("view %q not found in project %q", name, project)
+		}
+		return nil, err
+	}
+	var spec views.Spec
+	if err := json.Unmarshal([]byte(raw), &spec); err != nil {
+		return nil, err
+	}
+	spec.Tags = norm
+	out, err := json.Marshal(spec)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE views SET spec_json=?, updated_at=? WHERE project_name=? AND name=?`, string(out), time.Now().Unix(), project, name); err != nil {
+		return nil, err
+	}
+	return norm, tx.Commit()
+}
+
+// ProjectTags lists the tags a project's experiments (archived ones left
+// out) and saved views use, with how many of each carry them: the
+// vocabulary to reuse before making a new tag. Most used first.
+func (s *Store) ProjectTags(ctx context.Context, project string) ([]tags.Count, error) {
+	counts := map[string]*tags.Count{}
+	at := func(t string) *tags.Count {
+		c := counts[t]
+		if c == nil {
+			c = &tags.Count{Tag: t}
+			counts[t] = c
+		}
+		return c
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT tags FROM jobs WHERE project_name=? AND archived_at IS NULL AND tags IS NOT NULL`, project)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		var list []string
+		_ = json.Unmarshal([]byte(raw), &list)
+		for _, t := range list {
+			at(t).Experiments++
+		}
+	}
+	rows.Close()
+	list, err := s.ListViews(ctx, project)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range list {
+		for _, t := range v.Tags {
+			at(t).Views++
+		}
+	}
+	out := make([]tags.Count, 0, len(counts))
+	for _, c := range counts {
+		out = append(out, *c)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i].Experiments+out[i].Views, out[j].Experiments+out[j].Views
+		if a != b {
+			return a > b
+		}
+		return out[i].Tag < out[j].Tag
+	})
+	return out, nil
 }
 
 func (s *Store) DeleteView(ctx context.Context, project, name string) error {

@@ -98,6 +98,7 @@ func BuildJobSummary(job store.JobRow, tasks []store.TaskRow) JobSummary {
 		Section:      sectionOrUnsorted(job.Section),
 		DraftID:      job.DraftID,
 		Description:  job.Description,
+		Tags:         job.Tags,
 		Status:       job.Status,
 		Target:       job.Target,
 		Archived:     job.ArchivedAt != nil,

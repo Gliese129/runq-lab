@@ -531,5 +531,7 @@
   "task.params_vary": "各格子之间不同",
   "task.params_baseline_value": "基线 {v}",
   "task.params_same": "其余 {n} 项和基线相同",
-  "task.params_rest": "其余 {n} 项"
+  "task.params_rest": "其余 {n} 项",
+  "tags.filter": "按 tag 筛选",
+  "tags.clear": "清除"
 }

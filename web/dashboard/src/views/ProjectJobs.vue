@@ -22,7 +22,7 @@
       class="section-tabs" :class="{ dragging }" :aria-label="t('sections.title')"
     >
       <button type="button" class="tab" :class="{ on: picked === '' }" @click="picked = ''">
-        {{ t('sections.all') }}<span class="count">{{ projectJobs.length }}</span>
+        {{ t('sections.all') }}<span class="count">{{ taggedJobs.length }}</span>
       </button>
       <button
         v-for="s in sections" :key="s.name" type="button"
@@ -41,7 +41,7 @@
         @dragleave="dragOver = dragOver === s.name ? '' : dragOver"
         @drop.prevent="onDrop(s.name, $event)"
       >
-        {{ sectionLabel(s.name) }}<span class="count">{{ s.jobs }}</span>
+        {{ sectionLabel(s.name) }}<span class="count">{{ sectionCount(s) }}</span>
       </button>
       <form v-if="adding" class="new-section" @submit.prevent="createSection">
         <input
@@ -59,6 +59,16 @@
       <span v-if="dragging" class="hint">{{ t('sections.drag_hint') }}</span>
     </nav>
 
+    <!-- Tags cut across sections (kind of run, benchmark): picking some
+         keeps the experiments and views that carry all of them (?tag=). -->
+    <div v-if="tagRow.length" class="tag-filter" role="group" :aria-label="t('tags.filter')">
+      <button
+        v-for="c in tagRow" :key="c.tag" type="button" class="tag-pick" :class="{ on: pickedTags.includes(c.tag) }"
+        :aria-pressed="pickedTags.includes(c.tag)" @click="toggleTag(c.tag)"
+      >{{ c.tag }}<span class="n">{{ c.n }}</span></button>
+      <button v-if="pickedTags.length" type="button" class="tag-clear" @click="pickedTags = []">{{ t('tags.clear') }}</button>
+    </div>
+
     <StaleStrip :targets="stale" />
 
     <!-- "All": the project as its studies — a card per section with its
@@ -66,19 +76,19 @@
          only the views filed there. Drag a view onto a tab to file it. -->
     <SectionCards
       v-if="!picked && sections.length"
-      :sections="sections" :jobs="projectJobs" :views="projectViews" :drafts="allDrafts" :single="threeCol"
+      :sections="sections" :jobs="taggedJobs" :views="taggedViews" :drafts="pickedTags.length ? [] : allDrafts" :single="threeCol" :hide-empty="pickedTags.length > 0"
       @pick="(s) => (picked = s)" @drag="onViewDrag" @dragend="draggingView = ''"
     />
     <template v-else-if="viewGroups.length">
       <section v-for="g in viewGroups" :key="g.key" class="mb-4">
         <div class="bucket-title">{{ g.label }}</div>
-        <ViewTiles :views="g.views" @drag="onViewDrag" @dragend="draggingView = ''" />
+        <ViewTiles :views="g.views" :active-tags="pickedTags" @drag="onViewDrag" @dragend="draggingView = ''" />
       </section>
     </template>
 
     <!-- New experiments drafted for this project (appends show on their
          experiment's page) -->
-    <section v-if="projectDrafts.length" class="mb-4">
+    <section v-if="projectDrafts.length && !pickedTags.length" class="mb-4">
       <div class="bucket-title">{{ t('drafts.open', { n: projectDrafts.length }) }}</div>
       <DraftRows :drafts="projectDrafts" />
     </section>
@@ -103,7 +113,7 @@
       <section v-for="g in groups" :key="g.bucket" class="mb-4">
         <div class="bucket-title">{{ t('overview.bucket_' + g.bucket) }}</div>
         <JobList
-          :jobs="g.jobs" :common="common" :show-project="false" :draggable="sections.length > 0"
+          :jobs="g.jobs" :common="common" :show-project="false" :draggable="sections.length > 0" :active-tags="pickedTags"
           :selected-id="threeCol ? selectedId : ''" @open="openJob"
         />
       </section>
@@ -182,6 +192,7 @@ import { viewsApi } from '@/apis/views'
 import { qk } from '@/queries/keys'
 import type { Section } from '@/types/api'
 import JobPreview from '@/components/JobPreview.vue'
+import { hasAllTags, parseTagQuery, tagCounts } from '@/utils/tags'
 
 const props = defineProps<{ project: string }>()
 const { t } = useI18n()
@@ -243,7 +254,7 @@ const projectViews = computed(() => (Array.isArray(viewsQuery.data.value) ? view
 // Views under sections: a picked section shows only its own; "all" groups
 // every view by its section, project-level last.
 const viewGroups = computed(() => {
-  const vs = projectViews.value
+  const vs = taggedViews.value
   if (picked.value) {
     const mine = vs.filter((v) => v.in_section === picked.value)
     return mine.length ? [{ key: picked.value, label: t('views.title'), views: mine }] : []
@@ -264,6 +275,29 @@ const viewGroups = computed(() => {
 })
 
 const stale = computed(() => frozenTargets(projectJobs.value))
+
+// ── Tags: one row of the tags this project's experiments and views use;
+// the picked ones (?tag=a,b) filter both, several = all of them. ──
+const pickedTags = computed<string[]>({
+  get: () => parseTagQuery(route.query.tag),
+  set: (list) => { router.replace({ query: { ...route.query, tag: list.length ? list.join(',') : undefined } }) },
+})
+function toggleTag(tag: string) {
+  const now = pickedTags.value
+  pickedTags.value = now.includes(tag) ? now.filter((x) => x !== tag) : [...now, tag]
+}
+const tagRow = computed(() => {
+  const counts = tagCounts([...projectJobs.value, ...projectViews.value])
+  // a picked tag no longer in use still shows, so it can be unpicked
+  for (const tg of pickedTags.value) if (!counts.some((c) => c.tag === tg)) counts.push({ tag: tg, n: 0 })
+  return counts
+})
+// With tags picked, a section tab counts the experiments the filter keeps.
+const sectionCount = (s: Section) => (pickedTags.value.length
+  ? taggedJobs.value.filter((j) => (j.section || 'unsorted') === s.name).length
+  : s.jobs)
+const taggedJobs = computed(() => projectJobs.value.filter((j) => hasAllTags(j.tags, pickedTags.value)))
+const taggedViews = computed(() => projectViews.value.filter((v) => hasAllTags(v.tags, pickedTags.value)))
 const projectJobs = computed(() =>
   projectArchived.value
     ? scopedJobs.value
@@ -420,8 +454,8 @@ async function createSection() {
 }
 
 const inSection = computed(() => {
-  if (!picked.value) return projectJobs.value
-  return projectJobs.value.filter((j) => (j.section || 'unsorted') === picked.value)
+  if (!picked.value) return taggedJobs.value
+  return taggedJobs.value.filter((j) => (j.section || 'unsorted') === picked.value)
 })
 const common = computed(() => commonWordsByProject(projectJobs.value))
 const searched = computed(() => filterJobs(inSection.value, searchQuery.value ?? '', new Set()))
@@ -490,6 +524,16 @@ function openJob(j: JobSummary) {
   border: 0.5px solid rgb(var(--v-theme-primary)); background: transparent; color: rgb(var(--v-theme-on-surface));
 }
 .section-tabs .hint { margin-left: auto; flex: none; font-size: var(--fs-meta); color: rgb(var(--v-theme-primary)); }
+.tag-filter { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: -6px 0 14px; padding: 0 14px; }
+.tag-pick {
+  display: inline-flex; align-items: baseline; gap: 5px; padding: 1px 8px; border-radius: var(--radius-sm); cursor: pointer;
+  font-size: var(--fs-meta); background: none; color: rgb(var(--v-theme-on-surface-variant));
+  border: var(--border-hairline) solid rgb(var(--v-theme-outline-variant));
+}
+.tag-pick .n { font-size: var(--fs-micro); font-variant-numeric: tabular-nums; opacity: 0.75; }
+.tag-pick:hover { color: rgb(var(--v-theme-on-surface)); border-color: rgb(var(--v-theme-on-surface), 0.3); }
+.tag-pick.on { color: rgb(var(--v-theme-on-surface)); background: rgb(var(--v-theme-on-surface), 0.08); border-color: rgb(var(--v-theme-on-surface), 0.45); }
+.tag-clear { font-size: var(--fs-meta); background: none; border: none; cursor: pointer; padding: 1px 4px; color: rgb(var(--v-theme-on-surface-variant)); text-decoration: underline; text-underline-offset: 2px; }
 .side-empty { color: rgb(var(--v-theme-on-surface-variant)); padding: 24px; }
 .bucket-title { font-size: var(--fs-meta); color: rgb(var(--v-theme-on-surface-variant)); padding: 0 14px 4px; }
 .empty { color: rgb(var(--v-theme-on-surface-variant)); padding: 24px 14px; }

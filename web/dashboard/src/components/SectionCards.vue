@@ -42,6 +42,8 @@ const props = defineProps<{
   /** one card per row: the page shows a preview beside the cards, and card
    *  columns next to it would be a fourth band */
   single?: boolean
+  /** a filter is on: cards it leaves empty are left out */
+  hideEmpty?: boolean
 }>()
 const emit = defineEmits<{ pick: [section: string]; drag: [name: string, e: DragEvent]; dragend: [] }>()
 const { t } = useI18n()
@@ -64,7 +66,7 @@ const cards = computed(() => {
     if (look) parts.push(t('cards.n_look', { n: look }))
     if (drafts.length) parts.push(t('cards.n_drafts', { n: drafts.length }, drafts.length))
     return { key: s.name, section: s.name, label: s.name === 'unsorted' ? t('sections.unsorted') : s.name, jobs, views, drafts, summary: parts.join(' · ') }
-  }).filter((c) => c.jobs.length || c.views.length || c.drafts.length || !['unsorted', 'smoke'].includes(c.section))
+  }).filter((c) => c.jobs.length || c.views.length || c.drafts.length || (!props.hideEmpty && !['unsorted', 'smoke'].includes(c.section)))
   const projectViews = props.views.filter((v) => !v.in_section)
   if (projectViews.length) out.push({ key: '_project', section: '', label: t('views.project_level'), jobs: [], views: projectViews, drafts: [], summary: '' })
   return out

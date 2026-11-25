@@ -6,6 +6,13 @@ the rows say. Declare a view when the researcher wants a different table.
 Declare a view once. At later checks read `runq view <name>`; inspect source
 freshness/attention, then fetch logs only for actionable IDs.
 
+Name a view like an experiment: a `title:` of a few words saying what it shows,
+without the round or study the section already says (filed under F-round:
+`math-dev40 by update`, not `F round: math-dev40 by monitor update`), and
+`tags:` with the kind of table and the benchmark (`tags: [eval, math-dev40]`),
+reusing the project's words (`runq tag ls <project>`). A view file without
+`tags:` keeps the ones it has; `runq tag --view <name> <tag…>` changes them.
+
 1. Progress report → built-in table plus `progress` chart.
 2. Paper table → aggregate/pivot/baseline and `--format latex`; paper plot →
    compare, sweep, heatmap, curves, progress or tradeoff.

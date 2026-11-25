@@ -107,6 +107,19 @@ experiment goes to the section named by `runq draft -s` or job.yaml `section:`
 job-file path, else to `unsorted`. Sections live in runq's database, so
 project.yaml stays the same.
 
+## Names and tags
+
+An experiment or a view has a short **name** that tells it apart from its
+neighbours (2–4 words), a `description:` for the full sentence, one section
+(which part of the report) and any number of **tags**: lower-case words for what
+cuts across sections — the kind of run (`train`, `eval`, `probe`, `baseline`,
+`smoke`) and the benchmark (`polymath`). A new experiment or view takes its tags
+from its file (`tags: [eval, polymath]`); `runq tag <ex…> <tag…>` and
+`runq tag --view <name> <tag…>` replace them later, and `runq tag ls <project>`
+lists the ones a project uses. An `--into` draft keeps the experiment's tags. The
+dashboard shows them after the names and filters a project page by them
+(several picked = all of them).
+
 ## Workspace and storage
 
 Each version gets a workspace under `<data>/<project_id>/<experiment_id>/<task_id>/`, where

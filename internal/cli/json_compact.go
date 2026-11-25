@@ -46,6 +46,7 @@ type jobJSON struct {
 	Name        string                 `json:"name"`
 	Project     string                 `json:"project"`
 	Section     string                 `json:"section"`
+	Tags        []string               `json:"tags,omitempty"`
 	Status      string                 `json:"status"`
 	Target      string                 `json:"target"`
 	Tasks       backend.TaskCountGroup `json:"tasks"`
@@ -57,7 +58,7 @@ type jobJSON struct {
 }
 
 func compactJob(j backend.JobSummary) jobJSON {
-	return jobJSON{ID: j.ID, Name: j.Name, Project: j.Project, Section: j.Section, Status: j.Status,
+	return jobJSON{ID: j.ID, Name: j.Name, Project: j.Project, Section: j.Section, Tags: j.Tags, Status: j.Status,
 		Target: j.Target, Tasks: j.Tasks, CreatedAt: j.CreatedAt, FinishedAt: j.FinishedAt,
 		RefreshedAt: j.RefreshedAt, Stale: j.Stale, URL: j.URL}
 }
@@ -217,16 +218,17 @@ func compactDraftResult(r *backend.DraftResult) draftResultJSON {
 }
 
 type viewSummaryJSON struct {
-	Project   string `json:"project"`
-	Name      string `json:"name"`
-	Title     string `json:"title"`
-	InSection string `json:"in_section,omitempty"`
+	Project   string   `json:"project"`
+	Name      string   `json:"name"`
+	Title     string   `json:"title"`
+	Tags      []string `json:"tags,omitempty"`
+	InSection string   `json:"in_section,omitempty"`
 }
 
 func compactViewList(list []store.ViewSummary) []viewSummaryJSON {
 	out := make([]viewSummaryJSON, len(list))
 	for i, v := range list {
-		out[i] = viewSummaryJSON{Project: v.Project, Name: v.Name, Title: v.Title, InSection: v.InSection}
+		out[i] = viewSummaryJSON{Project: v.Project, Name: v.Name, Title: v.Title, Tags: v.Tags, InSection: v.InSection}
 	}
 	return out
 }
@@ -237,6 +239,7 @@ func compactViewList(list []store.ViewSummary) []viewSummaryJSON {
 type viewJSON struct {
 	Name        string                `json:"name"`
 	Title       string                `json:"title"`
+	Tags        []string              `json:"tags,omitempty"`
 	GeneratedAt int64                 `json:"generated_at"`
 	Sources     []viewSourceJSON      `json:"sources"`
 	Extra       []viewExtraJSON       `json:"extra,omitempty"`
@@ -286,7 +289,7 @@ type viewCellJSON struct {
 }
 
 func compactView(r *views.Result) viewJSON {
-	out := viewJSON{Name: r.Name, Title: r.Title, GeneratedAt: r.GeneratedAt, RowKeys: r.RowKeys,
+	out := viewJSON{Name: r.Name, Title: r.Title, Tags: r.Tags, GeneratedAt: r.GeneratedAt, RowKeys: r.RowKeys,
 		Legend: r.Legend, Data: r.Data, Sources: []viewSourceJSON{}, Columns: []viewColumnJSON{}, Rows: []viewRowJSON{}}
 	for _, s := range r.Sources {
 		out.Sources = append(out.Sources, viewSourceJSON{JobID: s.JobID, Note: s.Note, Status: s.Status, Tasks: s.Tasks,

@@ -171,6 +171,10 @@ func (s *Store) addMissingColumns(ctx context.Context) error {
 	if err := addColumnIfMissing(ctx, s.db, "jobs", "archived_at", "INTEGER"); err != nil {
 		return fmt.Errorf("add jobs.archived_at: %w", err)
 	}
+	// tags: labels that cut across sections (JSON list; NULL = none).
+	if err := addColumnIfMissing(ctx, s.db, "jobs", "tags", "TEXT"); err != nil {
+		return fmt.Errorf("add jobs.tags: %w", err)
+	}
 	if err := addColumnIfMissing(ctx, s.db, "projects", "archived_at", "INTEGER"); err != nil {
 		return fmt.Errorf("add projects.archived_at: %w", err)
 	}

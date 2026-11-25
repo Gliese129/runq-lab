@@ -531,5 +531,7 @@
   "task.params_vary": "セル間で異なる",
   "task.params_baseline_value": "ベースライン {v}",
   "task.params_same": "ほか {n} 項目はベースラインと同じ",
-  "task.params_rest": "ほか {n} 項目"
+  "task.params_rest": "ほか {n} 項目",
+  "tags.filter": "タグで絞り込む",
+  "tags.clear": "クリア"
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/gliese129/runq-lab/internal/project"
 	"github.com/gliese129/runq-lab/internal/rfs"
 	"github.com/gliese129/runq-lab/internal/store"
+	"github.com/gliese129/runq-lab/internal/tags"
 	"github.com/gliese129/runq-lab/internal/workspace"
 )
 
@@ -2012,6 +2013,37 @@ func (m *MultiBackend) RenameJob(ctx context.Context, ref, newName string) (stri
 	return id, nil
 }
 
+func (m *MultiBackend) SetJobTags(ctx context.Context, ref string, list []string) (string, []string, error) {
+	return m.store.SetJobTags(ctx, ref, list)
+}
+
+func (m *MultiBackend) SetViewTags(ctx context.Context, projectRef, view string, list []string) (string, []string, error) {
+	project, err := m.viewProject(ctx, projectRef, view)
+	if err != nil {
+		return "", nil, err
+	}
+	stored, err := m.store.SetViewTags(ctx, project, view, list)
+	return project, stored, err
+}
+
+func (m *MultiBackend) ProjectTags(ctx context.Context, projectRef string) (string, []tags.Count, error) {
+	project, err := m.registry.Resolve(ctx, projectRef)
+	if err != nil {
+		return "", nil, err
+	}
+	counts, err := m.store.ProjectTags(ctx, project)
+	return project, counts, err
+}
+
+// viewProject is the project of a saved view: the one named, else the one
+// project that has a view of that name.
+func (m *MultiBackend) viewProject(ctx context.Context, projectRef, view string) (string, error) {
+	if projectRef == "" {
+		return m.store.FindViewProject(ctx, view)
+	}
+	return m.registry.Resolve(ctx, projectRef)
+}
+
 func (m *MultiBackend) ListSections(ctx context.Context, ref string) ([]store.Section, error) {
 	name, err := m.registry.Resolve(ctx, ref)
 	if err != nil {
@@ -2077,13 +2109,7 @@ func (m *MultiBackend) MoveJob(ctx context.Context, jobRef, section string) (str
 }
 
 func (m *MultiBackend) MoveView(ctx context.Context, projectRef, view, section string) (string, error) {
-	project := ""
-	var err error
-	if projectRef == "" {
-		project, err = m.store.FindViewProject(ctx, view)
-	} else {
-		project, err = m.registry.Resolve(ctx, projectRef)
-	}
+	project, err := m.viewProject(ctx, projectRef, view)
 	if err != nil {
 		return "", err
 	}
@@ -2196,7 +2222,7 @@ func (m *MultiBackend) ExportJob(ctx context.Context, ref string) ([]byte, error
 	job.NameRows(rows)
 	in := job.ExportInput{
 		JobID: j.ID, ExportedAt: time.Now(), Project: j.ProjectName,
-		Name: j.Name, Description: j.Description, Section: exportSection(*j),
+		Name: j.Name, Description: j.Description, Section: exportSection(*j), Tags: j.Tags,
 		Overrides: file.overrides, Baseline: cfg.Baseline, Rows: rows,
 		Command: file.command, Rules: rules,
 	}
