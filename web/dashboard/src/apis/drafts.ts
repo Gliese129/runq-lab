@@ -12,4 +12,6 @@ export const draftsApi = {
   save: (id: string, yaml: string) => api.put<DraftResult>(path(id), { yaml }, { silent: true }),
   submit: (id: string, rev: number) => api.post<DraftSubmitResult>(`${path(id)}/submit`, { rev }, { timeoutMs: 120_000, silent: true }),
   discard: (id: string) => api.del(path(id), { silent: true }),
+  /** When the open draft is discarded: a duration from now ("3d") or "never". */
+  expire: (id: string, keep: string) => api.put<DraftView>(`${path(id)}/expiry`, { keep }, { silent: true }),
 }

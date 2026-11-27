@@ -38,7 +38,7 @@
         <Transition name="vflash"><span :key="`${j.tasks.completed}/${j.tasks.total}`">{{ j.tasks.completed }}/{{ j.tasks.total }}</span></Transition>
       </div>
       <span v-if="isStale(j)" class="rl-time stale" :title="t('fresh.stale_hint')">◷ {{ t('fresh.stopped_at', { time: relativeTime(j.refreshed_at ?? 0) }) }}</span>
-      <span v-else class="rl-time">{{ relativeTime(j.created_at) }}</span>
+      <span v-else class="rl-time">{{ relativeTime(lastActivity(j)) }}</span>
       <button
         v-if="previewable"
         type="button"
@@ -59,6 +59,7 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
 import type { JobSummary } from '@/types/api'
+import { lastActivity } from '@/utils/lastActivity'
 import { useProjectColors } from '@/composables/useProjectColors'
 import JobNote from './JobNote.vue'
 import StatusPhraseText from './StatusPhraseText.vue'

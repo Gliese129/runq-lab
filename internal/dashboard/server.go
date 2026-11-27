@@ -230,6 +230,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/drafts/{id}", s.handleEditDraft)
 	s.mux.HandleFunc("POST /api/v1/drafts/{id}/submit", s.handleSubmitDraft)
 	s.mux.HandleFunc("DELETE /api/v1/drafts/{id}", s.handleDiscardDraft)
+	s.mux.HandleFunc("PUT /api/v1/drafts/{id}/expiry", s.handleExpireDraft)
 	s.mux.HandleFunc("GET /api/v1/projects/{name}/sections", s.handleListSections)
 	s.mux.HandleFunc("POST /api/v1/projects/{name}/sections", s.handleCreateSection)
 	s.mux.HandleFunc("DELETE /api/v1/projects/{name}/sections/{section}", s.handleRemoveSection)

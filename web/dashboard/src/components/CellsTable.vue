@@ -5,8 +5,9 @@
        last: a column per param while there are few, else one short
        "differs from the baseline in" summary. Scheduler params are not
        here — they say how a cell was queued, not what it is; the full
-       plan table is folded under this one. -->
-  <div class="cells">
+       plan table is folded under this one. The open cell's details unfold
+       right under its row (the #expand slot), one cell at a time. -->
+  <div ref="root" class="cells">
     <div class="cells-scroll">
       <table class="cells-table">
         <thead>
@@ -32,10 +33,12 @@
           </tr>
         </thead>
         <tbody>
+          <template v-for="(r, i) in rows" :key="r.name">
           <tr
-            v-for="(r, i) in rows" :key="r.name"
             class="link" :class="{ base: r.baseline, dim: !!dim?.[i], current: current === i, 'flash-fail': !!flash?.[i] }"
+            :data-row="i"
             :aria-current="current === i ? 'true' : undefined"
+            :aria-expanded="$slots.expand ? current === i : undefined"
             @click="emit('open', i)"
           >
             <td v-if="selected" class="pick" @click.stop>
@@ -75,6 +78,10 @@
             </template>
             <td v-else-if="plan.columns.length" class="diff-col mono" :title="r.diffTitle">{{ r.diffText }}</td>
           </tr>
+          <tr v-if="current === i && $slots.expand" class="expand-row">
+            <td :colspan="colCount"><div class="expand-body"><slot name="expand" :index="i" /></div></td>
+          </tr>
+          </template>
         </tbody>
       </table>
     </div>
@@ -83,11 +90,11 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { PlanModel, TaskView } from '@/types/api'
 import { earlierOutcome, type CellView } from '@/utils/jobCells'
-import { diffFromBaseline, sharedPrefixes } from '@/utils/planColumns'
+import { diffFromBaseline, distinctPart, namedByCell, sharedPrefixes } from '@/utils/planColumns'
 import { middleEllipsis } from '@/utils/middleEllipsis'
 import { formatDuration } from '@/utils/relativeTime'
 import { statusStyle } from './statusGrammar'
@@ -109,10 +116,8 @@ const props = defineProps<{
   metrics: string[]
   /** per-row checkbox state; absent = the table offers no selection */
   selected?: boolean[]
-  /** the row whose panel is open beside the table */
+  /** the row whose details are open (under it, with an #expand slot) */
   current?: number
-  /** the table shares the width with the cell panel: summary, not columns */
-  compact?: boolean
   /** per-row label after the name (what a focused submission did) */
   tags?: Array<string | undefined>
   /** per-row: the label is the row's news */
@@ -130,13 +135,27 @@ const emit = defineEmits<{ open: [index: number]; toggle: [index: number]; toggl
 const { t } = useI18n()
 
 const prefixes = computed(() => sharedPrefixes(props.plan))
-const paramColumns = computed(() => !props.compact && props.plan.columns.length > 0 && props.plan.columns.length <= MAX_PARAM_COLUMNS)
+const paramColumns = computed(() => props.plan.columns.length > 0 && props.plan.columns.length <= MAX_PARAM_COLUMNS)
 const multiVersion = computed(() => props.cells.some((c) => c.versions.length > 1))
+const colCount = computed(() => (props.selected ? 1 : 0) + 2 + props.metrics.length + (multiVersion.value ? 1 : 0)
+  + (paramColumns.value ? props.plan.columns.length : props.plan.columns.length ? 1 : 0))
+
+// The open row stays in view (a deep link, or ↑↓ past the window's edge).
+const root = ref<HTMLElement | null>(null)
+watch(() => props.current, (i) => {
+  if (i == null || i < 0) return
+  nextTick(() => root.value?.querySelector(`tr[data-row="${i}"]`)?.scrollIntoView({ block: 'nearest' }))
+}, { immediate: true })
 
 // A path under the directory its column shares is said by what differs.
 function tail(param: string, text: string): string {
   const p = prefixes.value[props.plan.columns.indexOf(param)]
   return p && text.startsWith(p) ? `…/${text.slice(p.length)}` : text
+}
+
+// The baseline row's value of a param ('' without a baseline).
+function baseText(param: string): string {
+  return props.plan.rows[props.plan.baseline_index]?.cells[props.plan.columns.indexOf(param)]?.text ?? ''
 }
 
 // Latest wins: when the shown version failed or was killed, one small line
@@ -154,8 +173,11 @@ const rows = computed(() => props.cells.map((c) => {
   const at = props.plan.rows.findIndex((r) => r.run === c.name)
   const secs = status === 'pending' ? v.queue_seconds : v.elapsed_seconds
   const diff = at >= 0 ? diffFromBaseline(props.plan, at) : []
-  const said = diff.slice(0, SUMMARY_ITEMS).map(([k, val]) => `${k}=${middleEllipsis(tail(k, val), 22)}`)
-  if (diff.length > SUMMARY_ITEMS) said.push(`+${diff.length - SUMMARY_ITEMS}`)
+  // The summary leaves out what the cell's name already says, and shows
+  // the part of a value that differs from the baseline's (full on hover).
+  const told = diff.filter(([, val]) => !namedByCell(c.name, val))
+  const said = told.slice(0, SUMMARY_ITEMS).map(([k, val]) => `${k}=${middleEllipsis(distinctPart(tail(k, val), tail(k, baseText(k))), 22)}`)
+  if (told.length > SUMMARY_ITEMS) said.push(`+${told.length - SUMMARY_ITEMS}`)
   return {
     name: c.name,
     baseline: at >= 0 && at === props.plan.baseline_index,
@@ -229,5 +251,9 @@ const shortMetric = (name: string) => (name.length > 24 ? `…${name.slice(-23)}
 .param.missing { color: rgb(var(--v-theme-on-surface-variant)); }
 /* the summary takes what width is left and cuts itself short (full list on hover) */
 td.diff-col { max-width: 0; width: 100%; overflow: hidden; text-overflow: ellipsis; color: rgb(var(--v-theme-on-surface-variant)); }
+.cells-table tr.expand-row > td { height: auto; padding: 0; white-space: normal; cursor: default; background: rgb(var(--v-theme-on-surface), 0.025); }
+.expand-body { padding: 10px 14px 12px; animation: expand-in var(--dur-base, 180ms) ease-out; }
+@keyframes expand-in { from { opacity: 0; transform: translateY(-4px); } }
+@media (prefers-reduced-motion: reduce) { .expand-body { animation: none; } }
 .hint { margin-top: 6px; font-size: var(--fs-meta); color: rgb(var(--v-theme-on-surface-variant)); }
 </style>

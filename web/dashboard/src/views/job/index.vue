@@ -16,6 +16,16 @@
       @unarchive="unarchiveJob"
     />
 
+    <!-- An append waiting to be submitted is news: one line up top, so it
+         is not lost under a long table; it opens the submissions below. -->
+    <div v-for="(d, k) in intoDrafts" :key="d.id" class="pending-line">
+      <v-icon size="14">mdi-pencil-outline</v-icon>
+      <button type="button" class="pending-open" @click="showPendingDraft(d.id)">
+        {{ t('drafts.pending_line', { seq: batches.length + 1 + k, what: t('drafts.runs', d.rows) }) }}<span v-if="d.note" class="pending-note"> · {{ d.note }}</span>
+      </button>
+      <router-link class="pending-review" :to="{ name: 'draft', params: { draftId: d.id } }">{{ t('ov.review') }}</router-link>
+    </div>
+
     <!-- Tabs: cells | results | curves | files. Deep-linkable via ?tab=;
          older links (?tab=tasks / plan) land on cells. -->
     <v-tabs v-model="tab" density="compact" class="mb-3" color="primary">
@@ -26,11 +36,10 @@
     </v-tabs>
 
     <!-- Cells: each cell (row name) once, with the version it shows — the
-         pinned one, else the latest (pinning happens in the cell panel). A
-         row opens the cell panel beside the table (?cell=); narrow screens
-         show the panel alone. -->
-    <div v-if="tab === 'cells'" class="cells-layout" :class="{ split: !!currentCell && !narrow }">
-      <div v-show="!(currentCell && narrow)" class="cells-main">
+         pinned one, else the latest (pinning happens in its details). A row
+         unfolds its details right under it (?cell=), one cell at a time. -->
+    <div v-if="tab === 'cells'" class="cells-layout">
+      <div class="cells-main">
         <!-- Logged metrics beside the cells (picked here, remembered per
              experiment); results tables live in the Results tab. -->
         <div v-if="detail.metric_keys?.length" class="metric-pick">
@@ -73,7 +82,6 @@
           :metrics="shownMetrics"
           :selected="picked"
           :current="currentIndex"
-          :compact="!!currentCell && !narrow"
           :tags="cellTags"
           :accent="cellAccent"
           :dim="cellDim"
@@ -83,12 +91,25 @@
           @open="openCell"
           @toggle="(i) => (picked[i] = !picked[i])"
           @toggle-all="(on) => (picked = cells.map(() => on))"
-        />
+        >
+          <template #expand>
+            <CellPanel
+              v-if="currentCell"
+              :cell="currentCell"
+              :batches="batches"
+              :status-of="displayStatus"
+              @pin="(id: string) => pin(currentCell!.name, id)"
+              @close="closeCell"
+              @open="onClickTask"
+              @kill="onKillTask"
+            />
+          </template>
+        </CellsTable>
 
         <!-- Looked at when something seems off, so folded: the full plan
              table (every param, scheduler ones included, and the command)
              and the submissions. A pending append opens the timeline. -->
-        <div class="folds">
+        <div ref="foldsEl" class="folds">
           <template v-if="detail.plan">
             <button type="button" class="fold" :aria-expanded="paramsOpen" @click="paramsOpen = !paramsOpen">
               <v-icon size="14">{{ paramsOpen ? 'mdi-chevron-down' : 'mdi-chevron-right' }}</v-icon>
@@ -126,18 +147,6 @@
           </v-btn>
         </div>
       </div>
-      <Transition name="panel">
-      <CellPanel
-        v-if="currentCell"
-        :cell="currentCell"
-        :batches="batches"
-        :status-of="displayStatus"
-        @pin="(id: string) => pin(currentCell!.name, id)"
-        @close="closeCell"
-        @open="onClickTask"
-        @kill="onKillTask"
-      />
-      </Transition>
     </div>
 
     <!-- Results = this job's views (each project view rendered against this
@@ -213,9 +222,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
-import { useDisplay } from 'vuetify'
 import { useI18n } from 'vue-i18n'
 import { useConfigStore } from '@/stores/config'
 import { usePreferences } from '@/composables/usePreferences'
@@ -224,7 +232,6 @@ import { useConfirm } from '@/composables/useConfirm'
 import { useCancelling } from '@/composables/useCancelling'
 import { useConnection } from '@/composables/useConnection'
 import { useCellFlash } from '@/composables/useFailureWatch'
-import { NAV_ROOM_BELOW, useNavRoom } from '@/composables/useNavRoom'
 import { useJobDetailQuery, useJobResultsQuery, useJobActions, useJobDefaultViewsQuery } from '@/queries/useJobQueries'
 import { jobCells, changesLine, inPlanOrder, type CellView } from '@/utils/jobCells'
 import { useQueryClient } from '@tanstack/vue-query'
@@ -328,6 +335,15 @@ const intoDrafts = computed(() => (draftsQuery.data.value ?? []).filter((d) => d
 const draftQuery = useDraftQuery(focusDraft)
 const draftVerdict = computed(() => new Map((draftQuery.data.value?.append?.cells ?? []).map((c) => [c.run, c.class])))
 const draftNewCells = computed(() => (draftQuery.data.value?.append?.cells ?? []).filter((c) => c.class === 'new').map((c) => c.run))
+// The pending line up top: switch to cells, open the submissions, mark what
+// the draft would touch and bring it into view.
+const foldsEl = ref<HTMLElement | null>(null)
+function showPendingDraft(id: string) {
+  tab.value = 'cells'
+  timelineOpen.value = true
+  if (focusDraft.value !== id) toggleDraftFocus(id)
+  nextTick(() => foldsEl.value?.scrollIntoView({ block: 'start', behavior: 'smooth' }))
+}
 function toggleDraftFocus(id: string) {
   focusDraft.value = focusDraft.value === id ? '' : id
   focusSeq.value = 0
@@ -516,17 +532,13 @@ function onStop(key: string) {
   toggleDraftFocus(key)
 }
 
-// ── Cell panel: ?cell=<name> opens a cell beside the table (shareable,
-// survives reload); ↑↓ move between cells, Esc closes. Narrow screens show
-// the panel alone. ──
-const { width } = useDisplay()
-const narrow = computed(() => width.value < 960)
+// ── Cell details: ?cell=<name> unfolds a cell under its row (shareable,
+// survives reload); clicking the open row folds it, ↑↓ move between cells,
+// Esc closes. ──
 const currentIndex = computed(() => cells.value.findIndex((c) => c.name === route.query.cell))
 const currentCell = computed(() => (currentIndex.value >= 0 ? cells.value[currentIndex.value] : null))
-// Navigation, table and panel are three bands: on a window that cannot hold
-// all three at a useful width, the open panel takes the navigation's room.
-useNavRoom(() => tab.value === 'cells' && !!currentCell.value && !narrow.value && width.value < NAV_ROOM_BELOW)
 function openCell(i: number) {
+  if (i === currentIndex.value) { closeCell(); return }
   router.replace({ query: { ...route.query, cell: cells.value[i]?.name } })
 }
 function openCellNamed(name: string) {
@@ -545,7 +557,7 @@ function onKey(e: KeyboardEvent) {
   if (!step) return
   e.preventDefault()
   const next = Math.min(cells.value.length - 1, Math.max(0, currentIndex.value + step))
-  openCell(next)
+  if (next !== currentIndex.value) openCell(next)
 }
 onMounted(() => window.addEventListener('keydown', onKey))
 onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
@@ -653,17 +665,15 @@ function onClickTask(id: string) {
 </script>
 
 <style scoped>
-.cells-layout.split {
-  display: grid; gap: 16px; align-items: start;
-  grid-template-columns: minmax(0, 1fr) minmax(320px, 34%);
-}
 .cells-main { min-width: 0; }
-.panel-enter-active { transition: transform var(--dur-panel) ease-out, opacity var(--dur-panel) ease-out; }
-.panel-leave-active { transition: transform var(--dur-fast) ease-in, opacity var(--dur-fast) ease-in; }
-.panel-enter-from, .panel-leave-to { transform: translateX(16px); opacity: 0; }
-@media (prefers-reduced-motion: reduce) {
-  .panel-enter-active, .panel-leave-active { transition: none; }
+.pending-line {
+  display: flex; align-items: center; gap: 6px; margin: -4px 0 10px; font-size: var(--fs-base);
+  color: rgb(var(--v-theme-on-surface-variant));
 }
+.pending-open { background: none; border: none; padding: 0; cursor: pointer; color: inherit; font-size: inherit; text-align: left; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pending-open:hover { color: rgb(var(--v-theme-on-surface)); }
+.pending-note { opacity: 0.85; }
+.pending-review { flex: none; font-size: var(--fs-meta); }
 .pick-bar {
   display: flex; align-items: center; gap: 8px; margin-bottom: 6px;
   font-size: var(--fs-base); color: rgb(var(--v-theme-on-surface-variant));

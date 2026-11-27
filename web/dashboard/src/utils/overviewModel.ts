@@ -1,5 +1,6 @@
 import type { DraftView, JobSummary } from '@/types/api'
 import { isStale, staleTargets } from './freshness'
+import { lastActivity } from './lastActivity'
 
 // The overview answers "what needs me, what is running" across projects;
 // browsing a study's experiments is the project page's job. Pure, so the
@@ -19,7 +20,9 @@ export type SeenFailures = Record<string, number>
 
 export type Attention =
   | { kind: 'failed'; job: JobSummary }
-  | { kind: 'drafts'; project: string; drafts: DraftView[] }
+  /** drafts grouped by where they land: a project's new experiments, or
+   *  (into set) appends to one experiment */
+  | { kind: 'drafts'; project: string; into?: string; drafts: DraftView[] }
   | { kind: 'stale'; target: string; since: number }
 
 export interface ProjectTile {
@@ -53,9 +56,17 @@ export function buildOverview(jobs: readonly JobSummary[], drafts: readonly Draf
   failed.sort((a, b) => ((b as { job: JobSummary }).job.finished_at ?? 0) - ((a as { job: JobSummary }).job.finished_at ?? 0))
   attention.push(...failed)
   const open = drafts.filter((d) => d.status === 'open')
-  const byProject = new Map<string, DraftView[]>()
-  for (const d of open) byProject.set(d.project, [...(byProject.get(d.project) ?? []), d])
-  for (const [project, ds] of byProject) attention.push({ kind: 'drafts', project, drafts: ds })
+  // grouped by where they land: new experiments on the project page, an
+  // append on its experiment's page
+  const byPlace = new Map<string, DraftView[]>()
+  for (const d of open) {
+    const key = `${d.project}\n${d.into ?? ''}`
+    byPlace.set(key, [...(byPlace.get(key) ?? []), d])
+  }
+  for (const ds of byPlace.values()) {
+    const into = ds[0].into
+    attention.push(into ? { kind: 'drafts', project: ds[0].project, into, drafts: ds } : { kind: 'drafts', project: ds[0].project, drafts: ds })
+  }
 
   const running = jobs.filter((j) => LIVE.has(j.status))
     .sort((a, b) => Number(isStale(a)) - Number(isStale(b)) || b.created_at - a.created_at)
@@ -72,7 +83,7 @@ export function buildOverview(jobs: readonly JobSummary[], drafts: readonly Draf
     if (j.status === 'running') p.running++
     else if (j.status === 'pending' || j.status === 'paused') p.queued++
     else if (NEEDS_LOOK.has(j.status)) p.failed++
-    p.last = Math.max(p.last, j.created_at, j.finished_at ?? 0)
+    p.last = Math.max(p.last, lastActivity(j))
   }
   for (const d of open) {
     const p = tile(d.project)

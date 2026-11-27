@@ -26,6 +26,17 @@
         </span>
         <span v-if="res.draft.section">· {{ res.draft.section }}</span>
         <span class="mono" :title="res.draft.source_path">· {{ res.draft.id }}</span>
+        <!-- An open draft goes a day after its last edit unless kept longer. -->
+        <v-menu v-if="res.draft.status === 'open'" location="bottom start">
+          <template #activator="{ props: menu }">
+            <button v-bind="menu" type="button" class="expiry" :title="t('drafts.keep_title')">· {{ expiryText }}<v-icon size="12">mdi-chevron-down</v-icon></button>
+          </template>
+          <v-list density="compact">
+            <v-list-item v-for="k in KEEP_CHOICES" :key="k" @click="keep(k)">
+              <v-list-item-title class="text-body-2">{{ t('drafts.keep_' + k) }}</v-list-item-title>
+            </v-list-item>
+          </v-list>
+        </v-menu>
       </div>
       <div v-if="res.draft.note" class="note mb-3">{{ res.draft.note }}</div>
       <div v-else-if="res.draft.description" class="note mb-3">{{ res.draft.description }}</div>
@@ -87,6 +98,7 @@ import { useSnackbar } from '@/composables/useSnackbar'
 import { useConnection } from '@/composables/useConnection'
 import PlanTable from '@/components/PlanTable.vue'
 import type { DraftResult } from '@/types/api'
+import { draftExpiry, KEEP_CHOICES } from '@/utils/draftExpiry'
 
 const props = defineProps<{ draftId: string }>()
 const { t } = useI18n()
@@ -174,6 +186,22 @@ async function submit() {
   }
 }
 
+// When the draft goes: changing it acts at once (no confirm), like
+// pinning a version.
+const expiryText = computed(() => {
+  const e = draftExpiry(res.value?.draft.expires_at, Date.now() / 1000)
+  return e ? t('drafts.expires_' + e.key, { n: e.n }) : t('drafts.expires_never')
+})
+async function keep(k: string) {
+  const d = res.value?.draft
+  if (!d) return
+  if (!conn.connected.value) { snack.error(t('status.offline_action')); return }
+  try {
+    await draftsApi.expire(d.id, k)
+    await qc.invalidateQueries({ queryKey: qk.drafts })
+  } catch (e: any) { snack.error(e?.message || t('common.error')) }
+}
+
 // The web never changes a draft, so discarding loses nothing the source
 // file can't rebuild: no confirm, and the rebuild command is in the toast.
 async function discard() {
@@ -196,6 +224,8 @@ async function discard() {
   flex: none; font-size: var(--fs-micro); padding: 0 6px; border-radius: var(--radius-sm);
   border: var(--border-hairline) dashed rgb(var(--v-theme-on-surface-variant)); color: rgb(var(--v-theme-on-surface-variant));
 }
+.expiry { display: inline-flex; align-items: center; gap: 2px; background: none; border: none; padding: 0; cursor: pointer; color: inherit; font-size: inherit; }
+.expiry:hover { color: rgb(var(--v-theme-on-surface)); }
 .meta { display: flex; flex-wrap: wrap; gap: 6px; font-size: var(--fs-meta); color: rgb(var(--v-theme-on-surface-variant)); }
 .mono { font-family: var(--font-mono); }
 .note { font-size: var(--fs-base); max-width: 72ch; }

@@ -31,6 +31,15 @@ describe('buildOverview', () => {
     expect(m.projects[0]).toMatchObject({ name: 'p', running: 1, drafts: 2 })
     expect(m.running.map((j) => j.id)).toEqual(['a'])
   })
+  it('keeps an append apart: it lands on its experiment, not the project page', () => {
+    const d = { id: 'dr1', project: 'p', status: 'open', created_at: NOW, updated_at: NOW } as DraftView
+    const into = { ...d, id: 'dr2', into: 'jb1' }
+    const m = buildOverview([], [d, into, { ...into, id: 'dr3' }], {}, NOW)
+    expect(m.attention).toEqual([
+      { kind: 'drafts', project: 'p', drafts: [d] },
+      { kind: 'drafts', project: 'p', into: 'jb1', drafts: [into, { ...into, id: 'dr3' }] },
+    ])
+  })
   it('lists only recently finished experiments, newest first', () => {
     const m = buildOverview([
       job('old', 'done', { finished_at: NOW - 5 * 86400 }),

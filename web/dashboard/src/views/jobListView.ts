@@ -1,5 +1,6 @@
 import type { JobSummary } from '@/types/api'
 import { commonWords } from '@/utils/noteTokens'
+import { lastActivity } from '@/utils/lastActivity'
 
 export type Bucket = 'running' | 'today' | 'yesterday' | 'week' | 'earlier'
 export const BUCKETS: Bucket[] = ['running', 'today', 'yesterday', 'week', 'earlier']
@@ -27,20 +28,22 @@ export function filterJobs(jobs: readonly JobSummary[], query: string, projects:
   return jobs.filter((j) => (!projects.size || projects.has(j.project)) && matchesQuery(j, query))
 }
 
-/** Live jobs first (whatever their age), then by creation day. */
+/** Live jobs first (whatever their age), then by the day of their latest
+ *  activity (created, appended to, finished). */
 export function bucketOf(j: JobSummary, now: Date): Bucket {
   if (LIVE.has(j.status)) return 'running'
   const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000
   const day = 86400
-  if (j.created_at >= startOfToday) return 'today'
-  if (j.created_at >= startOfToday - day) return 'yesterday'
-  if (j.created_at >= startOfToday - 6 * day) return 'week'
+  const at = lastActivity(j)
+  if (at >= startOfToday) return 'today'
+  if (at >= startOfToday - day) return 'yesterday'
+  if (at >= startOfToday - 6 * day) return 'week'
   return 'earlier'
 }
 
 export function groupJobs(jobs: readonly JobSummary[], now: Date): { bucket: Bucket; jobs: JobSummary[] }[] {
   const by = new Map<Bucket, JobSummary[]>()
-  for (const j of [...jobs].sort((a, b) => b.created_at - a.created_at)) {
+  for (const j of [...jobs].sort((a, b) => lastActivity(b) - lastActivity(a))) {
     const b = bucketOf(j, now)
     if (!by.has(b)) by.set(b, [])
     by.get(b)!.push(j)

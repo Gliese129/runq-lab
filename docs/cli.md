@@ -22,10 +22,11 @@ When the service serves the dashboard, `submit`, `ps` and `show` JSON carry a
 
 | Command | What it does |
 |---|---|
-| `runq draft <job.yaml \| . \| -> [-p project] [-s section] [-t target]` | Plan: expanded versions, run table, chosen target and section, rendered command (HPC: run.sh + submit line), params that reach the code only via `ctx.params`, preflight results (warnings only; `--json`: `preflight`). Submits nothing; keeps the plan as draft `dr…` (5 open per project) |
+| `runq draft <job.yaml \| . \| -> [-p project] [-s section] [-t target]` | Plan: expanded versions, run table, chosen target and section, rendered command (HPC: run.sh + submit line), params that reach the code only via `ctx.params`, preflight results (warnings only; `--json`: `preflight`). Submits nothing; keeps the plan as draft `dr…` (discarded a day after its last edit) |
 | `runq draft ps` / `runq show dr… [--yaml]` | Open drafts / one draft's run table (`--yaml`: its editable form) |
 | `runq draft edit dr… [-f file]` | Replace the plan from the edited YAML (rev-checked) or in `$EDITOR` |
 | `runq draft discard dr…` | Delete an open draft |
+| `runq draft expire dr… <12h \| 3d \| 1w \| never>` | When an open draft is discarded (default a day after its last edit; an edit never pulls a later time back) |
 | `runq submit dr… [--rev N] --json` | Freeze the draft into an experiment → `{"job_id", "total_tasks", "draft_id", "url", "preflight_warnings"}`; submitting it again returns the same experiment. Preflight runs again and only warns (see [configuration](configuration.md#preflight)) |
 | `runq draft <job.yaml> --into <ex…> [--rerun <cell>]` | Plan an append to an existing experiment of the same project (`-t` may send it to another target). A cell is a run name: each row is a new cell, a new version of a cell whose selected version failed or was killed, or skipped (succeeded or still running; `--rerun <cell>` runs a succeeded one again). A row that names a cell must keep its params, except the ones only the scheduler reads; a changed command is allowed and flagged. Put why in the file's `note:` |
 | `runq submit dr… --into <ex…> [--rerun <cell>]` | Append the draft to that experiment as its next submission → `{"job_id", "total_tasks", "append": {"new", "new_version", "skipped", "rerun", "batch"}}`. Each cell shows one version (the pinned one, else the latest, whatever its status); older versions stay as history. Nothing to run → an error, no submission |

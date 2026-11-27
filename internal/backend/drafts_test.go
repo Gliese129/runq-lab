@@ -94,20 +94,68 @@ func TestDraftCreateRetentionAndYAML(t *testing.T) {
 		t.Fatalf("draft YAML not stable:\n%s\n---\n%s", first, second)
 	}
 
-	// Retention: the 6th open draft discards the oldest.
-	for i := 0; i < 4; i++ {
-		if res, err = m.CreateDraft(ctx, DraftRequest{JobYAML: sweepYAML}); err != nil {
+	// Retention is by time, not count: five more open drafts all stay.
+	before, _ := m.ListDrafts(ctx, "kl")
+	for i := 0; i < 5; i++ {
+		if _, err = m.CreateDraft(ctx, DraftRequest{JobYAML: sweepYAML}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if len(res.Discarded) != 1 {
-		t.Fatalf("6th draft should discard one, got %v", res.Discarded)
+	if list, _ := m.ListDrafts(ctx, "kl"); len(list) != len(before)+5 {
+		t.Fatalf("open drafts = %d, want %d (no count cap)", len(list), len(before)+5)
 	}
-	if list, _ := m.ListDrafts(ctx, "kl"); len(list) != store.MaxOpenDrafts {
-		t.Fatalf("open drafts = %d", len(list))
+}
+
+func TestDraftExpiry(t *testing.T) {
+	m, _, st := newDraftBackend(t)
+	ctx := context.Background()
+	res, err := m.CreateDraft(ctx, DraftRequest{JobYAML: sweepYAML})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := m.GetDraft(ctx, res.Discarded[0]); !errors.Is(err, store.ErrDraftNotFound) {
-		t.Fatalf("discarded draft should be gone, got %v", err)
+	id := res.Draft.ID
+	if left := time.Until(time.Unix(res.Draft.ExpiresAt, 0)); left < 23*time.Hour || left > 25*time.Hour {
+		t.Fatalf("new draft expires in %v, want about a day", left)
+	}
+
+	// Kept longer by hand; an edit never pulls it back to a day.
+	v, err := m.ExpireDraft(ctx, id, "3d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	three := v.ExpiresAt
+	if left := time.Until(time.Unix(three, 0)); left < 71*time.Hour {
+		t.Fatalf("3d keep expires in %v", left)
+	}
+	text, err := m.DraftYAML(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited, err := m.EditDraft(ctx, id, strings.Replace(string(text), "kl sweep", "kl sweep 2", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if edited.Draft.ExpiresAt != three {
+		t.Fatalf("edit moved a later expiry: %d -> %d", three, edited.Draft.ExpiresAt)
+	}
+
+	// never: kept until discarded or submitted, edits keep it kept.
+	if v, err = m.ExpireDraft(ctx, id, "never"); err != nil || v.ExpiresAt != 0 {
+		t.Fatalf("never: %+v %v", v, err)
+	}
+	if _, err := m.ExpireDraft(ctx, id, "soon"); err == nil {
+		t.Fatal("a non-duration keep should be refused")
+	}
+
+	// Past its expiry a draft is gone from list and lookup.
+	if _, err := st.DB().ExecContext(ctx, `UPDATE drafts SET expires_at = ? WHERE id = ?`, time.Now().Add(-time.Minute).Unix(), id); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ := m.ListDrafts(ctx, "kl"); len(list) != 0 {
+		t.Fatalf("expired draft still listed: %d", len(list))
+	}
+	if _, err := m.GetDraft(ctx, id); !errors.Is(err, store.ErrDraftNotFound) || !strings.Contains(err.Error(), "runq draft expire") {
+		t.Fatalf("expired draft lookup: %v", err)
 	}
 }
 

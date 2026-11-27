@@ -46,6 +46,7 @@ while the researcher is away, read "Waiting and long runs" below first.
 | Plan (submits nothing) | `runq draft job.yaml` → draft `dr…` (`--json`: draft, plan table, warnings) |
 | Submit the draft | `runq submit dr… --json` → `{job_id,total_tasks,draft_id}` (repeat-safe). A job file passed to `submit` outside a terminal is refused |
 | Change a draft | `runq show dr… --yaml > plan.yaml`, edit, `runq draft edit dr… -f plan.yaml` · `runq draft ps` |
+| Keep a draft for review | An unsubmitted draft is discarded a day after its last edit; `runq draft expire dr… 3d` (or `never`) when the researcher will review it later |
 | More cells, or a cell again (seeds, a missing row, a failed cell, a re-eval) | `runq draft job.yaml --into <ex…> [--rerun <cell>]` → read new / new_version / skipped, then `runq submit dr…` |
 | Experiments / one experiment's versions | `runq ps --json` · `runq ps <ex…> --json` (`--fresh` probes the scheduler first) |
 | Params, commands, replaced versions, scheduler fields | add `--detail` to any `--json` command (one version: `runq show tk… --detail`) |

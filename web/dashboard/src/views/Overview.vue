@@ -33,11 +33,11 @@
             </template>
             <template v-else-if="a.kind === 'drafts'">
               <v-icon size="14" class="att-icon">mdi-file-document-edit-outline</v-icon>
-              <router-link class="att-text" :to="draftsRoute(a.project, a.drafts)">
-                <div class="t1">{{ t('ov.drafts_waiting', { n: a.drafts.length }, a.drafts.length) }} <span class="faint">· {{ a.project }}</span></div>
+              <router-link class="att-text" :to="draftsRoute(a)">
+                <div class="t1">{{ t('ov.drafts_waiting', { n: a.drafts.length }, a.drafts.length) }} <span class="faint">· {{ a.project }}<template v-if="a.into"> › {{ jobName(a.into) }}</template></span></div>
                 <div class="t2 faint">{{ a.drafts.map((d) => d.name || d.id).join(' · ') }}</div>
               </router-link>
-              <router-link class="act" :to="draftsRoute(a.project, a.drafts)">{{ t('ov.review') }}</router-link>
+              <router-link class="act" :to="draftsRoute(a)">{{ t('ov.review') }}</router-link>
               <span />
             </template>
             <template v-else>
@@ -66,7 +66,7 @@
             <div class="run-head">
               <span class="t1">{{ j.name || j.id.slice(0, 8) }} <span class="faint">· {{ j.project }}</span></span>
               <span v-if="isStale(j)" class="faint small" :title="t('fresh.stale_hint')">◷ {{ t('fresh.stopped_at', { time: relativeTime(j.refreshed_at ?? 0) }) }}</span>
-              <span v-else class="faint small">{{ t('ov.submitted', { time: relativeTime(j.created_at) }) }}</span>
+              <span v-else class="faint small">{{ t('ov.submitted', { time: relativeTime(j.last_submitted_at ?? j.created_at) }) }}</span>
             </div>
             <CellBlocks :counts="j.tasks" class="blocks" />
             <div class="t2"><StatusPhraseText :phrase="phrase(j)" /></div>
@@ -204,12 +204,20 @@ const { width } = useDisplay()
 const wide = computed(() => width.value >= SPLIT_MIN_WIDTH)
 
 const jobRoute = (j: JobSummary) => ({ name: 'job-detail', params: { project: j.project, jobId: j.id } })
-// One draft opens for review; several are listed on their project page.
-const draftsRoute = (project: string, ds: DraftView[]) => ds.length === 1
-  ? { name: 'draft', params: { draftId: ds[0].id } }
-  : { name: 'project', params: { project } }
+// One draft opens for review; several go where they land: appends to an
+// experiment on its page (the submissions list there), new experiments on
+// their project page.
+function draftsRoute(a: { project: string; into?: string; drafts: DraftView[] }) {
+  if (a.drafts.length === 1) return { name: 'draft', params: { draftId: a.drafts[0].id } }
+  if (a.into) return { name: 'job-detail', params: { project: a.project, jobId: a.into } }
+  return { name: 'project', params: { project: a.project } }
+}
+const jobName = (id: string) => {
+  const j = jobList.value.find((x) => x.id === id)
+  return j?.name || id.slice(0, 8)
+}
 function attentionKey(a: Attention): string {
-  return a.kind === 'failed' ? `f:${a.job.id}` : a.kind === 'drafts' ? `d:${a.project}` : `s:${a.target}`
+  return a.kind === 'failed' ? `f:${a.job.id}` : a.kind === 'drafts' ? `d:${a.project}:${a.into ?? ''}` : `s:${a.target}`
 }
 
 // ── Archived projects ──

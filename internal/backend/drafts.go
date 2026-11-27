@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gliese129/runq-lab/internal/job"
 	"github.com/gliese129/runq-lab/internal/preflight"
 	"github.com/gliese129/runq-lab/internal/remote"
 	"github.com/gliese129/runq-lab/internal/store"
 	"github.com/gliese129/runq-lab/internal/tags"
+	"github.com/gliese129/runq-lab/internal/utils"
 	"gopkg.in/yaml.v3"
 )
 
@@ -33,6 +35,9 @@ type Drafter interface {
 	EditDraft(ctx context.Context, ref, yamlText string) (*DraftResult, error)
 	SubmitDraft(ctx context.Context, ref string, opts DraftSubmitOptions) (*DraftSubmitResult, error)
 	DiscardDraft(ctx context.Context, ref string) error
+	// ExpireDraft sets when an open draft is discarded: keep is a duration
+	// from now ("12h", "3d") or "never".
+	ExpireDraft(ctx context.Context, ref, keep string) (*DraftView, error)
 }
 
 type DraftRequest struct {
@@ -79,6 +84,9 @@ type DraftView struct {
 	SourcePath  string   `json:"source_path,omitempty"`
 	CreatedAt   int64    `json:"created_at"`
 	UpdatedAt   int64    `json:"updated_at"`
+	// ExpiresAt is when an open draft is discarded (unix seconds); 0 = kept
+	// until discarded or submitted.
+	ExpiresAt int64 `json:"expires_at"`
 }
 
 type DraftResult struct {
@@ -96,7 +104,6 @@ type DraftResult struct {
 	// Preflight is every check's result for this plan (warnings only, never
 	// blocking).
 	Preflight []preflight.CheckResult `json:"preflight,omitempty"`
-	Discarded []string                `json:"discarded,omitempty"`
 	// Append is set for a draft with into: what each row would do now.
 	Append *job.AppendSummary `json:"append,omitempty"`
 }
@@ -154,15 +161,14 @@ func (m *MultiBackend) CreateDraft(ctx context.Context, req DraftRequest) (*Draf
 	sum := sha256.Sum256([]byte(req.JobYAML))
 	row := &store.DraftRow{Project: frozen.Project, Target: out.Target, ConfigJSON: string(raw),
 		SourcePath: req.SourcePath, SourceSHA: hex.EncodeToString(sum[:])}
-	discarded, err := m.store.CreateDraft(ctx, row)
-	if err != nil {
+	if err := m.store.CreateDraft(ctx, row); err != nil {
 		return nil, err
 	}
 	res, err := m.draftResult(ctx, row)
 	if err != nil {
 		return nil, err
 	}
-	res.Preview, res.Warnings, res.Discarded, res.Preflight = out.Preview, warns, discarded, out.Preflight.Results
+	res.Preview, res.Warnings, res.Preflight = out.Preview, warns, out.Preflight.Results
 	if out.Append != nil {
 		res.Append = out.Append
 	}
@@ -282,6 +288,9 @@ func draftView(d *store.DraftRow, cfg job.JobConfig, rows []job.Row) DraftView {
 	v := DraftView{ID: d.ID, Project: d.Project, Name: cfg.Name, Description: cfg.Description, Note: cfg.Note, Section: cfg.Section,
 		Target: d.Target, Into: cfg.Into, Rerun: cfg.Rerun, Rows: len(rows), Rev: d.Rev, Edited: d.Rev > 1, Status: d.Status, JobID: d.JobID,
 		SourcePath: d.SourcePath, CreatedAt: d.CreatedAt.Unix(), UpdatedAt: d.UpdatedAt.Unix()}
+	if d.Status == "open" && !d.ExpiresAt.IsZero() {
+		v.ExpiresAt = d.ExpiresAt.Unix()
+	}
 	for _, r := range rows {
 		if len(r.NeedsCode) > 0 {
 			v.NeedsCode++
@@ -517,6 +526,49 @@ func (m *MultiBackend) DiscardDraft(ctx context.Context, ref string) error {
 	}
 	defer lockDraft(d.ID)()
 	return m.store.DiscardDraft(ctx, d.ID)
+}
+
+// ParseDraftKeep reads how long to keep a draft: "never" (or "0") keeps it
+// until discarded or submitted (zero time); otherwise a duration from now
+// such as "12h", "3d", "1w".
+func ParseDraftKeep(keep string, now time.Time) (time.Time, error) {
+	switch k := strings.TrimSpace(strings.ToLower(keep)); k {
+	case "never", "0", "forever":
+		return time.Time{}, nil
+	case "":
+		return time.Time{}, fmt.Errorf("say how long to keep the draft: a duration such as 12h, 3d, 1w, or never")
+	default:
+		d, err := utils.ParseHumanDuration(k)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if d <= 0 {
+			return time.Time{}, fmt.Errorf("keep a draft for a positive duration, or never")
+		}
+		return now.Add(d), nil
+	}
+}
+
+func (m *MultiBackend) ExpireDraft(ctx context.Context, ref, keep string) (*DraftView, error) {
+	at, err := ParseDraftKeep(keep, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	d, err := m.store.GetDraft(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	defer lockDraft(d.ID)()
+	if err := m.store.SetDraftExpiry(ctx, d.ID, at); err != nil {
+		return nil, err
+	}
+	if d, err = m.store.GetDraft(ctx, d.ID); err != nil {
+		return nil, err
+	}
+	var cfg job.JobConfig
+	_ = json.Unmarshal([]byte(d.ConfigJSON), &cfg)
+	v := draftView(d, cfg, rowsOrNil(&cfg))
+	return &v, nil
 }
 
 // DraftTarget is the forward guard's ownership lookup.

@@ -1,8 +1,9 @@
 <template>
-  <aside class="cell-panel" :aria-label="cell.name">
+  <!-- A cell's details, unfolded under its row in the cells table: on the
+       left what is going on and its versions, on the right the version in
+       focus (why it was submitted, what changed, the log's last lines). -->
+  <section class="cell-panel" :aria-label="cell.name">
     <div class="head">
-      <span class="name text-truncate" :title="cell.name">{{ cell.name }}</span>
-      <v-spacer />
       <v-btn
         size="small" variant="text" icon :title="t('cells.expand')" :aria-label="t('cells.expand')"
         @click="emit('open', focus.id)"
@@ -12,6 +13,8 @@
       </v-btn>
     </div>
 
+    <div class="cols">
+    <div class="left">
     <!-- First what is going on with the version in focus: why it failed
          (the exception, the line in the researcher's own code, exit code
          and run time), else its state, step and time in one line. -->
@@ -60,8 +63,13 @@
         >{{ t('job.kill') }}</v-btn>
       </div>
     </div>
+    </div>
 
     <div class="detail">
+      <!-- Why the submission behind this version was made (job.yaml note:). -->
+      <div v-if="focusBatch?.note" class="why">
+        <span class="mono se">s{{ focusBatch.seq }}</span> {{ focusBatch.note }}
+      </div>
       <!-- This version ran another command than the one before it: what
            the change added and removed (the whole command is on its page). -->
       <div v-if="commandChange" class="cmd-change">
@@ -84,7 +92,8 @@
       >{{ l }}
 </span></pre>
     </div>
-  </aside>
+    </div>
+  </section>
 </template>
 
 <script setup lang="ts">
@@ -129,7 +138,9 @@ const previous = computed(() => props.cell.versions[props.cell.versions.findInde
 // Everything but the command that changed: a cell keeps its params, so
 // these are scheduler params, the target and resource overrides.
 const queuedDiff = computed(() => (focus.value.changes ?? []).filter((c) => c.key !== 'command'))
-const commandOf = (v: TaskView) => props.batches?.find((b) => b.seq === (v.batch_seq ?? 1))?.command ?? ''
+const batchOf = (v: TaskView) => props.batches?.find((b) => b.seq === (v.batch_seq ?? 1))
+const commandOf = (v: TaskView) => batchOf(v)?.command ?? ''
+const focusBatch = computed(() => batchOf(focus.value))
 const commandChange = computed(() => {
   const v = focus.value
   if (!commandChanged(v) || !previous.value) return null
@@ -194,16 +205,13 @@ async function copyFailure() {
 </script>
 
 <style scoped>
-.cell-panel {
-  border: var(--border-hairline) solid rgb(var(--v-theme-outline-variant));
-  border-radius: var(--radius);
-  background: rgb(var(--v-theme-surface));
-  padding: 10px 12px;
-  position: sticky;
-  top: 12px;
+.cell-panel { position: relative; }
+.head { position: absolute; top: -6px; right: -8px; display: flex; gap: 2px; }
+.cols { display: grid; gap: 8px 28px; grid-template-columns: minmax(0, 1fr); padding-right: 64px; }
+@media (min-width: 960px) {
+  .cols { grid-template-columns: minmax(280px, 0.9fr) minmax(0, 1.4fr); }
 }
-.head { display: flex; align-items: center; gap: 4px; margin-bottom: 8px; }
-.name { font-size: var(--fs-heading); font-weight: 500; min-width: 0; }
+.why { font-size: var(--fs-meta); max-width: 72ch; }
 .state { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; font-size: var(--fs-base); margin-bottom: 8px; }
 .state .se { font-size: var(--fs-meta); }
 .versions { display: flex; flex-direction: column; margin-bottom: 10px; }

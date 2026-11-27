@@ -58,6 +58,10 @@ func (f *fakeDrafter) DiscardDraft(_ context.Context, id string) error {
 	return nil
 }
 
+func (f *fakeDrafter) ExpireDraft(context.Context, string, string) (*backend.DraftView, error) {
+	return nil, nil
+}
+
 func scriptedTUI(f *fakeDrafter, keys string, project string, edit func(string) error) (*submitTUI, *bytes.Buffer) {
 	out := &bytes.Buffer{}
 	i := 0

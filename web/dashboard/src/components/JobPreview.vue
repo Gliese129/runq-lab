@@ -62,7 +62,8 @@ const cells = computed(() => inPlanOrder(jobCells(detail.value?.tasks ?? [], det
 function openTask(i: number) {
   const d = detail.value
   if (!d) return
-  router.push({ name: 'task-detail', params: { project: d.job.project, jobId: d.job.id, taskId: cells.value[i].selected.id } })
+  // the cell opens on its experiment's page, details unfolded, as it would there
+  router.push({ name: 'job-detail', params: { project: d.job.project, jobId: d.job.id }, query: { cell: cells.value[i].name } })
 }
 </script>
 

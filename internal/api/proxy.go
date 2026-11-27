@@ -811,6 +811,12 @@ func (p *Proxy) DiscardDraft(ctx context.Context, ref string) error {
 	return p.do(ctx, "DELETE", "/api/v1/drafts/"+url.PathEscape(ref), nil, nil)
 }
 
+func (p *Proxy) ExpireDraft(ctx context.Context, ref, keep string) (*backend.DraftView, error) {
+	var out backend.DraftView
+	err := p.do(ctx, "PUT", "/api/v1/drafts/"+url.PathEscape(ref)+"/expiry", map[string]string{"keep": keep}, &out)
+	return &out, err
+}
+
 var (
 	_ backend.Drafter       = (*Proxy)(nil)
 	_ backend.JobExporter   = (*Proxy)(nil)
