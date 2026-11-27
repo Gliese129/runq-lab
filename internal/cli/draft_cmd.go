@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/gliese129/runq-lab/internal/backend"
 	"github.com/gliese129/runq-lab/internal/dashboard"
@@ -28,8 +29,9 @@ submitting would use — kept server-side as dr…. Nothing is synced, probed,
 queued or written to the repo. Edit it (from a file or in $EDITOR), then
 freeze it into a job with 'runq submit dr…'.
 
-The project must be explicit: job.yaml 'project:' or -p. Each project keeps
-its newest 5 open drafts; creating a 6th discards the oldest.
+The project must be explicit: job.yaml 'project:' or -p. An open draft is
+discarded a day after its last edit; 'runq draft expire dr… 3d' (or never)
+keeps it longer.
 
 --into ex… makes the draft an append to an existing experiment of the same
 project (-t may run it on another target). A cell is a row name: a row whose name the experiment has is a
@@ -91,9 +93,6 @@ flagged.`,
 			fmt.Print(res.Preview)
 			fmt.Println()
 			fmt.Print(res.Table)
-			for _, id := range res.Discarded {
-				fmt.Printf("discarded oldest draft %s (5 open drafts per project)\n", id)
-			}
 			printDraftLine(res.Draft)
 			printDashboardLink(os.Stdout, dashboard.DraftURL(dashboardBase(cmd.Context(), d.(backend.Backend)), res.Draft.ID))
 			if res.Draft.Into != "" && res.Draft.Note == "" {
@@ -179,13 +178,13 @@ var draftPsCmd = &cobra.Command{
 				return nil
 			}
 			w := newTable()
-			fmt.Fprintf(w, "DRAFT\tPROJECT\tNAME\tRUNS\tREV\tTARGET\tSOURCE\n")
+			fmt.Fprintf(w, "DRAFT\tPROJECT\tNAME\tRUNS\tREV\tTARGET\tEXPIRES\tSOURCE\n")
 			for _, v := range list {
 				rev := fmt.Sprint(v.Rev)
 				if v.Edited {
 					rev += " (edited)"
 				}
-				fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\t%s\n", utils.IDColor(v.ID), v.Project, v.Name, v.Rows, rev, v.Target, v.SourcePath)
+				fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n", utils.IDColor(v.ID), v.Project, v.Name, v.Rows, rev, v.Target, draftExpiry(v.ExpiresAt, time.Now()), v.SourcePath)
 			}
 			return w.Flush()
 		})
@@ -217,6 +216,8 @@ func showDraft(cmd *cobra.Command, args []string) error {
 		printDraftLine(res.Draft)
 		if res.Draft.Status == "submitted" {
 			fmt.Printf("submitted as %s\n", res.Draft.JobID)
+		} else {
+			fmt.Printf("discarded %s\n", draftExpiry(res.Draft.ExpiresAt, time.Now()))
 		}
 		if res.Draft.Description != "" {
 			fmt.Println(res.Draft.Description)
@@ -344,6 +345,55 @@ var draftDiscardCmd = &cobra.Command{
 	},
 }
 
+var draftExpireCmd = &cobra.Command{
+	Use:   "expire <dr…> <12h|3d|1w|never>",
+	Short: "Set when an open draft is discarded (default: a day after its last edit)",
+	Long: `An open draft is discarded a day after its last edit. Give a duration from
+now (12h, 3d, 1w) to keep it longer or shorter, or 'never' to keep it until
+it is discarded or submitted. A later edit only pushes the time out to a day
+from then, never earlier than what is set here.`,
+	Example: `  runq draft expire dr8f2k 3d
+  runq draft expire dr8f2k never`,
+	Args: cobra.ExactArgs(2),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		jsonOut, _ := cmd.Flags().GetBool("json")
+		return withDrafter(cmd, func(d backend.Drafter) error {
+			v, err := d.ExpireDraft(cmd.Context(), args[0], args[1])
+			if err != nil {
+				return err
+			}
+			if jsonOut {
+				printJSONOr(cmd, v, func() any { return compactDraft(*v) })
+				return nil
+			}
+			fmt.Printf("draft %s: discarded %s\n", utils.IDColor(v.ID), draftExpiry(v.ExpiresAt, time.Now()))
+			return nil
+		})
+	},
+}
+
+// draftExpiry says when an open draft goes: "in 23h (2026-11-28 14:05)",
+// or "never" for a kept one.
+func draftExpiry(at int64, now time.Time) string {
+	if at == 0 {
+		return "never"
+	}
+	t := time.Unix(at, 0)
+	left := t.Sub(now).Round(time.Minute)
+	var in string
+	switch {
+	case left <= 0:
+		in = "now"
+	case left < time.Hour:
+		in = fmt.Sprintf("in %dm", int(left.Minutes()))
+	case left < 48*time.Hour:
+		in = fmt.Sprintf("in %dh", int(left.Hours()))
+	default:
+		in = fmt.Sprintf("in %dd", int(left.Hours()/24))
+	}
+	return fmt.Sprintf("%s (%s)", in, t.Format("2006-01-02 15:04"))
+}
+
 // submitDraft is `runq submit dr…`.
 func submitDraft(cmd *cobra.Command, ref string, opts backend.DraftSubmitOptions, jsonOut bool) error {
 	return withBackend(cmd, func(be backend.Backend) error {
@@ -405,7 +455,8 @@ func init() {
 	draftPsCmd.Flags().StringP("project", "p", "", "only this project")
 	addJSONFlags(draftPsCmd, "output JSON")
 	draftEditCmd.Flags().StringP("file", "f", "", "the edited draft YAML ('-' = stdin)")
-	draftCmd.AddCommand(draftPsCmd, draftEditCmd, draftDiscardCmd)
+	addJSONFlags(draftExpireCmd, "output JSON")
+	draftCmd.AddCommand(draftPsCmd, draftEditCmd, draftDiscardCmd, draftExpireCmd)
 	draftCmd.GroupID = groupCore
 	rootCmd.AddCommand(draftCmd)
 }

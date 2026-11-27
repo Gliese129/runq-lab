@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	_ "embed"
 	"fmt"
+	"time"
 
 	"github.com/gliese129/runq-lab/internal/utils"
 )
@@ -322,6 +323,16 @@ func (s *Store) addMissingColumns(ctx context.Context) error {
 	// which keep generation ownership (store.LaneScope.ReadsFiles).
 	if err := addColumnIfMissing(ctx, s.db, "tasks", "location", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return fmt.Errorf("add tasks.location: %w", err)
+	}
+	// Drafts expire instead of being capped per project: NULL until
+	// backfilled, 0 = kept until discarded. Drafts open at upgrade get a
+	// fresh day, so none vanish on the first start.
+	if err := addColumnIfMissing(ctx, s.db, "drafts", "expires_at", "INTEGER"); err != nil {
+		return fmt.Errorf("add drafts.expires_at: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE drafts SET expires_at = ? WHERE expires_at IS NULL`,
+		time.Now().Add(DraftTTL).Unix()); err != nil {
+		return fmt.Errorf("backfill drafts.expires_at: %w", err)
 	}
 	if err := s.backfillFirstBatches(ctx); err != nil {
 		return err

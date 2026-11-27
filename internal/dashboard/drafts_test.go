@@ -26,7 +26,7 @@ func TestDraftRoutesAndForwardOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	row := &store.DraftRow{Project: "kl", Target: "c", ConfigJSON: `{"project":"kl","tasks":[{"run":"B0"}]}`}
-	if _, err := st.CreateDraft(ctx, row); err != nil {
+	if err := st.CreateDraft(ctx, row); err != nil {
 		t.Fatal(err)
 	}
 	s := NewServer(m, &config.GlobalConfig{})

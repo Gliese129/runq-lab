@@ -168,12 +168,13 @@ type draftJSON struct {
 	Status    string   `json:"status"`
 	JobID     string   `json:"job_id,omitempty"`
 	UpdatedAt int64    `json:"updated_at"`
+	ExpiresAt int64    `json:"expires_at,omitempty"`
 }
 
 func compactDraft(v backend.DraftView) draftJSON {
 	return draftJSON{ID: v.ID, Project: v.Project, Name: v.Name, Note: v.Note, Section: v.Section,
 		Target: v.Target, Into: v.Into, Rerun: v.Rerun, Rows: v.Rows, NeedsCode: v.NeedsCode, Rev: v.Rev,
-		Edited: v.Edited, Status: v.Status, JobID: v.JobID, UpdatedAt: v.UpdatedAt}
+		Edited: v.Edited, Status: v.Status, JobID: v.JobID, UpdatedAt: v.UpdatedAt, ExpiresAt: v.ExpiresAt}
 }
 
 func compactDrafts(list []backend.DraftView) []draftJSON {
@@ -210,13 +211,12 @@ type draftResultJSON struct {
 	Baseline  string                  `json:"baseline,omitempty"`
 	Warnings  []string                `json:"warnings,omitempty"`
 	Preflight []preflight.CheckResult `json:"preflight,omitempty"` // warnings only
-	Discarded []string                `json:"discarded,omitempty"`
 	Append    *appendJSON             `json:"append,omitempty"`
 }
 
 func compactDraftResult(r *backend.DraftResult) draftResultJSON {
 	return draftResultJSON{Draft: compactDraft(r.Draft), Table: r.Table, Baseline: r.Baseline, Warnings: r.Warnings,
-		Preflight: preflight.Report{Results: r.Preflight}.Warnings(), Discarded: r.Discarded, Append: compactAppend(r.Append)}
+		Preflight: preflight.Report{Results: r.Preflight}.Warnings(), Append: compactAppend(r.Append)}
 }
 
 type viewSummaryJSON struct {

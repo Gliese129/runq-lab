@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { PlanModel } from '@/types/api'
-import { diffFromBaseline, sharedPrefixes } from './planColumns'
+import { diffFromBaseline, distinctPart, namedByCell, sharedPrefixes } from './planColumns'
 
 const cell = (text: string, same = false, missing = false) => ({ text, same, missing })
 const plan: PlanModel = {
@@ -22,5 +22,18 @@ describe('plan columns', () => {
     expect(diffFromBaseline(plan, 1)).toEqual([['assets', '/home/u/fast/project/b.yaml'], ['lr', '0.000003']])
     // a param absent in both rows is not a difference
     expect(diffFromBaseline(plan, 2)).toEqual([['stops', 'false']])
+  })
+})
+
+describe('distinctPart', () => {
+  it('keeps what differs from the baseline, cut at separators', () => {
+    expect(distinctPart('polymath_korean:medium', 'polymath_chinese:medium')).toBe('…korean…')
+    expect(distinctPart('--prefix /m/still-qwen-7b', '')).toBe('--prefix /m/still-qwen-7b')
+    expect(distinctPart('lr_1e-4', 'lr_3e-4')).toBe('lr_1e-4')
+    expect(distinctPart('data/korean/train.json', 'data/chinese/train.json')).toBe('…korean…')
+  })
+  it('spots values the cell name already says', () => {
+    expect(namedByCell('R1-Distill-7B KO-plain', 'KO-plain')).toBe(true)
+    expect(namedByCell('R1-Distill-7B KO-plain', 'polymath_korean:medium')).toBe(false)
   })
 })

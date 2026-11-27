@@ -22,6 +22,16 @@
 
 ### Changed
 
+- Drafts expire instead of being capped: an open draft is discarded a day
+  after its last edit, however many a project has (no more "newest 5 per
+  project"). `runq draft expire dr… 3d` (or `never`) keeps one longer, and the
+  draft page can change it too; an edit only pushes the time out to a day from
+  then. `runq draft ps` shows when each goes. Drafts open at upgrade get a
+  fresh day.
+- Experiment summaries carry `last_submitted_at` (the newest submission), and
+  the dashboard lists experiments by their latest activity — created, last
+  submitted or finished — so one appended to with `--into` today sits under
+  today.
 - Dashboard: a section is where its views and experiments meet. The
   sidebar is one tree of the project's sections (experiment count, dot) with
   each section's views under it, and a group for views filed under no

@@ -13,8 +13,10 @@ import (
 
 // Drafts (rc6): an editable, server-side plan that `runq submit dr…` freezes
 // into a job. Content is the job config in expanded `tasks:` form; rev
-// counts edits. Each project keeps at most MaxOpenDrafts open drafts.
-const MaxOpenDrafts = 5
+// counts edits. An open draft is discarded DraftTTL after its last edit
+// unless kept longer (SetDraftExpiry); expired drafts are cleared lazily,
+// whenever drafts are read or created.
+const DraftTTL = 24 * time.Hour
 
 var (
 	ErrDraftChanged   = errors.New("draft changed")
@@ -35,72 +37,77 @@ type DraftRow struct {
 	SourceSHA  string
 	CreatedAt  time.Time
 	UpdatedAt  time.Time
+	// ExpiresAt is when an open draft is discarded; zero = kept until
+	// discarded or submitted.
+	ExpiresAt time.Time
 }
 
 const draftColumns = `d.id, COALESCE(p.name, ''), d.project_id, d.rev, d.status, COALESCE(d.job_id, ''), d.target,
-	d.config_json, d.source_path, d.source_sha, d.created_at, d.updated_at`
+	d.config_json, d.source_path, d.source_sha, d.created_at, d.updated_at, COALESCE(d.expires_at, 0)`
 
 func scanDraft(sc interface{ Scan(...any) error }) (*DraftRow, error) {
 	var d DraftRow
-	var created, updated int64
+	var created, updated, expires int64
 	if err := sc.Scan(&d.ID, &d.Project, &d.ProjectID, &d.Rev, &d.Status, &d.JobID, &d.Target,
-		&d.ConfigJSON, &d.SourcePath, &d.SourceSHA, &created, &updated); err != nil {
+		&d.ConfigJSON, &d.SourcePath, &d.SourceSHA, &created, &updated, &expires); err != nil {
 		return nil, err
 	}
 	d.CreatedAt, d.UpdatedAt = time.Unix(created, 0), time.Unix(0, updated) // updated_at is ns: it orders edits within a second
+	if expires > 0 {
+		d.ExpiresAt = time.Unix(expires, 0)
+	}
 	return &d, nil
 }
 
-// CreateDraft inserts an open draft at rev 1 and discards the project's
-// oldest open drafts beyond MaxOpenDrafts. Returns the discarded ids.
-func (s *Store) CreateDraft(ctx context.Context, d *DraftRow) ([]string, error) {
+// CreateDraft inserts an open draft at rev 1, expiring DraftTTL from now.
+// Drafts already past their expiry are cleared first.
+func (s *Store) CreateDraft(ctx context.Context, d *DraftRow) error {
 	pid, err := s.projectID(ctx, d.Project)
 	if err != nil {
-		return nil, err
+		return err
+	}
+	if err := s.PurgeExpiredDrafts(ctx); err != nil {
+		return err
 	}
 	d.ProjectID = pid
 	d.ID = "dr" + utils.GenerateID()
 	d.Rev, d.Status = 1, "open"
 	now := time.Now()
-	d.CreatedAt, d.UpdatedAt = now, now
-	tx, err := s.db.BeginTx(ctx, nil)
+	d.CreatedAt, d.UpdatedAt, d.ExpiresAt = now, now, now.Add(DraftTTL)
+	_, err = s.db.ExecContext(ctx, `INSERT INTO drafts (id, project_id, rev, status, target, config_json, source_path, source_sha, created_at, updated_at, expires_at)
+		VALUES (?, ?, 1, 'open', ?, ?, ?, ?, ?, ?, ?)`,
+		d.ID, pid, d.Target, d.ConfigJSON, d.SourcePath, d.SourceSHA, now.Unix(), now.UnixNano(), d.ExpiresAt.Unix())
+	return err
+}
+
+// PurgeExpiredDrafts deletes open drafts whose expiry has passed.
+func (s *Store) PurgeExpiredDrafts(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM drafts WHERE status = 'open' AND expires_at > 0 AND expires_at <= ?`, time.Now().Unix())
+	return err
+}
+
+// SetDraftExpiry sets when an open draft is discarded; zero keeps it until
+// it is discarded or submitted.
+func (s *Store) SetDraftExpiry(ctx context.Context, id string, at time.Time) error {
+	var v int64
+	if !at.IsZero() {
+		v = at.Unix()
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE drafts SET expires_at = ? WHERE id = ? AND status = 'open'`, v, id)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO drafts (id, project_id, rev, status, target, config_json, source_path, source_sha, created_at, updated_at)
-		VALUES (?, ?, 1, 'open', ?, ?, ?, ?, ?, ?)`,
-		d.ID, pid, d.Target, d.ConfigJSON, d.SourcePath, d.SourceSHA, now.Unix(), now.UnixNano()); err != nil {
-		return nil, err
+	if n, _ := res.RowsAffected(); n == 0 {
+		return s.draftConflict(ctx, id)
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT id FROM drafts WHERE project_id = ? AND status = 'open' ORDER BY updated_at DESC, id`, pid)
-	if err != nil {
-		return nil, err
-	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	rows.Close()
-	var discarded []string
-	if len(ids) > MaxOpenDrafts {
-		discarded = ids[MaxOpenDrafts:]
-		for _, id := range discarded {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM drafts WHERE id = ?`, id); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return discarded, tx.Commit()
+	return nil
 }
 
 // GetDraft finds a draft by id or unique id prefix.
 func (s *Store) GetDraft(ctx context.Context, ref string) (*DraftRow, error) {
+	if err := s.PurgeExpiredDrafts(ctx); err != nil {
+		return nil, err
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT `+draftColumns+` FROM drafts d LEFT JOIN projects p ON p.id = d.project_id
 		WHERE d.id = ? OR d.id LIKE ? ORDER BY d.id LIMIT 6`, ref, ref+"%")
 	if err != nil {
@@ -120,7 +127,7 @@ func (s *Store) GetDraft(ctx context.Context, ref string) (*DraftRow, error) {
 	}
 	switch len(found) {
 	case 0:
-		return nil, fmt.Errorf("draft %q: %w (drafts beyond the newest %d per project are discarded)", ref, ErrDraftNotFound, MaxOpenDrafts)
+		return nil, fmt.Errorf("draft %q: %w (open drafts are discarded a day after their last edit unless kept longer with `runq draft expire`)", ref, ErrDraftNotFound)
 	case 1:
 		return found[0], nil
 	}
@@ -133,6 +140,9 @@ func (s *Store) GetDraft(ctx context.Context, ref string) (*DraftRow, error) {
 
 // ListDrafts returns open drafts, newest first; project "" = all projects.
 func (s *Store) ListDrafts(ctx context.Context, project string) ([]DraftRow, error) {
+	if err := s.PurgeExpiredDrafts(ctx); err != nil {
+		return nil, err
+	}
 	q := `SELECT ` + draftColumns + ` FROM drafts d LEFT JOIN projects p ON p.id = d.project_id WHERE d.status = 'open'`
 	var args []any
 	if project != "" {
@@ -159,15 +169,20 @@ func (s *Store) ListDrafts(ctx context.Context, project string) ([]DraftRow, err
 // CountOpenDrafts is the cheap count `runq ps` shows under the job table.
 func (s *Store) CountOpenDrafts(ctx context.Context) (int, error) {
 	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM drafts WHERE status = 'open'`).Scan(&n)
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM drafts WHERE status = 'open' AND NOT (expires_at > 0 AND expires_at <= ?)`, time.Now().Unix()).Scan(&n)
 	return n, err
 }
 
 // UpdateDraft replaces an open draft's content when rev matches, bumping
 // rev. A mismatch is ErrDraftChanged; a submitted draft ErrDraftSubmitted.
 func (s *Store) UpdateDraft(ctx context.Context, id string, rev int, configJSON string) (int, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE drafts SET config_json = ?, rev = rev + 1, updated_at = ? WHERE id = ? AND rev = ? AND status = 'open'`,
-		configJSON, time.Now().UnixNano(), id, rev)
+	// An edit pushes the expiry out to a day from now, never earlier than a
+	// later expiry set by hand, and leaves a kept draft (0) kept.
+	now := time.Now()
+	res, err := s.db.ExecContext(ctx, `UPDATE drafts SET config_json = ?, rev = rev + 1, updated_at = ?,
+		expires_at = CASE WHEN expires_at = 0 THEN 0 ELSE MAX(COALESCE(expires_at, 0), ?) END
+		WHERE id = ? AND rev = ? AND status = 'open'`,
+		configJSON, now.UnixNano(), now.Add(DraftTTL).Unix(), id, rev)
 	if err != nil {
 		return 0, err
 	}

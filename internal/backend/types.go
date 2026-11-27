@@ -65,6 +65,9 @@ type JobSummary struct {
 	// FinishedAt: when it last reached a terminal status (unix s; absent
 	// while live).
 	FinishedAt *int64 `json:"finished_at,omitempty"`
+	// LastSubmittedAt: the newest submission (unix s); an --into append
+	// moves it past created_at.
+	LastSubmittedAt int64 `json:"last_submitted_at,omitempty"`
 	// URL is the job's dashboard page. Filled by the CLI from the service's
 	// advertised dashboard URL; omitted when no UI is served.
 	URL string `json:"url,omitempty"`

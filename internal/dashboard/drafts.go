@@ -161,6 +161,32 @@ func (s *Server) handleSubmitDraft(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+// handleExpireDraft — PUT /drafts/{id}/expiry {"keep": "3d" | "never"}:
+// when the open draft is discarded.
+func (s *Server) handleExpireDraft(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.drafter(w)
+	if !ok {
+		return
+	}
+	var body struct {
+		Keep string `json:"keep"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil {
+		writeErrorStatus(w, http.StatusBadRequest, err)
+		return
+	}
+	v, err := d.ExpireDraft(r.Context(), r.PathValue("id"), body.Keep)
+	if err != nil {
+		if errors.Is(err, store.ErrDraftNotFound) || errors.Is(err, store.ErrDraftSubmitted) {
+			writeDraftError(w, err)
+			return
+		}
+		writeErrorStatus(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
 func (s *Server) handleDiscardDraft(w http.ResponseWriter, r *http.Request) {
 	d, ok := s.drafter(w)
 	if !ok {

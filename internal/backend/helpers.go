@@ -103,6 +103,8 @@ func BuildJobSummary(job store.JobRow, tasks []store.TaskRow) JobSummary {
 		Tasks:        counts,
 		RefreshedAt:  refreshedAt,
 		FinishedAt:   finishedAt,
+
+		LastSubmittedAt: job.LastSubmittedAt.Unix(),
 	}
 }
 

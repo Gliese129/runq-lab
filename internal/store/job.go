@@ -32,6 +32,9 @@ type JobRow struct {
 	Target     string
 	CreatedAt  time.Time
 	FinishedAt *time.Time
+	// LastSubmittedAt is the newest submission's time (an --into append
+	// moves it); CreatedAt for a job submitted once.
+	LastSubmittedAt time.Time
 	// RefreshedAt is the last time this job's state was reconciled from
 	// external sources (HPC mode only — hpc.Refresh is its sole writer).
 	// nil = never refreshed, or not applicable (daemon mode: the daemon IS
@@ -187,7 +190,8 @@ func (s *Store) DeleteJob(ctx context.Context, jobID string) error {
 
 // allJobColumns lists every column in the jobs table.
 // Defined once so SELECT and Scan stay in sync.
-const allJobColumns = `id, project_name, description, note, config_json, status, total_tasks, target, created_at, finished_at, refreshed_at, archived_at, section_id, (SELECT name FROM sections WHERE sections.id = jobs.section_id), draft_id, tags`
+const allJobColumns = `id, project_name, description, note, config_json, status, total_tasks, target, created_at, finished_at, refreshed_at, archived_at, section_id, (SELECT name FROM sections WHERE sections.id = jobs.section_id), draft_id, tags,
+	(SELECT MAX(submitted_at) FROM job_batches WHERE job_batches.job_id = jobs.id)`
 
 // scanJob reads one result row into a JobRow.
 // Column order must match allJobColumns.
@@ -208,12 +212,13 @@ func scanJob(scanner interface{ Scan(dest ...any) error }) (*JobRow, error) {
 		section     sql.NullString
 		draftID     sql.NullString
 		tagList     sql.NullString
+		lastSubmit  sql.NullInt64
 	)
 
 	err := scanner.Scan(
 		&j.ID, &j.ProjectName, &description, &note, &j.ConfigJSON,
 		&j.Status, &j.TotalTasks, &target, &createdAt, &finishedAt, &refreshedAt, &archivedAt,
-		&sectionID, &section, &draftID, &tagList,
+		&sectionID, &section, &draftID, &tagList, &lastSubmit,
 	)
 	if err != nil {
 		return nil, err
@@ -230,6 +235,10 @@ func scanJob(scanner interface{ Scan(dest ...any) error }) (*JobRow, error) {
 	j.FinishedAt = unixToNullTime(finishedAt)
 	j.RefreshedAt = unixToNullTime(refreshedAt)
 	j.ArchivedAt = unixToNullTime(archivedAt)
+	j.LastSubmittedAt = j.CreatedAt
+	if lastSubmit.Valid && lastSubmit.Int64 > createdAt {
+		j.LastSubmittedAt = time.Unix(lastSubmit.Int64, 0)
+	}
 	if tagList.String != "" {
 		_ = json.Unmarshal([]byte(tagList.String), &j.Tags)
 	}
@@ -440,7 +449,8 @@ func (s *Store) UnarchiveJob(ctx context.Context, jobID string) error {
 // Inside an explicit project scope the cascade does not apply — you navigated
 // there on purpose. target filters by compute target; empty = no filter.
 func (s *Store) ListJobsVisible(ctx context.Context, projectName, target string) ([]JobRow, error) {
-	query := `SELECT j.id, j.project_name, j.description, j.note, j.config_json, j.status, j.total_tasks, j.target, j.created_at, j.finished_at, j.refreshed_at, j.archived_at, j.section_id, (SELECT name FROM sections WHERE sections.id = j.section_id), j.draft_id, j.tags
+	query := `SELECT j.id, j.project_name, j.description, j.note, j.config_json, j.status, j.total_tasks, j.target, j.created_at, j.finished_at, j.refreshed_at, j.archived_at, j.section_id, (SELECT name FROM sections WHERE sections.id = j.section_id), j.draft_id, j.tags,
+		(SELECT MAX(submitted_at) FROM job_batches WHERE job_batches.job_id = j.id)
 		FROM jobs j`
 	var where []string
 	var args []any

@@ -33,3 +33,28 @@ export function diffFromBaseline(plan: PlanModel, i: number): [string, string][]
   })
   return out
 }
+
+const BOUNDARY = /[_:/\-.\s=]/
+
+/** The part of a value that tells it apart from the baseline's: the prefix
+ *  and suffix they share, cut at a separator (_ : / - . space =), give way
+ *  to "…" — "polymath_korean:medium" against "polymath_chinese:medium" is
+ *  "…korean…". The value itself when little is shared or what is left
+ *  is too short to read alone ("1e" of lr_1e-4). */
+export function distinctPart(value: string, base: string): string {
+  let pre = 0
+  while (pre < value.length && pre < base.length && value[pre] === base[pre]) pre++
+  while (pre > 0 && !BOUNDARY.test(value[pre - 1])) pre--
+  let suf = 0
+  while (suf < value.length - pre && suf < base.length - pre && value[value.length - 1 - suf] === base[base.length - 1 - suf]) suf++
+  while (suf > 0 && !BOUNDARY.test(value[value.length - suf])) suf--
+  const mid = value.slice(pre, value.length - suf)
+  if (mid.length < 3 || pre + suf < 4) return value
+  return `${pre ? '…' : ''}${mid}${suf ? '…' : ''}`
+}
+
+/** A difference the cell's name already spells out ("condition=KO-plain"
+ *  in "R1 KO-plain") says nothing new in the row. */
+export function namedByCell(cellName: string, value: string): boolean {
+  return value.length >= 3 && cellName.includes(value)
+}

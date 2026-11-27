@@ -37,4 +37,11 @@ describe('jobListView', () => {
       ['running', ['jb22']], ['today', ['jb11']], ['yesterday', ['jb33']], ['earlier', ['jb44']],
     ])
   })
+  it('groups by the latest activity: an old experiment appended to today is today', () => {
+    const appended = { ...jobs[3], last_submitted_at: at(0) }
+    const finished = { ...jobs[3], id: 'jb55555555', finished_at: at(1) }
+    expect(groupJobs([appended, finished], now).map((g) => [g.bucket, g.jobs.map((j) => j.id.slice(0, 4))])).toEqual([
+      ['today', ['jb44']], ['yesterday', ['jb55']],
+    ])
+  })
 })

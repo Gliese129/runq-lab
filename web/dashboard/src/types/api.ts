@@ -56,6 +56,8 @@ export interface JobSummary {
   refreshed_at?: number
   /** when it last reached a terminal status (absent while live) */
   finished_at?: number
+  /** the newest submission (unix s); an --into append moves it past created_at */
+  last_submitted_at?: number
 }
 
 /** Job-level resource overrides (mirrors job.Overrides). */
@@ -568,6 +570,8 @@ export interface DraftView {
   source_path?: string
   created_at: number
   updated_at: number
+  /** when an open draft is discarded (unix s); 0 = kept until discarded */
+  expires_at: number
 }
 
 export interface DraftResult {
