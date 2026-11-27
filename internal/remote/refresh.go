@@ -342,8 +342,8 @@ func (b *Backend) persistDecision(ctx context.Context, tk store.TaskRow, d Decis
 	// Reviving a provisional terminal: the queue follows the DB back to
 	// running, or the task's real verdict is dropped as stale later.
 	if isTerminal(tk.Status) && !isTerminal(d.Status) {
-		if ro, ok := b.Finisher.(interface{ ReopenTask(taskID string) }); ok {
-			ro.ReopenTask(tk.ID)
+		if ro, ok := b.Finisher.(interface{ ReopenTask(t *scheduler.Task) }); ok {
+			ro.ReopenTask(rowToTask(tk))
 		}
 	}
 	return nil

@@ -321,6 +321,52 @@ func TestWaitBoundsReadsByTheBudget(t *testing.T) {
 	}
 }
 
+// A read that hangs (a half-open forward after the lid closed) is cut by
+// readTimeout and retried; when every later read hangs, --max ends in an
+// unreachable error, never a timeout that passes off the first read's
+// "running" as current.
+func TestWaitStuckReadsEndUnreachableNotTimeout(t *testing.T) {
+	w := newWaiter(time.Second, nil)
+	w.interval = 10 * time.Millisecond
+	w.readTimeout = 100 * time.Millisecond
+	calls := 0
+	fetch := func(ctx context.Context) ([]backend.TaskView, error) {
+		calls++
+		if calls == 1 {
+			return []backend.TaskView{v("tka", "running")}, nil
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	res, err := w.wait(context.Background(), wallNow(), fetch)
+	if err == nil || !strings.Contains(err.Error(), "unreachable") {
+		t.Fatalf("got %+v, %v; want unreachable", res, err)
+	}
+	if calls < 3 {
+		t.Fatalf("reads = %d, want the stuck read cut and retried", calls)
+	}
+}
+
+// The version an --until names is replaced by a newer version of its cell
+// mid-wait: an error, not "finished" next to a running count.
+func TestWaitErrorsWhenTheNamedVersionIsReplaced(t *testing.T) {
+	c := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	rounds := [][]backend.TaskView{
+		{v("tka", "running@10"), v("tkb", "running@5")},
+		{v("tkb", "running@6"), v("tkc", "running@1")}, // tka superseded by tkc
+	}
+	calls := 0
+	fetch := func(context.Context) ([]backend.TaskView, error) {
+		r := rounds[min(calls, len(rounds)-1)]
+		calls++
+		return r, nil
+	}
+	res, err := c.waiter(30*time.Minute, "tka.step>=100").wait(context.Background(), c.t, fetch)
+	if err == nil || !strings.Contains(err.Error(), "no longer watched") {
+		t.Fatalf("got %+v, %v; want a no-longer-watched error", res, err)
+	}
+}
+
 func TestWaitHonorsCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

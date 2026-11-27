@@ -56,7 +56,9 @@ Fields: step (the step the version last reported), status. Ops: >= > <= < == !=
 It prints the main reason (failed > until > finished > changed > timeout) and
 every version behind any reason in that round. A named version must match
 exactly one watched version. Errors reaching the service are retried until
---max; it exits 1 only if the service stayed unreachable to the end.
+--max. It exits 1 if the service stays unreachable to the end.
+A running wait continues after its SSH session disconnects. To keep
+the result after disconnecting, redirect its output to a file.
 
 It reads the local runq service, so more waiters add no SSH to the cluster.`,
 	Example: `  runq wait jb7817                           # next status change, a failure, or all done (max 30m)
@@ -183,14 +185,26 @@ type waitTaskJSON struct {
 type waiter struct {
 	max      time.Duration
 	interval time.Duration
-	conds    []waitCond
-	now      func() time.Time
-	after    func(time.Duration) <-chan time.Time
+	// readTimeout caps one read, so a half-open connection (a lid closed
+	// on the forward, a dropped VPN) fails and is retried instead of
+	// hanging until --max. Reads may run a scheduler probe, hence the slack.
+	readTimeout time.Duration
+	conds       []waitCond
+	now         func() time.Time
+	after       func(time.Duration) <-chan time.Time
 }
 
 func newWaiter(max time.Duration, conds []waitCond) waiter {
-	return waiter{max: max, interval: waitInterval, conds: conds, now: time.Now, after: time.After}
+	return waiter{max: max, interval: waitInterval, readTimeout: waitReadTimeout, conds: conds, now: wallNow, after: time.After}
 }
+
+// waitReadTimeout bounds a single read; see waiter.readTimeout.
+const waitReadTimeout = 60 * time.Second
+
+// wallNow is wall-clock time without the monotonic reading: --max means
+// "until this time of day" on every machine, whether the laptop it runs
+// on slept (the monotonic clock pauses) or a login node did not.
+func wallNow() time.Time { return time.Now().Round(0) }
 
 // errWaitFatal marks a read error that retrying cannot fix (an unknown or
 // ambiguous id); every other read error is treated as transient — the
@@ -200,12 +214,18 @@ type errWaitFatal struct{ error }
 func (e errWaitFatal) Unwrap() error { return e.error }
 
 // wait runs from start (taken before the refs were resolved, so the
-// budget covers that too). fetch gets a context bounded by the budget, so
-// a slow read overruns --max by at most itself.
+// budget covers that too). fetch gets a context bounded by readTimeout and
+// the budget, so one stuck read neither hides an outage nor overruns --max.
 func (w waiter) wait(ctx context.Context, start time.Time, fetch func(context.Context) ([]backend.TaskView, error)) (*waitResult, error) {
 	deadline := start.Add(w.max)
 	read := func() ([]backend.TaskView, error) {
-		rctx, cancel := context.WithDeadline(ctx, deadline)
+		d := deadline
+		if w.readTimeout > 0 {
+			if end := w.now().Add(w.readTimeout); end.Before(d) {
+				d = end
+			}
+		}
+		rctx, cancel := context.WithDeadline(ctx, d)
 		defer cancel()
 		return fetch(rctx)
 	}
@@ -229,6 +249,9 @@ func (w waiter) wait(ctx context.Context, start time.Time, fetch func(context.Co
 				initial = statusByID(first)
 			}
 			cur = ts
+			if err := w.checkStillWatched(cur); err != nil {
+				return nil, err
+			}
 			if out, hit, matched := w.judge(initial, cur); out != "" {
 				return w.result(out, start, cur, hit, matched), nil
 			}
@@ -287,6 +310,29 @@ func (w waiter) checkTargets(first []backend.TaskView) error {
 	return nil
 }
 
+// checkStillWatched: a version an --until names can leave the watched set
+// mid-wait when a newer version of its cell replaces it. Its condition
+// then has nothing left to judge; saying so beats a "finished" that
+// counts zero versions as all of them.
+func (w waiter) checkStillWatched(cur []backend.TaskView) error {
+	for _, c := range w.conds {
+		if c.Target == "" {
+			continue
+		}
+		found := false
+		for _, t := range cur {
+			if c.targets(t) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("--until %q: %q is no longer watched (a newer version of its cell replaced it); wait on the new version or the experiment", c.Expr, c.Target)
+		}
+	}
+	return nil
+}
+
 func (w waiter) result(outcome string, start time.Time, cur, hit []backend.TaskView, matched []string) *waitResult {
 	at := w.now()
 	res := &waitResult{Outcome: outcome, Matched: matched, max: w.max, Counts: map[string]int{},
@@ -339,11 +385,14 @@ func (w waiter) judge(initial map[string]string, cur []backend.TaskView) (string
 	if len(w.conds) > 0 {
 		settled := true
 		for _, c := range w.conds {
+			n := 0
 			for _, t := range cur {
 				if c.targets(t) {
+					n++
 					settled = settled && store.IsTerminalTaskStatus(t.Status)
 				}
 			}
+			settled = settled && n > 0 // no version left is not "all finished"
 		}
 		if settled {
 			return "finished", w.progress(cur), nil
@@ -432,7 +481,15 @@ func refreshOf(ts []backend.TaskView) *int64 {
 // ── command ──
 
 func runWaitCmd(cmd *cobra.Command, args []string) error {
-	start := time.Now() // the budget covers resolving the refs too
+	start := wallNow() // the budget covers resolving the refs too
+	// An SSH disconnect can hang up the terminal or close its output pipes.
+	// Consume those signals for this command without cancelling the wait.
+	sessionSignals := make(chan os.Signal, 1)
+	signal.Notify(sessionSignals, syscall.SIGHUP, syscall.SIGPIPE)
+	defer signal.Stop(sessionSignals)
+	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	max, _ := cmd.Flags().GetDuration("max")
 	if max <= 0 {
 		return fmt.Errorf("--max wants a positive duration like 10m or 8h")
@@ -479,8 +536,6 @@ func runWaitCmd(cmd *cobra.Command, args []string) error {
 			sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 			return out, nil
 		}
-		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
 		res, err := newWaiter(max, conds).wait(ctx, start, fetch)
 		if err != nil {
 			return err

@@ -232,5 +232,17 @@ func Reconcile(currentStatus, currentSource string, o Observed) Decision {
 	if !ok || !acceptCandidate(current, candidate) {
 		return current
 	}
+	if classifyEvidence(current) == evidenceInferredTerminal && !isTerminal(candidate.Status) && !schedulerLive(o.Scheduler) {
+		// failed/inferred already folded the wrapper's last "running" into
+		// its verdict; reading that same file again with no scheduler probe
+		// (cached or failed) is not new life. Only the scheduler listing the
+		// job again reopens it, else the verdict flips every other round and
+		// never settles.
+		return current
+	}
 	return candidate
+}
+
+func schedulerLive(s SchedulerSignal) bool {
+	return s == SchedRunning || s == SchedActive || s == SchedPending
 }
