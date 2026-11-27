@@ -40,6 +40,17 @@ func TestReconcile(t *testing.T) {
 		// An inferred terminal is correctable by a later wrapper terminal.
 		{"inferred failed corrected by wrapper success", "failed", SourceInferred, Observed{WrapperStatus: "success"}, "success", SourceWrapper},
 		{"inferred failed corrected by scheduler running", "failed", SourceInferred, Observed{Scheduler: SchedRunning}, "running", SourceScheduler},
+		// The real shape of an inferred row: the wrapper file still says
+		// running. Without a fresh scheduler listing it stays failed.
+		{"inferred failed kept on stale wrapper running", "failed", SourceInferred, Observed{WrapperStatus: "running", Scheduler: SchedUnknown}, "failed", SourceInferred},
+		{"inferred failed kept on stale wrapper started", "failed", SourceInferred, Observed{WrapperStatus: "started"}, "failed", SourceInferred},
+		{"inferred failed kept when still gone", "failed", SourceInferred, Observed{WrapperStatus: "running", Scheduler: SchedGone}, "failed", SourceInferred},
+		{"inferred failed reopened when scheduler lists it running", "failed", SourceInferred, Observed{WrapperStatus: "running", Scheduler: SchedRunning}, "running", SourceWrapper},
+		{"inferred failed reopened when scheduler lists it active", "failed", SourceInferred, Observed{WrapperStatus: "running", Scheduler: SchedActive}, "running", SourceWrapper},
+		{"inferred failed corrected by scheduler accounting", "failed", SourceInferred, Observed{WrapperStatus: "running", Scheduler: SchedKilled}, "killed", SourceScheduler},
+		// A submit failure is different: the wrapper had not started, so its
+		// running file is new evidence.
+		{"submit failed corrected by wrapper running", "failed", SourceSubmit, Observed{WrapperStatus: "running"}, "running", SourceWrapper},
 
 		// Scheduler terminals are soft (a hard terminal may correct them), but
 		// same/lower-strength live evidence must not reopen them.

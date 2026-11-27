@@ -188,16 +188,27 @@ func (s *Scheduler) ResumeUnknown(taskID string) {
 // ReopenTask follows the DB when reconcile revived a provisional terminal:
 // the queue entry goes back to running and holds its slot again, so the
 // task's real verdict later passes the staleness gate instead of being
-// dropped (which left the DB live and the reconcile pass failing).
-func (s *Scheduler) ReopenTask(taskID string) {
+// dropped (which left the DB live and the reconcile pass failing). A
+// restart does not load terminal rows into the queue, so a task revived
+// after one is missing there: it is restored from t, or its slot would be
+// free and another task dispatched past max_inflight.
+func (s *Scheduler) ReopenTask(t *Task) {
 	s.finishMu.Lock()
 	defer s.finishMu.Unlock()
-	if task := s.queue.Reopen(taskID); task != nil {
-		if !task.MaxInflightExempt {
-			s.slots.Reserve(taskID)
-		}
-		s.logger.Info("task reopened: live evidence after a provisional terminal", "task", taskID)
+	task := s.queue.Reopen(t.ID)
+	if task == nil && s.queue.Get(t.ID) == nil {
+		t.Status = StatusRunning
+		t.FinishedAt = nil
+		s.queue.Restore(t)
+		task = t
 	}
+	if task == nil {
+		return
+	}
+	if !task.MaxInflightExempt {
+		s.slots.Reserve(task.ID)
+	}
+	s.logger.Info("task reopened: live evidence after a provisional terminal", "task", task.ID)
 }
 
 // settleKilled consumes a pending kill flag and drives the task to killed.

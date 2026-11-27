@@ -123,7 +123,7 @@ func TestSchedulerExemptTaskBypassesFullSlots(t *testing.T) {
 	}
 
 	s.FinishTask(reserved, StatusFailed, map[string]any{"status_source": "inferred"})
-	s.ReopenTask(reserved.ID)
+	s.ReopenTask(reserved)
 	if got := pool.FreeCount(); got != 0 {
 		t.Fatalf("reviving the reserved task changed free regular slots to %d", got)
 	}

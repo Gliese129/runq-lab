@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Fixed
+
+- A version runq guessed had failed (`inferred`: the scheduler stopped listing
+  it while its status file still said running) no longer flips back to running
+  on the next read that skips the scheduler probe. Only the scheduler listing
+  it again reopens it, so the guess now settles after 24 h instead of cycling
+  between failed and running.
+- A version reopened after the daemon restarted holds its submission slot
+  again, so another task is no longer dispatched past `max_inflight` while it
+  runs.
+- `runq wait`: a read that hangs is cut after 60s and retried, so a dead
+  connection ends in the unreachable error (exit 1) instead of a `timeout`
+  that shows the first read's "running"; when a version an `--until` names is
+  replaced mid-wait, it errors instead of reporting `finished`; `--max` is
+  wall-clock time. Foreground and background waits continue after an SSH
+  disconnect while the CLI process is alive. Ctrl-C and SIGTERM still cancel
+  the wait.
+
 ### Changed
 
 - Dashboard: a section is where its views and experiments meet. The

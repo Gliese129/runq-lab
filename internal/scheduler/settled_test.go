@@ -43,7 +43,7 @@ func TestReopenedTaskReachesItsVerdict(t *testing.T) {
 	if err := st.UpdateTaskStatus(ctx, "t1", "running", map[string]any{"status_source": "wrapper"}); err != nil {
 		t.Fatalf("a provisional terminal must revive: %v", err)
 	}
-	s.ReopenTask("t1")
+	s.ReopenTask(task)
 	if s.slots.FreeCount() != 0 {
 		t.Fatal("a reopened task must hold its slot again")
 	}
@@ -51,6 +51,39 @@ func TestReopenedTaskReachesItsVerdict(t *testing.T) {
 	s.FinishTask(task, StatusSuccess, map[string]any{"status_source": "wrapper"})
 	if row := taskRow(t, st, "t1"); row.Status != "success" || row.StatusSource != "wrapper" {
 		t.Fatalf("verdict after reopen = %s/%s, want success/wrapper", row.Status, row.StatusSource)
+	}
+	if s.slots.FreeCount() != 1 {
+		t.Fatal("the verdict must release the slot")
+	}
+}
+
+// After a restart the queue holds no terminal rows, so a task the
+// scheduler later lists alive again is missing there. Reopening must
+// restore it and take its slot, or a second task dispatches past
+// max_inflight while the first still runs.
+func TestReopenAfterRestartRestoresQueueAndSlot(t *testing.T) {
+	s, st := newStatusHarness(t)
+	ctx := context.Background()
+	seedJob(t, st, "j1", "test", 1)
+	seedTaskWithStatus(t, st, "j1", "t1", "pending")
+	if err := st.UpdateTaskStatus(ctx, "t1", "running", map[string]any{"status_source": "wrapper"}); err != nil {
+		t.Fatal(err)
+	}
+	// the restarted lane's queue is empty: t1 was failed/inferred at boot
+	if s.queue.Get("t1") != nil || s.slots.FreeCount() != 1 {
+		t.Fatal("harness: want t1 absent and the slot free")
+	}
+	task := &Task{ID: "t1", JobID: "j1", Status: StatusFailed}
+	s.ReopenTask(task)
+	if got := s.queue.Get("t1"); got == nil || got.Status != StatusRunning {
+		t.Fatalf("reopened task in queue = %+v, want running", got)
+	}
+	if s.slots.FreeCount() != 0 {
+		t.Fatal("a task reopened after restart must hold its slot")
+	}
+	s.FinishTask(task, StatusSuccess, map[string]any{"status_source": "wrapper"})
+	if row := taskRow(t, st, "t1"); row.Status != "success" {
+		t.Fatalf("verdict after reopen = %s, want success", row.Status)
 	}
 	if s.slots.FreeCount() != 1 {
 		t.Fatal("the verdict must release the slot")
