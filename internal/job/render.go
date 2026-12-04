@@ -65,8 +65,26 @@ func TruthyFlag(v any) bool { return utils.Truthy(FormatValue(v)) }
 // `style: flag` params render as bare switches (Flags). Submitting and
 // comparing commands (SameCommand) both render through them.
 type CommandRules struct {
+	// Exclude: external params (only the scheduler reads them); they stay
+	// out of the command and never make a cell.
 	Exclude map[string]bool
 	Flags   map[string]bool
+	// Infra: params that reach the command but only change how a cell runs
+	// (scope: infra); versions of one cell may differ in them. They do not
+	// change how a command renders.
+	Infra map[string]bool
+}
+
+// NotCell is every param that does not make a cell: external and infra.
+func (r CommandRules) NotCell() map[string]bool {
+	out := make(map[string]bool, len(r.Exclude)+len(r.Infra))
+	for k := range r.Exclude {
+		out[k] = true
+	}
+	for k := range r.Infra {
+		out[k] = true
+	}
+	return out
 }
 
 // SubmittedRules are the rules a submission's commands rendered under, from

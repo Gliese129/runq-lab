@@ -22,6 +22,21 @@
 
 ### Changed
 
+- Param scopes are `experiment` (the default; makes the cell), `infra` and
+  `external` in project.yaml. An infra param reaches the command but only
+  changes how a cell runs — parallelism, GPU count, memory fraction, output
+  directory — so a version may change it and keep its cell: running A1 on
+  another node with data parallel 2 is A1's next version, not a new cell.
+  `external` is the old `scheduler` (still read): only the submit template
+  sees it. The plan table, `runq show` and the version page list infra params
+  apart from the experiment's own.
+- A draft row that names an existing cell with other params now says to mark
+  the params `scope: infra` when they only change how it runs, instead of only
+  "give the row a new name". A new cell that matches an existing one except
+  for infra/external params is pointed out (`looks_like` in the append
+  summary), and cell names that repeat the experiment's name get a warning.
+- The runq skill asks agents to name experiments and cells in the
+  researcher's words, and to propose a name in the draft when none fits.
 - Drafts expire instead of being capped: an open draft is discarded a day
   after its last edit, however many a project has (no more "newest 5 per
   project"). `runq draft expire dr… 3d` (or `never`) keeps one longer, and the

@@ -2,6 +2,7 @@ package job
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 )
 
@@ -18,9 +19,13 @@ type PlanModel struct {
 	Fixed     [][2]string `json:"fixed"`
 	Scheduler [][2]string `json:"scheduler"`
 	// scheduler params whose value differs between cells (each row's in Sched)
-	SchedulerVaries []string  `json:"scheduler_varies,omitempty"`
-	BaselineIndex   int       `json:"baseline_index"`
-	Rows            []PlanRow `json:"rows"`
+	SchedulerVaries []string `json:"scheduler_varies,omitempty"`
+	// Infra names the params listed under Scheduler that are infra (they
+	// reach the code but only change how a cell runs); the rest are
+	// external. Set by MarkInfra.
+	Infra         []string  `json:"infra,omitempty"`
+	BaselineIndex int       `json:"baseline_index"`
+	Rows          []PlanRow `json:"rows"`
 }
 
 type PlanRow struct {
@@ -177,7 +182,7 @@ func RenderPlan(m PlanModel) string {
 	for _, block := range []struct {
 		label string
 		items [][2]string
-	}{{"fixed", m.Fixed}, {"scheduler", m.Scheduler}} {
+	}{{"fixed", m.Fixed}, {"infra", m.notCell(true)}, {"scheduler", m.notCell(false)}} {
 		if len(block.items) == 0 {
 			continue
 		}
@@ -190,7 +195,50 @@ func RenderPlan(m PlanModel) string {
 	return out.String()
 }
 
+// notCell is the Scheduler list's infra params (infra true) or the rest.
+func (m PlanModel) notCell(infra bool) [][2]string {
+	var out [][2]string
+	for _, kv := range m.Scheduler {
+		if contains(m.Infra, kv[0]) == infra {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+// MarkInfra names which of the plan's not-cell params are infra (BuildPlan
+// was given external and infra params together as its scheduler set).
+func (m *PlanModel) MarkInfra(infra map[string]bool) {
+	m.Infra = nil
+	for _, kv := range m.Scheduler {
+		if infra[kv[0]] {
+			m.Infra = append(m.Infra, kv[0])
+		}
+	}
+}
+
 // PlanTable renders rows as RenderPlan prints them.
 func PlanTable(rows []Row, baseline string, declared []string, scheduler map[string]bool) string {
 	return RenderPlan(BuildPlan(rows, baseline, declared, scheduler))
+}
+
+// CellNamesRepeat says, as one warning, when cell names repeat the
+// experiment's name ("AUX-tree comparison on A1" in "AUX-tree comparison"):
+// a cell is named by what tells it apart in the table ("A1"). "" when none
+// does, or the name is too short to tell (≤ 5 characters).
+func CellNamesRepeat(experiment string, rows []Row) string {
+	exp := strings.ToLower(strings.TrimSpace(experiment))
+	if len([]rune(exp)) <= 5 {
+		return ""
+	}
+	var hit []string
+	for _, r := range rows {
+		if strings.Contains(strings.ToLower(r.Run), exp) {
+			hit = append(hit, r.Run)
+		}
+	}
+	if len(hit) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d cell name(s) repeat the experiment name %q (e.g. %q): name a cell by what tells it apart in the researcher's table, in their words (\"original\", \"A1\")", len(hit), experiment, hit[0])
 }

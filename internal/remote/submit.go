@@ -283,6 +283,7 @@ func (b *Backend) Prepare(ctx context.Context, jobCfg job.JobConfig, proj *proje
 	jobCfg.Target = b.Cfg.Name
 	jobCfg.EffectiveConfig = plan.EffectiveConfig
 	jobCfg.SchedulerParams = append([]string{}, plan.SchedulerParams...)
+	jobCfg.InfraParams = append([]string(nil), plan.InfraParams...)
 	cfgJSON, err := json.Marshal(jobCfg)
 	if err != nil {
 		return "", nil, fmt.Errorf("marshal job config: %w", err)

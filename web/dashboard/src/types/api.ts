@@ -544,6 +544,8 @@ export interface PlanModel {
   scheduler: [string, string][]
   /** scheduler params whose value differs between cells (each row's in `sched`) */
   scheduler_varies?: string[]
+  /** which of the `scheduler` params are infra (reach the code, change only how a cell runs); the rest are external */
+  infra?: string[]
   baseline_index: number
   rows: { run: string; baseline: boolean; needs_code: string[]; cells: { text: string; same: boolean; missing: boolean }[]; sched?: Record<string, string> }[]
 }

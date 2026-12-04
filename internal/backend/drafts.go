@@ -168,10 +168,10 @@ func (m *MultiBackend) CreateDraft(ctx context.Context, req DraftRequest) (*Draf
 	if err != nil {
 		return nil, err
 	}
-	res.Preview, res.Warnings, res.Preflight = out.Preview, warns, out.Preflight.Results
 	if out.Append != nil {
 		res.Append = out.Append
 	}
+	res.Preview, res.Warnings, res.Preflight = out.Preview, append(warns, m.planWarnings(ctx, frozen, res.Append)...), out.Preflight.Results
 	return res, nil
 }
 
@@ -203,16 +203,19 @@ func (m *MultiBackend) planDraft(ctx context.Context, cfg job.JobConfig, target 
 	// The draft freezes the plan the preview built: its resolved target,
 	// and its rows named as that plan names them (scheduler params are not
 	// part of a cell's name).
-	var sched map[string]bool
+	var sched, infra map[string]bool
 	if out.Plan != nil {
-		sched = map[string]bool{}
+		sched, infra = map[string]bool{}, map[string]bool{}
 		for _, n := range out.Plan.SchedulerParams {
 			sched[n] = true
 		}
+		for _, n := range out.Plan.InfraParams {
+			infra[n] = true
+		}
 	} else {
-		sched = m.schedulerParams(ctx, cfg.Project, out.Target)
+		sched, infra = m.schedulerParams(ctx, cfg.Project, out.Target), m.infraParams(ctx, cfg.Project)
 	}
-	rows, err := job.PlanRows(&cfg, sched)
+	rows, err := job.PlanRows(&cfg, job.CommandRules{Exclude: sched, Infra: infra}.NotCell())
 	if err != nil {
 		return PreviewResult{}, job.JobConfig{}, err
 	}
@@ -271,7 +274,9 @@ func (m *MultiBackend) draftResult(ctx context.Context, d *store.DraftRow) (*Dra
 	if err != nil {
 		return nil, err
 	}
-	plan := job.BuildPlan(rows, cfg.Baseline, order, m.schedulerParams(ctx, d.Project, d.Target))
+	infra := m.infraParams(ctx, d.Project)
+	plan := job.BuildPlan(rows, cfg.Baseline, order, job.CommandRules{Exclude: m.schedulerParams(ctx, d.Project, d.Target), Infra: infra}.NotCell())
+	plan.MarkInfra(infra)
 	res := &DraftResult{Draft: view, Table: job.RenderPlan(plan), Plan: plan, Rows: rows, YAML: string(text)}
 	if len(rows) > 0 {
 		res.Baseline = rows[job.BaselineIndex(rows, cfg.Baseline)].Run
@@ -387,6 +392,7 @@ func (m *MultiBackend) draftYAML(ctx context.Context, d *store.DraftRow, cfg job
 		in.Rules.Flags = proj.FlagParams()
 	}
 	in.Rules.Exclude = m.schedulerParams(ctx, d.Project, d.Target)
+	in.Rules.Infra = m.infraParams(ctx, d.Project)
 	return job.ExportYAML(in)
 }
 
@@ -438,8 +444,34 @@ func (m *MultiBackend) EditDraft(ctx context.Context, ref, yamlText string) (*Dr
 	if err != nil {
 		return nil, err
 	}
-	res.Preview, res.Warnings, res.Preflight = out.Preview, warns, out.Preflight.Results
+	res.Preview, res.Warnings, res.Preflight = out.Preview, append(warns, m.planWarnings(ctx, frozen, res.Append)...), out.Preflight.Results
 	return res, nil
+}
+
+// planWarnings point out two slips in naming a plan's cells, each a hint
+// the agent sees while it reads the draft: cell names that repeat the
+// experiment's name (a cell is named by what tells it apart in the table),
+// and a new cell that is an existing one run another way (only infra or
+// external params differ — keeping that cell's name makes a new version).
+func (m *MultiBackend) planWarnings(ctx context.Context, cfg job.JobConfig, s *job.AppendSummary) []string {
+	var out []string
+	name := cfg.Name
+	if name == "" && cfg.Into != "" {
+		if j, err := m.store.ResolveJobRef(ctx, cfg.Into); err == nil {
+			name = j.Name
+		}
+	}
+	if w := job.CellNamesRepeat(name, rowsOrNil(&cfg)); w != "" {
+		out = append(out, w)
+	}
+	if s != nil {
+		for _, c := range s.Cells {
+			if c.LooksLike != "" {
+				out = append(out, fmt.Sprintf("new cell %q has the experiment params of %q; only infra/external params differ — to run %q another way, keep its name (a new version)", c.Run, c.LooksLike, c.LooksLike))
+			}
+		}
+	}
+	return out
 }
 
 // SubmitDraft freezes an open draft into a new job. Idempotent: submitting
@@ -611,7 +643,11 @@ func (m *MultiBackend) storedAppendSummary(ctx context.Context, cfg job.JobConfi
 	for name := range job.SubmittedSchedulerParams(batchConfigJSON(batches)) {
 		exclude[name] = true
 	}
-	rules := job.CommandRules{Exclude: exclude}
+	infra := m.infraParams(ctx, cfg.Project)
+	for name := range job.SubmittedInfraParams(batchConfigJSON(batches)) {
+		infra[name] = true
+	}
+	rules := job.CommandRules{Exclude: exclude, Infra: infra}
 	projectCmd := ""
 	if proj, err := m.registry.GetCached(ctx, cfg.Project); err == nil {
 		projectCmd, rules.Flags = proj.CmdTemplate, proj.FlagParams()
@@ -635,7 +671,7 @@ func (m *MultiBackend) schedulerParams(ctx context.Context, project string, targ
 	out := map[string]bool{}
 	if proj, err := m.registry.GetCached(ctx, project); err == nil {
 		for _, p := range proj.Params {
-			if p.Scope == "scheduler" {
+			if p.IsExternal() {
 				out[p.Name] = true
 			}
 		}
@@ -650,6 +686,15 @@ func (m *MultiBackend) schedulerParams(ctx context.Context, project string, targ
 		}
 	}
 	return out
+}
+
+// infraParams are the params the project declares scope: infra: they reach
+// the command but versions of a cell may differ in them.
+func (m *MultiBackend) infraParams(ctx context.Context, project string) map[string]bool {
+	if proj, err := m.registry.GetCached(ctx, project); err == nil {
+		return proj.InfraParams()
+	}
+	return map[string]bool{}
 }
 
 func batchConfigJSON(batches []store.JobBatch) []string {

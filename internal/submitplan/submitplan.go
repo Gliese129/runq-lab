@@ -65,6 +65,9 @@ type Plan struct {
 	// SchedulerParams are the params only the scheduler reads (scope:
 	// scheduler or used by submit_template): not part of a cell's identity.
 	SchedulerParams []string `json:"scheduler_params,omitempty"`
+	// InfraParams are the params declared scope: infra: they reach the
+	// command but are not part of a cell's identity either.
+	InfraParams []string `json:"infra_params,omitempty"`
 	// Append is set by an append preview (--into): what each row would do.
 	Append *job.AppendSummary `json:"append,omitempty"`
 
@@ -238,11 +241,13 @@ func Build(ctx context.Context, cfg job.JobConfig, proj *project.Config, d Deps)
 		schedParams[n] = true
 	}
 	for _, def := range proj.Params {
-		if def.Scope == "scheduler" {
+		if def.IsExternal() {
 			schedParams[def.Name] = true
 		}
 	}
-	rows, err := job.PlanRows(&cfg, schedParams)
+	infraParams := proj.InfraParams()
+	notCell := job.CommandRules{Exclude: schedParams, Infra: infraParams}.NotCell()
+	rows, err := job.PlanRows(&cfg, notCell)
 	if err != nil {
 		return Plan{}, fmt.Errorf("expand job: %w", err)
 	}
@@ -350,7 +355,7 @@ func Build(ctx context.Context, cfg job.JobConfig, proj *project.Config, d Deps)
 	// qsub/sbatch must never reject what runq generated. The job's display
 	// name is free text and never feeds the scheduler.
 	nameTmpl := proj.JobName
-	rules := job.CommandRules{Exclude: schedParams, Flags: proj.FlagParams()}
+	rules := job.CommandRules{Exclude: schedParams, Flags: proj.FlagParams(), Infra: infraParams}
 	unconsumed := map[string]bool{}
 	tasks := make([]PlannedTask, 0, len(taskParams))
 	for i, params := range taskParams {
@@ -420,9 +425,14 @@ func Build(ctx context.Context, cfg job.JobConfig, proj *project.Config, d Deps)
 		sched = append(sched, name)
 	}
 	sort.Strings(sched)
+	infra := make([]string, 0, len(infraParams))
+	for name := range infraParams {
+		infra = append(infra, name)
+	}
+	sort.Strings(infra)
 	return Plan{
 		Target: cfg.Target, TargetSource: cfg.TargetSource, CommandTemplate: proj.CmdTemplate,
-		EffectiveConfig: proj, UnconsumedParams: keys, SchedulerParams: sched,
+		EffectiveConfig: proj, UnconsumedParams: keys, SchedulerParams: sched, InfraParams: infra,
 		JobID:       jobID,
 		Project:     cfg.Project,
 		Description: cfg.Description,

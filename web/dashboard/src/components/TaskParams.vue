@@ -17,13 +17,21 @@
         </div>
       </div>
     </template>
-    <details v-if="rest.length || scheduler.length" class="rest" :open="!top.length">
+    <details v-if="rest.length || infra.length || scheduler.length" class="rest" :open="!top.length">
       <summary>{{ restSummary }}</summary>
       <div v-if="rest.length" class="cols font-mono">
         <div v-for="r in rest" :key="r.key" class="line">
           <span class="k">{{ r.key }}</span><span class="eq">=</span><span class="v" :title="whole(r.text)">{{ short(r.text) }}</span>
         </div>
       </div>
+      <template v-if="infra.length">
+        <div class="label" :title="t('plan.infra_hint')">{{ t('plan.infra') }}</div>
+        <div class="cols font-mono">
+          <div v-for="r in infra" :key="r.key" class="line">
+            <span class="k">{{ r.key }}</span><span class="eq">=</span><span class="v" :title="whole(r.text)">{{ short(r.text) }}</span>
+          </div>
+        </div>
+      </template>
       <template v-if="scheduler.length">
         <div class="label" :title="t('task.params_scheduler_hint')">{{ t('task.params_scheduler') }}</div>
         <div class="cols font-mono">
@@ -44,7 +52,7 @@ import { middleEllipsis } from '@/utils/middleEllipsis'
 
 const props = defineProps<{
   params: Record<string, unknown>
-  /** param → "script" | "scheduler" | "both" (the server's param_use); a
+  /** param → "script" | "infra" | "scheduler" | "both" (the server's param_use); a
    *  param it does not name is the script's */
   use?: Record<string, string>
   /** the baseline cell's params; absent when this version is the baseline's
@@ -75,10 +83,13 @@ const rows = computed(() => Object.entries(props.params ?? {}).map(([key, v]) =>
 const script = computed(() => rows.value.filter((r) => r.use === 'script'))
 const top = computed(() => script.value.filter((r) => r.differs))
 const rest = computed(() => script.value.filter((r) => !r.differs))
-const scheduler = computed(() => rows.value.filter((r) => r.use !== 'script'))
+// Infra params reach the code but change only how the cell ran.
+const infra = computed(() => rows.value.filter((r) => r.use === 'infra'))
+const scheduler = computed(() => rows.value.filter((r) => r.use === 'scheduler' || r.use === 'both'))
 
 const restSummary = computed(() => [
   rest.value.length ? t(props.baseline ? 'task.params_same' : 'task.params_rest', { n: rest.value.length }) : '',
+  infra.value.length ? t('plan.n_infra', { n: infra.value.length }) : '',
   scheduler.value.length ? t('plan.n_sched', { n: scheduler.value.length }) : '',
 ].filter(Boolean).join(' · '))
 </script>
