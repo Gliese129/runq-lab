@@ -52,10 +52,13 @@ type JobConfig struct {
 	// DraftID is set by the service when a draft is submitted (provenance).
 	DraftID string `yaml:"-" json:"draft_id,omitempty"`
 	// SchedulerParams are the params only the scheduler read when this was
-	// submitted (scope: scheduler, submit_template refs) — the submission's
+	// submitted (scope: external, submit_template refs) — the submission's
 	// own answer, kept when the project or target changes later. nil: not
 	// recorded (a submission before it was).
 	SchedulerParams []string `yaml:"-" json:"scheduler_params"`
+	// InfraParams are the params declared infra when this was submitted
+	// (they reach the code but do not make a cell). nil: not recorded.
+	InfraParams []string `yaml:"-" json:"infra_params,omitempty"`
 	// Draft and Rev head a draft's editable YAML: `runq draft edit` checks
 	// them; as input to `runq draft` they are ignored.
 	Draft string `yaml:"draft,omitempty" json:"-"`
@@ -176,18 +179,31 @@ func (c *JobConfig) UnmarshalYAML(n *yaml.Node) error {
 // given submission configs (JobConfig JSON) recorded; nil when none of them
 // recorded any (all submitted before runq kept them).
 func SubmittedSchedulerParams(configs []string) map[string]bool {
+	return submittedNames(configs, func(c submittedParams) []string { return c.SchedulerParams })
+}
+
+// SubmittedInfraParams is SubmittedSchedulerParams for the infra params
+// the submissions recorded.
+func SubmittedInfraParams(configs []string) map[string]bool {
+	return submittedNames(configs, func(c submittedParams) []string { return c.InfraParams })
+}
+
+type submittedParams struct {
+	SchedulerParams []string `json:"scheduler_params"`
+	InfraParams     []string `json:"infra_params"`
+}
+
+func submittedNames(configs []string, pick func(submittedParams) []string) map[string]bool {
 	var out map[string]bool
 	for _, raw := range configs {
-		var c struct {
-			SchedulerParams []string `json:"scheduler_params"`
-		}
-		if json.Unmarshal([]byte(raw), &c) != nil || c.SchedulerParams == nil {
+		var c submittedParams
+		if json.Unmarshal([]byte(raw), &c) != nil || pick(c) == nil {
 			continue
 		}
 		if out == nil {
 			out = map[string]bool{}
 		}
-		for _, name := range c.SchedulerParams {
+		for _, name := range pick(c) {
 			out[name] = true
 		}
 	}

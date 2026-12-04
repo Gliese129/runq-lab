@@ -146,14 +146,15 @@ project's source target (`targets:` + `<working_dir>/.rsync`, see
 
 ## Per-version scheduler knobs (walltime, queue)
 
-Declare them as catalog params with `scope: scheduler`, and reference them
+Declare them as catalog params with `scope: external` (older spelling
+`scheduler`), and reference them
 in `submit_template` as `{{param.*}}`:
 
 ```yaml
 # project.yaml
 params:
-  - { name: h_rt, type: str, scope: scheduler }
-  - { name: node_kind, type: str, scope: scheduler,
+  - { name: h_rt, type: str, scope: external }
+  - { name: node_kind, type: str, scope: external,
       choices: [node_q, node_h, node_f] }
 ```
 
@@ -171,7 +172,7 @@ sweep:
       h_rt: ["4:00:00", "2:00:00", "1:00:00"]
 ```
 
-`scope: scheduler` params are consumed by the submit command, never by
+`scope: external` params are consumed by the submit command, never by
 your training command, and never injected into `{{args}}`. With
 nonempty `choices`, a typo'd queue name fails at submit — not after four hours
 in queue. One experiment can carry per-benchmark time limits this way.

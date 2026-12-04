@@ -114,7 +114,7 @@ func (r TaskRow) MarshalJSON() ([]byte, error) { return json.Marshal(r.toMap()) 
 // which row is wrong.
 //
 // Rows names sweep rows from every param; a plan that knows its scheduler
-// params (scope: scheduler, or read by the target's submit template) names
+// params (scope: external or infra, or read by the target's submit template) names
 // them with PlanRows, which is what submit, preview and drafts use.
 func Rows(cfg *JobConfig) ([]Row, error) { return PlanRows(cfg, nil) }
 

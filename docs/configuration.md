@@ -31,7 +31,8 @@ environment:                    # injected into every task; in HPC mode also
 params:                         # optional submission constraints
   - {name: lr, type: float}
   - {name: optimizer, type: str, choices: [adam, sgd]}
-  - {name: h_rt, type: str, scope: scheduler}
+  - {name: h_rt, type: str, scope: external}  # only the scheduler reads it
+  - {name: server_dp, type: int, scope: infra}  # reaches the code; changes only how it runs
   - {name: debug_flag, type: bool, style: flag}
 
 defaults:
@@ -198,8 +199,15 @@ cells:
   The older spelling `tasks:` / `run:` still parses, with a warning.
 - Sweep rows get names too: what differs from the baseline row
   (`kl=0.1, seed=2`), and `base` for the baseline itself. Scheduler params
-  (`scope: scheduler`, or read by the target's `submit_template`) are left out
-  of the name, so sweep rows that differ only in them are a plan error.
+  (`scope: external`, or read by the target's `submit_template`) and infra
+  params (`scope: infra`) are left out of the name, so sweep rows that differ
+  only in them are a plan error.
+- A param's `scope` says what it is to a cell: `experiment` (the default) makes
+  the cell; `infra` reaches the command but only changes how the cell runs
+  (parallelism, GPUs, memory fraction, output directory), so versions of one
+  cell may differ in it; `external` is read only by the scheduler (walltime,
+  reservation, node kind) and stays out of the command. The older spelling
+  `scheduler` means `external`.
 - `runq export <ex…> [-o file]` writes an experiment back in this form —
   fixed_params from the baseline, each row only what differs, one row per cell
   from the version it shows. It is a snapshot: runq's ledger keeps the full

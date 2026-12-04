@@ -57,10 +57,14 @@ step goes `--into` that experiment:
 
 1. **The same cell again** (a fix, a retry, more time budget, a resume): keep its
    cell name and its params, `--into` the experiment. A failed or killed cell gets
-   a new version by default; `--rerun <cell>` runs a succeeded one again. Only
-   scheduler params (walltime, reservation id) and the command may change — mark
-   time-budget params such as `runtime_seconds` `scope: scheduler` in project.yaml
-   so recomputing them keeps the cell the same. Say why in the job file's `note:`
+   a new version by default; `--rerun <cell>` runs a succeeded one again. What
+   may change between versions is how the cell runs: params marked
+   `scope: infra` in project.yaml (parallelism, GPU count, memory fraction,
+   output directory, a time budget such as `runtime_seconds`), `scope: external`
+   ones only the scheduler reads (walltime, reservation id, node kind), and the
+   command. Running a cell on another node or with more GPUs is a new version of
+   that cell under its name; mark those params `scope: infra` once if the draft
+   asks. Say why in the job file's `note:`
    (`note: "OOM at step 3k: timeout 2h → 4h"`); it stays with the submission and
    shows next to the versions it made.
 2. **A new row of the same table** (another seed, a missing baseline, a second
@@ -111,8 +115,11 @@ How the code receives it is a choice; decide it per parameter:
 Give every referenced `{{x}}` a value in the experiment — otherwise submit reports
 `template references unknown parameter(s)`.
 
-For scheduler knobs, annotate `{ name: h_rt, scope: scheduler }` in the project and
-use `{{param.h_rt}}` in the target's `submit_template`; wrap a flag that only some experiments
+Give each param a scope in the project: `experiment` (the default) makes the
+cell; `infra` reaches your code but only changes how it runs
+(`{ name: server_dp, scope: infra }`); `external` is read only by the scheduler
+(`{ name: h_rt, scope: external }`, older spelling `scheduler`). Use
+`{{param.h_rt}}` in the target's `submit_template`; wrap a flag that only some experiments
 need in `[[...]]` (e.g. `[[-ar {{param.ar_id}}]]` for a reservation). `choices`, when present, are
 enforced. Keep each param in one sweep block. Target precedence: `-t` > `job.target` >
 `project.target`; queries cover every target unless you pass `-t`.
@@ -161,7 +168,10 @@ Each file you add is one more thing the researcher reads or cleans up later. Goo
 - Prefer editing or parametrizing an existing experiment or script (`fixed_params` plus a
   flag, or `ctx.params` for a one-off test) over copying it into a `-v2` / `-fixed` variant; git keeps the history.
 - Write an experiment as named cells: `cells:` with one `{cell: R1 lr, lr: 2e-6}`
-  per row, each listing only what differs from `fixed_params`; mark the baseline
+  per row, named as the researcher labels that row (reuse their words, the
+  experiment's existing cells and the project's sections and tags; their own
+  codes such as `A1` are theirs to use) and without repeating the experiment's
+  name, each listing only what differs from `fixed_params`; mark the baseline
   with `baseline:` when it is not the first row, and flag rows that need a code
   change with `needs_code: [param]`. The cell names then label `runq ps <ex…>`, W&B
   and the researcher's table, and they are how later drafts find the cell again.

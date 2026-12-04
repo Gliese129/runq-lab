@@ -12,8 +12,8 @@
             <th v-for="(c, j) in model.columns" :key="c" class="mono">
               {{ c }}<span v-if="prefixes[j]" class="prefix" :title="prefixes[j]">{{ t('plan.prefix_under', { p: middleEllipsis(prefixes[j], 28) }) }}</span>
             </th>
-            <th v-for="k in schedCols" :key="'s:' + k" class="mono sched-col" :title="t('plan.scheduler_hint')">
-              {{ k }} <span class="sched-tag">{{ t('plan.scheduler_tag') }}</span>
+            <th v-for="k in schedCols" :key="'s:' + k" class="mono sched-col" :title="isInfra(k) ? t('plan.infra_hint') : t('plan.scheduler_hint')">
+              {{ k }} <span class="sched-tag">{{ isInfra(k) ? t('plan.infra_tag') : t('plan.scheduler_tag') }}</span>
             </th>
             <th v-if="hasNotes">{{ t('plan.note') }}</th>
           </tr>
@@ -38,13 +38,17 @@
     </div>
     <!-- How every cell runs: the command, what no cell changes, what only
          the scheduler reads (one that differs per cell is a column above). -->
-    <dl v-if="command || model.fixed.length || schedFixed.length" class="setup">
+    <dl v-if="command || model.fixed.length || schedFixed.length || infraFixed.length" class="setup">
       <template v-if="command">
         <dt>{{ t('plan.command') }}</dt><dd class="mono" :title="command">{{ command }}</dd>
       </template>
       <template v-if="model.fixed.length">
         <dt>{{ t('plan.fixed') }}</dt>
         <dd class="items"><span v-for="[k, v] in model.fixed" :key="k" class="mono item" :title="`${k} = ${v}`">{{ k }} = {{ middleEllipsis(v, 44) }}</span></dd>
+      </template>
+      <template v-if="infraFixed.length">
+        <dt :title="t('plan.infra_hint')">{{ t('plan.infra') }}</dt>
+        <dd class="items"><span v-for="[k, v] in infraFixed" :key="k" class="mono item" :title="`${k} = ${v}`">{{ k }} = {{ middleEllipsis(v, 44) }}</span></dd>
       </template>
       <template v-if="schedFixed.length">
         <dt :title="t('plan.scheduler_hint')">{{ t('plan.scheduler') }}</dt>
@@ -80,7 +84,11 @@ const hasNotes = computed(() => model.value.rows.some((r) => r.needs_code.length
 // A scheduler param that differs between cells is a column of its own;
 // the others are listed with the setup.
 const schedCols = computed(() => model.value.scheduler_varies ?? [])
-const schedFixed = computed(() => model.value.scheduler.filter(([k]) => !schedCols.value.includes(k)))
+// Params that do not make a cell: infra (reaches the code, changes only how
+// it runs) and external (only the scheduler reads it), listed apart.
+const isInfra = (k: string) => !!model.value.infra?.includes(k)
+const schedFixed = computed(() => model.value.scheduler.filter(([k]) => !schedCols.value.includes(k) && !isInfra(k)))
+const infraFixed = computed(() => model.value.scheduler.filter(([k]) => !schedCols.value.includes(k) && isInfra(k)))
 // A column of paths that share a long directory says it once, in the
 // header; the cells keep only what differs (full path on hover).
 const prefixes = computed(() => sharedPrefixes(model.value))

@@ -180,7 +180,7 @@ func (m *MultiBackend) paramUse(ctx context.Context, row store.TaskRow, params m
 		seq = 1
 	}
 	var command string
-	var sched map[string]bool
+	var sched, infra map[string]bool
 	for _, b := range batches {
 		if b.Seq != seq {
 			continue
@@ -188,6 +188,10 @@ func (m *MultiBackend) paramUse(ctx context.Context, row store.TaskRow, params m
 		snap := submissionSnaps([]store.JobBatch{b}, job.CommandRules{})[b.Seq]
 		command = snap.command
 		sched = job.SubmittedSchedulerParams([]string{b.ConfigJSON})
+		infra = job.SubmittedInfraParams([]string{b.ConfigJSON})
+	}
+	if infra == nil {
+		infra = m.infraParams(ctx, row.ProjectName)
 	}
 	if sched == nil {
 		target := row.Target
@@ -204,6 +208,8 @@ func (m *MultiBackend) paramUse(ctx context.Context, row store.TaskRow, params m
 			out[k] = "both"
 		case sched[k]:
 			out[k] = "scheduler"
+		case infra[k]:
+			out[k] = "infra"
 		default:
 			out[k] = "script"
 		}

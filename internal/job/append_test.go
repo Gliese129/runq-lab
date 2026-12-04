@@ -107,3 +107,53 @@ func TestExportKeepsTags(t *testing.T) {
 		t.Fatalf("tags after round trip = %v", cfg.Tags)
 	}
 }
+
+// Infra params (parallelism, GPUs, output directory) change how a cell
+// runs: a version may differ in them, and a new cell that differs from an
+// existing one only there is flagged as that cell run another way.
+func TestClassifyCellsInfra(t *testing.T) {
+	existing := []ExistingCell{
+		{Name: "A1", TaskID: "t1", Status: "failed", Params: TaskParams{"model": "a1", "server_dp": 1, "h_rt": "1:00"}, Command: "python t.py"},
+	}
+	rules := CommandRules{Exclude: map[string]bool{"h_rt": true}, Infra: map[string]bool{"server_dp": true}}
+	rows := []Row{
+		{Run: "A1", Params: TaskParams{"model": "a1", "server_dp": 2, "h_rt": "4:00"}},
+		{Run: "A1 on node_h dp2", Params: TaskParams{"model": "a1", "server_dp": 2}},
+		{Run: "A1 eval", Params: TaskParams{"model": "a1", "server_dp": 2}, Command: "python eval.py"},
+	}
+	got, err := ClassifyCells(rows, existing, rules, nil, "python t.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[0].Class != CellNewVersion {
+		t.Errorf("A1 with another server_dp: %s, want a new version", got[0].Class)
+	}
+	if got[1].Class != CellNew || got[1].LooksLike != "A1" {
+		t.Errorf("look-alike new cell: %+v", got[1])
+	}
+	if got[2].LooksLike != "" {
+		t.Errorf("another command is another cell, not a look-alike: %+v", got[2])
+	}
+	if r := SummarizeCells("ex1", 2, got).Report(); !strings.Contains(r, `keep its name "A1"`) {
+		t.Errorf("report does not point at the cell:\n%s", r)
+	}
+
+	// Without the infra scope, the same row is refused — and told how to fix it.
+	_, err = ClassifyCells(rows[:1], existing, CommandRules{Exclude: rules.Exclude}, nil, "python t.py")
+	if err == nil || !strings.Contains(err.Error(), "scope: infra") {
+		t.Fatalf("err = %v, want a pointer to scope: infra", err)
+	}
+}
+
+func TestCellNamesRepeat(t *testing.T) {
+	rows := []Row{{Run: "AUX-tree offline comparison on the original model"}, {Run: "AUX-tree offline comparison on A1"}}
+	if w := CellNamesRepeat("AUX-tree offline comparison", rows); !strings.Contains(w, "2 cell name(s)") {
+		t.Errorf("warning = %q", w)
+	}
+	if w := CellNamesRepeat("AUX-tree offline comparison", []Row{{Run: "original"}, {Run: "A1"}}); w != "" {
+		t.Errorf("short names flagged: %q", w)
+	}
+	if w := CellNamesRepeat("A1", []Row{{Run: "A1 lr"}}); w != "" {
+		t.Errorf("a short experiment name says nothing: %q", w)
+	}
+}

@@ -522,8 +522,17 @@ func (m *MultiBackend) commandRules(ctx context.Context, project string, batches
 	if rules.Exclude == nil {
 		rules.Exclude = m.schedulerParams(ctx, project, targets...)
 	}
+	// Infra: what the submissions recorded plus what the project declares
+	// now — versions of a cell may differ in either.
+	rules.Infra = job.SubmittedInfraParams(batchConfigJSON(batches))
+	if rules.Infra == nil {
+		rules.Infra = map[string]bool{}
+	}
 	if proj, err := m.registry.GetCached(ctx, project); err == nil {
 		rules.Flags = proj.FlagParams()
+		for name := range proj.InfraParams() {
+			rules.Infra[name] = true
+		}
 	}
 	return rules
 }
@@ -953,9 +962,10 @@ func (m *MultiBackend) jobRules(ctx context.Context, j store.JobRow, tasks []sto
 	return m.commandRules(ctx, j.ProjectName, batches, targets...)
 }
 
-// JobSchedulerParams names the params of a job that only the scheduler
-// reads (walltime, reservation …): they say how a cell was queued, not
-// what it is, so they are not part of what the experiment compares.
+// JobSchedulerParams names the params of a job that do not make a cell —
+// external ones only the scheduler reads (walltime, reservation …) and infra
+// ones that change only how it runs: they say how a cell ran, not what it
+// is, so they are not part of what the experiment compares.
 func (m *MultiBackend) JobSchedulerParams(ctx context.Context, jobID string) (map[string]bool, error) {
 	m.routingMu.RLock()
 	defer m.routingMu.RUnlock()
@@ -968,7 +978,7 @@ func (m *MultiBackend) JobSchedulerParams(ctx context.Context, jobID string) (ma
 		return nil, err
 	}
 	batches, _ := m.store.ListJobBatches(ctx, j.ID)
-	return m.jobRules(ctx, *j, tasks, batches).Exclude, nil
+	return m.jobRules(ctx, *j, tasks, batches).NotCell(), nil
 }
 
 func (m *MultiBackend) GetJob(ctx context.Context, jobID string) (*JobDetail, error) {
@@ -1003,7 +1013,8 @@ func (m *MultiBackend) GetJob(ctx context.Context, jobID string) (*JobDetail, er
 	}
 	sort.Strings(detail.SchedulerParams)
 	fillLegacyRunNames(j.ConfigJSON, detail.Tasks)
-	plan := m.jobPlan(ctx, *j, detail.Tasks, schedParams)
+	plan := m.jobPlan(ctx, *j, detail.Tasks, rules.NotCell())
+	plan.MarkInfra(rules.Infra)
 	detail.Plan = &plan
 	attachObservations(ctx, m.store, detail.Tasks)
 	if batches, err := m.store.ListJobBatches(ctx, jobID); err == nil {

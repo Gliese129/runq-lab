@@ -482,3 +482,21 @@ func TestDraftCellNamesSkipSchedulerParams(t *testing.T) {
 		t.Fatalf("one cell planned twice must be a plan error, got %v", err)
 	}
 }
+
+// A draft whose cell names repeat the experiment name says so while the
+// agent reads it.
+func TestDraftWarnsCellNamesRepeatExperiment(t *testing.T) {
+	m, _, _ := newDraftBackend(t)
+	yamlText := "project: kl\nname: kl sweep\nfixed_params: { lr: 0.000001 }\ncells:\n  - {cell: kl sweep base, kl: 0.0}\n  - {cell: kl sweep strong, kl: 0.1}\n"
+	res, err := m.CreateDraft(context.Background(), DraftRequest{JobYAML: yamlText})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, w := range res.Warnings {
+		found = found || strings.Contains(w, `repeat the experiment name "kl sweep"`)
+	}
+	if !found {
+		t.Fatalf("warnings = %v", res.Warnings)
+	}
+}

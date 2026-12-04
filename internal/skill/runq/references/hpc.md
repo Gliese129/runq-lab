@@ -53,16 +53,19 @@ runq target show [tsubame]       # current definition (alias: target ls)
 ## Templates
 
 Placeholders: `{{name}}`, `{{task_dir}}`, `{{run_sh}}`, `{{ext_id}}`,
-`{{param.<x>}}` (scheduler-scope params). `runq target check` lists issues.
+`{{param.<x>}}` (external-scope params). `runq target check` lists issues.
 
-Per-version scheduler knobs are params with `scope: scheduler`, consumed only by
-`submit_template` and never passed to your command:
+Per-version scheduler knobs are params with `scope: external` (older spelling
+`scheduler`), consumed only by `submit_template` and never passed to your
+command. Params your command reads that only change how it runs (data
+parallelism, GPU count) are `scope: infra`:
 
 ```yaml
 # project.yaml
 params:
-  - { name: h_rt, type: str, scope: scheduler }
-  - { name: node_kind, type: str, scope: scheduler, choices: [node_q, node_h, node_f] }
+  - { name: h_rt, type: str, scope: external }
+  - { name: node_kind, type: str, scope: external, choices: [node_q, node_h, node_f] }
+  - { name: server_dp, type: int, scope: infra }
 ```
 ```yaml
 # job.yaml — every param referenced outside [[...]] needs a value here (defaults are not injected)

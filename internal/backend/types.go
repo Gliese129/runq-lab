@@ -142,6 +142,7 @@ type TaskView struct {
 	Changes []VersionChange `json:"changes,omitempty"`
 	// ParamUse says where each param went in this version's submission
 	// (task detail only): "script" (its command, {{args}} or ctx.params),
+	// "infra" (its command, but declared to change only how it runs),
 	// "scheduler" (only the submit template reads it), or "both".
 	ParamUse map[string]string `json:"param_use,omitempty"`
 	// LastOutputAt is when the task's log last grew (unix seconds), as

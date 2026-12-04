@@ -144,7 +144,15 @@ func classifyAppend(plan *submitplan.Plan, t *appendTarget, rerun []string) (job
 	for i, task := range plan.Tasks {
 		rows[i] = job.Row{Run: task.RunName, Params: task.Params}
 	}
-	rules := job.CommandRules{Exclude: exclude}
+	// Infra now, or when an existing version ran: versions may differ in it.
+	infra := map[string]bool{}
+	for _, name := range plan.InfraParams {
+		infra[name] = true
+	}
+	for name := range job.SubmittedInfraParams(batchConfigs(t.batches)) {
+		infra[name] = true
+	}
+	rules := job.CommandRules{Exclude: exclude, Infra: infra}
 	if plan.EffectiveConfig != nil {
 		rules.Flags = plan.EffectiveConfig.FlagParams()
 	}

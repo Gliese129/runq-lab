@@ -82,7 +82,10 @@ See `references/migration.md`.
 - **section** = a part of the researcher's report; **target** = where versions run.
 
 Plan the table first — e.g. [A1, base] × [Hard, Mid bench] — and make every
-combination a cell of one experiment. Afterwards: the same cell again (a fix, a
+combination a cell of one experiment. Name experiments and cells in the
+researcher's words: a cell is called what they would write on that row of
+their table (`original`, `A1`); when nothing they said fits, propose a name in
+the draft and let them confirm it when they review it. Afterwards: the same cell again (a fix, a
 retry, a resume) or a new row goes `--into` that experiment with a `note:` saying
 why; a different question is a new experiment. Draft, read the plan, then submit.
 Details, parameters (flag vs `ctx.params`) and repository habits:

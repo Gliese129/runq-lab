@@ -3,7 +3,7 @@
 # The pattern this pair of files demonstrates is the one people (and AI
 # agents) most often get wrong when migrating a legacy qsub loop:
 #
-#   * per-benchmark walltime  → a `scope: scheduler` param, zip-paired with
+#   * per-benchmark walltime  → a `scope: external` param, zip-paired with
 #     the benchmark in job.yaml — NOT hardcoded in a wrapper script, NOT
 #     three separate submissions
 #   * secrets (HF_TOKEN)      → working_dir/.env — NOT in this file
@@ -38,9 +38,9 @@ params:
   - { name: num_shots, type: int}
   # Scheduler knobs: consumed by submit_template as {{param.h_rt}} /
   # {{param.node_kind}}; exempt from the command, never in {{args}}.
-  - { name: group, type: str, scope: scheduler }
-  - { name: h_rt, type: str, scope: scheduler }
-  - { name: node_kind, type: str, scope: scheduler,
+  - { name: group, type: str, scope: external }
+  - { name: h_rt, type: str, scope: external }
+  - { name: node_kind, type: str, scope: external,
       choices: [node_q, node_h, node_f] }
 
 defaults:

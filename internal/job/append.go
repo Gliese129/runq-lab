@@ -43,6 +43,10 @@ type CellClass struct {
 	// CommandChanged: this version runs another command than the cell's
 	// selected one (allowed, shown next to the cell).
 	CommandChanged bool `json:"command_changed,omitempty"`
+	// LooksLike: a new cell whose experiment params are those of this
+	// existing cell — only infra or external params differ, so it is most
+	// likely that cell run another way (a new version under its name).
+	LooksLike string `json:"looks_like,omitempty"`
 }
 
 // AppendSummary is what an append would do (preview) or did (submit).
@@ -106,7 +110,7 @@ func sameRules(a, b CommandRules) bool {
 	return maps.Equal(a.Exclude, b.Exclude) && maps.Equal(a.Flags, b.Flags)
 }
 
-// paramDiff lists the params (scheduler-only ones left out) whose values
+// paramDiff lists the params (those in exclude left out) whose values
 // differ between a planned row and the cell it names.
 func paramDiff(row, cell TaskParams, exclude map[string]bool) []string {
 	keys := map[string]bool{}
@@ -158,13 +162,17 @@ func ClassifyCells(rows []Row, existing []ExistingCell, rules CommandRules, reru
 		}
 		again[name] = true
 	}
+	notCell := rules.NotCell()
 	out := make([]CellClass, len(rows))
 	for i, r := range rows {
 		c := CellClass{Run: r.Run, Class: CellNew}
 		e, ok := byName[r.Run]
+		if !ok {
+			c.LooksLike = sameCellAs(r, existing, rules, command)
+		}
 		if ok {
-			if diff := paramDiff(r.Params, e.Params, rules.Exclude); len(diff) > 0 {
-				problems = append(problems, fmt.Sprintf("row %q names an existing cell with other params: %s — give the row a new name, or keep the cell's params", r.Run, strings.Join(diff, ", ")))
+			if diff := paramDiff(r.Params, e.Params, notCell); len(diff) > 0 {
+				problems = append(problems, fmt.Sprintf("row %q names an existing cell with other params: %s — if these only change how the cell runs (parallelism, GPUs, memory, output directory), mark them `scope: infra` in project.yaml and keep the name; if they change what the cell is, it is a new cell: give the row a new name", r.Run, strings.Join(diff, ", ")))
 			}
 			c.TaskID, c.Status = e.TaskID, e.Status
 			switch {
@@ -187,6 +195,27 @@ func ClassifyCells(rows []Row, existing []ExistingCell, rules CommandRules, reru
 		return nil, errors.New(strings.Join(problems, "\n"))
 	}
 	return out, nil
+}
+
+// sameCellAs names the existing cell whose experiment params and command
+// equal the row's (external and infra params left out), or "" when none
+// does: cells that differ only in their command (another eval script) are
+// different cells.
+func sameCellAs(r Row, existing []ExistingCell, rules CommandRules, command string) string {
+	notCell := rules.NotCell()
+	if r.Command != "" {
+		command = r.Command
+	}
+	for _, e := range existing {
+		if len(paramDiff(r.Params, e.Params, notCell)) > 0 {
+			continue
+		}
+		if command != "" && e.Command != "" && !SameCommandUnder(command, rules, e.Command, deref(e.Rules, rules), r.Params) {
+			continue
+		}
+		return e.Name
+	}
+	return ""
 }
 
 // SummarizeCells counts the verdicts.
@@ -225,6 +254,10 @@ func (s AppendSummary) Report() string {
 			note = " (command differs from the selected version)"
 		}
 		switch c.Class {
+		case CellNew:
+			if c.LooksLike != "" {
+				out += fmt.Sprintf("  new cell %q has the experiment params of %q (only infra/external params differ): to run that cell another way, keep its name %q\n", c.Run, c.LooksLike, c.LooksLike)
+			}
 		case CellSkipped:
 			out += fmt.Sprintf("  skip %q: version %s is %s\n", c.Run, c.TaskID, c.Status)
 		case CellNewVersion:

@@ -180,6 +180,63 @@ type ParamDef struct {
 	Style   string   `yaml:"style,omitempty" json:"style,omitempty"`
 }
 
+// Param scopes say what a param is to a cell:
+//   - experiment (the default, also ""): it makes the cell — two values are
+//     two cells.
+//   - infra: it reaches the code but only changes how a cell runs
+//     (parallelism, GPU count, memory fraction, output directory); versions
+//     of one cell may differ in it, and it never names a cell.
+//   - external: only the scheduler reads it (walltime, reservation, node
+//     kind); it stays out of the command and never names a cell. The older
+//     spelling "scheduler" means external.
+const (
+	ScopeExperiment = "experiment"
+	ScopeInfra      = "infra"
+	ScopeExternal   = "external"
+	scopeScheduler  = "scheduler" // older spelling of external
+)
+
+// IsExternal: only the scheduler reads it.
+func (d ParamDef) IsExternal() bool { return d.Scope == ScopeExternal || d.Scope == scopeScheduler }
+
+// IsInfra: it reaches the code but does not make the cell.
+func (d ParamDef) IsInfra() bool { return d.Scope == ScopeInfra }
+
+// ExternalParams names the params declared external (or scheduler).
+func (c *Config) ExternalParams() map[string]bool {
+	return c.paramsWhere(ParamDef.IsExternal)
+}
+
+// InfraParams names the params declared infra.
+func (c *Config) InfraParams() map[string]bool {
+	return c.paramsWhere(ParamDef.IsInfra)
+}
+
+func (c *Config) paramsWhere(keep func(ParamDef) bool) map[string]bool {
+	out := map[string]bool{}
+	if c == nil {
+		return out
+	}
+	for _, def := range c.Params {
+		if keep(def) {
+			out[def.Name] = true
+		}
+	}
+	return out
+}
+
+// checkScopes refuses a scope runq does not know, naming the three it does.
+func (c *Config) checkScopes() error {
+	for _, def := range c.Params {
+		switch def.Scope {
+		case "", ScopeExperiment, ScopeInfra, ScopeExternal, scopeScheduler:
+		default:
+			return fmt.Errorf("param %q: scope %q is not one of experiment (makes the cell; the default), infra (reaches the code, changes only how it runs) or external (only the scheduler reads it)", def.Name, def.Scope)
+		}
+	}
+	return nil
+}
+
 // FlagParams names the params declared `style: flag` (store_true switches):
 // a submission renders a truthy one as a bare `--name` and omits a falsy one.
 func (c *Config) FlagParams() map[string]bool {
@@ -216,6 +273,9 @@ func (c *Config) UnmarshalYAML(n *yaml.Node) error {
 		return fmt.Errorf("use only command, not both command and command_template")
 	}
 	if err := n.Decode((*plain)(c)); err != nil {
+		return err
+	}
+	if err := c.checkScopes(); err != nil {
 		return err
 	}
 	if legacy != nil {

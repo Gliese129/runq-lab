@@ -501,7 +501,8 @@ const paramsSummary = computed(() => {
   return [
     p.columns.length ? t('cells.n_vary', { n: p.columns.length }) : '',
     p.fixed.length ? t('plan.n_same', { n: p.fixed.length }) : '',
-    p.scheduler.length ? t('plan.n_sched', { n: p.scheduler.length }) : '',
+    p.infra?.length ? t('plan.n_infra', { n: p.infra.length }) : '',
+    p.scheduler.length - (p.infra?.length ?? 0) > 0 ? t('plan.n_sched', { n: p.scheduler.length - (p.infra?.length ?? 0) }) : '',
   ].filter(Boolean).join(' · ')
 })
 const timelineSummary = computed(() => {
