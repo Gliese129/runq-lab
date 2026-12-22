@@ -74,5 +74,5 @@
   "acceptAfterSessions": 3,
   "language": "中文",
   "strictness": "balanced",
-  "requires": "0.2.0"
+  "requires": "0.5.0"
 }

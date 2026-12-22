@@ -61,3 +61,6 @@ progress/
 # Local design notes, verification evidence, migrations, and audit exports
 /artifacts/
 .project/run/
+.project/tasks/
+STATUS.md
+.project/events.jsonl

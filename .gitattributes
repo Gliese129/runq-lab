@@ -1,1 +1,6 @@
 .project/events.jsonl merge=union
+.project/events.jsonl linguist-generated=true
+.project/layout.json linguist-generated=true
+.project/compiled.json linguist-generated=true
+.project/layout.json linguist-generated=true merge=slotledger
+.project/compiled.json linguist-generated=true merge=slotledger
