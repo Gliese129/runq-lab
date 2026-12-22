@@ -78,21 +78,6 @@ func TestProjectResolveErrorsListCandidates(t *testing.T) {
 	}
 }
 
-func TestMigrateBackfillsProjectIDs(t *testing.T) {
-	_, st := newIDRegistry(t)
-	db := st.DB()
-	if _, err := db.Exec(`INSERT INTO projects (name, config_json) VALUES ('old', '{}')`); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.Migrate(); err != nil {
-		t.Fatal(err)
-	}
-	var id string
-	if err := db.QueryRow(`SELECT id FROM projects WHERE name = 'old'`).Scan(&id); err != nil || !idShapedName.MatchString(id) {
-		t.Fatalf("pre-rc6 project should get an id on migrate, got %q %v", id, err)
-	}
-}
-
 func TestNormalizeLegacyProjectKeys(t *testing.T) {
 	on, dot, other := true, ".env", "secrets.env"
 	c := Config{EnvFile: &dot, Preflight: &PreflightConfig{Wandb: &on}}

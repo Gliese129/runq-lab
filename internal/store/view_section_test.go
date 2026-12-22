@@ -17,9 +17,9 @@ func TestViewSection(t *testing.T) {
 		t.Fatal(err)
 	}
 	abl, _ := s.ResolveSection(ctx, "kl", "ablation")
-	addJob(t, s, "exa", "a", abl)
-	addJob(t, s, "exb", "b", abl)
-	addJob(t, s, "exbase", "baseline", "")
+	addTable(t, s, "exa", "a", abl)
+	addTable(t, s, "exb", "b", abl)
+	addTable(t, s, "exbase", "baseline", "")
 
 	spec := views.Spec{Name: "suite", Project: "kl", Section: "eval"} // spec.Section = result group, not the filing
 	if err := s.SaveView(ctx, SavedView{Spec: spec}); err != nil {
@@ -50,7 +50,7 @@ func TestViewSection(t *testing.T) {
 	if got := strings.Join(ids(spec, nil), ","); got != "exa,exb" {
 		t.Fatalf("default = the section's experiments, got %s", got)
 	}
-	addJob(t, s, "exc", "c", abl)
+	addTable(t, s, "exc", "c", abl)
 	if got := strings.Join(ids(spec, nil), ","); got != "exa,exb,exc" {
 		t.Fatalf("a new experiment in the section must join, got %s", got)
 	}
@@ -69,5 +69,18 @@ func TestViewSection(t *testing.T) {
 	v, _ = s.GetView(ctx, "kl", "suite")
 	if v.InSection != "" {
 		t.Fatalf("removing the section makes the view project-level, got %q", v.InSection)
+	}
+}
+
+var tableSeq int64
+
+// addTable makes a table (in a flow of its own) filed under section.
+func addTable(t *testing.T, s *Store, id, name, section string) {
+	t.Helper()
+	tableSeq++
+	addFlow(t, s, "fl-"+id, name, section, false)
+	if _, err := s.DB().Exec(`INSERT INTO experiments (id, flow_id, project_name, name, created_at) VALUES (?, ?, 'kl', ?, ?)`,
+		id, "fl-"+id, name, tableSeq); err != nil {
+		t.Fatal(err)
 	}
 }

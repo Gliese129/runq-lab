@@ -38,7 +38,7 @@ func newUsageMeasurer() *usageMeasurer {
 
 // jobDirs are the distinct directories holding a job's task directories
 // (normally exactly one: <data_path>/<pj…>/<jb…>).
-func jobDirs(tasks []store.TaskRow) (dirs []string, taskCount int) {
+func jobDirs(tasks []store.Run) (dirs []string, taskCount int) {
 	seen := map[string]bool{}
 	for _, tk := range tasks {
 		if tk.TaskDir == "" {
@@ -56,7 +56,7 @@ func jobDirs(tasks []store.TaskRow) (dirs []string, taskCount int) {
 // measureJobLater starts measuring a terminal job's directory unless it is
 // measured already, a measurement is running, or it failed recently.
 // No-op on backends built without a measurer (tests' literal Backends).
-func (b *Backend) measureJobLater(ctx context.Context, jobID string, tasks []store.TaskRow) {
+func (b *Backend) measureJobLater(ctx context.Context, jobID string, tasks []store.Run) {
 	m := b.usage
 	if m == nil || b.Store == nil {
 		return
@@ -78,7 +78,7 @@ func (b *Backend) measureJobLater(ctx context.Context, jobID string, tasks []sto
 		}
 		m.mu.Unlock()
 	}
-	if u, err := b.Store.GetJobUsage(ctx, jobID); err == nil && u != nil {
+	if u, err := b.Store.GetFlowRunUsage(ctx, jobID); err == nil && u != nil {
 		release(true)
 		return
 	}
@@ -94,7 +94,7 @@ func (b *Backend) measureJobLater(ctx context.Context, jobID string, tasks []sto
 		defer cancel()
 		u, found, err := measureDirs(mctx, rfs.WithContext(b.FS, mctx), dirs)
 		if err == nil && found {
-			err = b.Store.UpsertJobUsage(mctx, store.JobUsage{JobID: jobID, Bytes: u.Bytes, Files: u.Files, TaskCount: n, MeasuredAt: time.Now()})
+			err = b.Store.UpsertFlowRunUsage(mctx, store.FlowRunUsage{FlowRunID: jobID, Bytes: u.Bytes, Files: u.Files, RunCount: n, MeasuredAt: time.Now()})
 		}
 		if err != nil {
 			slog.Debug("measure job usage", "job", jobID, "error", err)
@@ -123,7 +123,7 @@ const diskFullDetailTimeout = 20 * time.Second
 
 // diskFullDetail is the failure reason for a task whose log tail says the
 // disk was full, "" otherwise (or when the check itself fails).
-func (b *Backend) diskFullDetail(ctx context.Context, tk store.TaskRow) string {
+func (b *Backend) diskFullDetail(ctx context.Context, tk store.Run) string {
 	if tk.LogPath == "" || b.FS == nil {
 		return ""
 	}
@@ -157,22 +157,22 @@ func (b *Backend) diskWarnings(ctx context.Context, proj *project.Config, dataRo
 	if err != nil {
 		return nil
 	}
-	var fp store.TaskFootprint
+	var fp store.RunFootprint
 	haveFP := false
 	if b.Store != nil {
-		fp, haveFP, _ = b.Store.ProjectTaskFootprint(ctx, proj.ProjectName)
+		fp, haveFP, _ = b.Store.ProjectRunFootprint(ctx, proj.ProjectName)
 	}
 	dataFS, _ := diskspace.For(fss, dataRoot)
 	var warns []string
 	for _, f := range fss {
 		est := haveFP && f.Mount == dataFS.Mount
-		needBytes, needFiles := fp.BytesPerTask*int64(tasks), fp.FilesPerTask*int64(tasks)
+		needBytes, needFiles := fp.BytesPerRun*int64(tasks), fp.FilesPerRun*int64(tasks)
 		if f.TotalBytes > 0 && (f.FreeBytesFrac() < lowFreeFrac || est && needBytes > f.FreeBytes) {
 			msg := fmt.Sprintf("disk: %s is low on space — %s free (%.0f%% of %s)",
 				f.Mount, diskspace.Bytes(f.FreeBytes), 100*f.FreeBytesFrac(), diskspace.Bytes(f.TotalBytes))
 			if est {
-				msg += fmt.Sprintf("; this job may write ~%s (%d tasks × %s, the most per task so far, from %s)",
-					diskspace.Bytes(needBytes), tasks, diskspace.Bytes(fp.BytesPerTask), fp.BytesJobID)
+				msg += fmt.Sprintf("; this flow run may write ~%s (%d runs × %s, the most per run so far, from %s)",
+					diskspace.Bytes(needBytes), tasks, diskspace.Bytes(fp.BytesPerRun), fp.BytesFlowRunID)
 			}
 			warns = append(warns, msg+freeSpaceHint)
 		}
@@ -180,8 +180,8 @@ func (b *Backend) diskWarnings(ctx context.Context, proj *project.Config, dataRo
 			msg := fmt.Sprintf("disk: %s is low on inodes (files) — %s free (%.0f%% of %s)",
 				f.Mount, diskspace.Count(f.FreeInodes), 100*f.FreeInodesFrac(), diskspace.Count(f.TotalInodes))
 			if est {
-				msg += fmt.Sprintf("; this job may create ~%s files (%d tasks × %s, the most per task so far, from %s)",
-					diskspace.Count(needFiles), tasks, diskspace.Count(fp.FilesPerTask), fp.FilesJobID)
+				msg += fmt.Sprintf("; this flow run may create ~%s files (%d runs × %s, the most per run so far, from %s)",
+					diskspace.Count(needFiles), tasks, diskspace.Count(fp.FilesPerRun), fp.FilesFlowRunID)
 			}
 			warns = append(warns, msg+freeSpaceHint)
 		}

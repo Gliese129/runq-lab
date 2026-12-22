@@ -7,7 +7,7 @@ import (
 )
 
 func TestTaskTimingSeparatesQueueResourceAndScript(t *testing.T) {
-	row := store.TaskRow{Status: "success", EnqueuedAt: time.Unix(100, 0)}
+	row := store.Run{Status: "success", EnqueuedAt: time.Unix(100, 0)}
 	fields := store.TimingFields(row, map[string]store.TimeEvidence{
 		"scheduler_submitted_at": {At: 110, Source: "scheduler"},
 		"scheduler_started_at":   {At: 710, Source: "scheduler"},
@@ -26,14 +26,14 @@ func TestTaskTimingSeparatesQueueResourceAndScript(t *testing.T) {
 
 func TestTaskTimingUnknownZeroAndClockSkew(t *testing.T) {
 	old := time.Unix(100, 0)
-	row := store.TaskRow{Status: "failed", StartedAt: &old, FinishedAt: &old}
+	row := store.Run{Status: "failed", StartedAt: &old, FinishedAt: &old}
 	var view TaskView
 	applyTaskTiming(&view, row)
 	if view.ElapsedSec != nil {
 		t.Fatal("legacy dispatch timestamp became execution time")
 	}
 	for _, finish := range []int64{100, 99} {
-		row.TimingJSON = store.TimingFields(store.TaskRow{}, map[string]store.TimeEvidence{
+		row.TimingJSON = store.TimingFields(store.Run{}, map[string]store.TimeEvidence{
 			"execution_started_at": {At: 100, Source: "wrapper"}, "execution_finished_at": {At: finish, Source: "wrapper"},
 		})["timing_json"].(string)
 		view = TaskView{}
@@ -48,7 +48,7 @@ func TestTaskTimingUnknownZeroAndClockSkew(t *testing.T) {
 }
 
 func TestRestoreKeepsDispatchBaselineSeparateFromExecution(t *testing.T) {
-	row := store.TaskRow{TimingJSON: `{"dispatch_started_at":{"at":100,"source":"controller"},"execution_started_at":{"at":200,"source":"wrapper"}}`}
+	row := store.Run{TimingJSON: `{"dispatch_started_at":{"at":100,"source":"controller"},"execution_started_at":{"at":200,"source":"wrapper"}}`}
 	task := TaskRowToSchedulerTask(&row)
 	if task.StartedAt == nil || task.StartedAt.Unix() != 100 {
 		t.Fatal("recovery changed internal dispatch baseline")

@@ -1,15 +1,15 @@
 <template>
-  <!-- The active project as one tree, a branch per section: its experiment
+  <!-- The active project as one tree, a branch per section: its flow
        count and dot (blue running, red failed), and — opened with the caret —
-       its views. A section opens its page (views on top, experiments below);
-       the section being looked at, or the one the open view or experiment
-       belongs to, opens by itself. Views filed under no section form the
+       its views and then its flows, the ones that moved last. A section opens its page (views on top, flows below);
+       the section being looked at, or the one the open view, graph or
+       table belongs to, opens by itself. Views filed under no section form the
        last group. -->
   <div class="proj-tree" role="navigation" :aria-label="project">
     <template v-for="s in branches" :key="s.key">
       <div class="tree-head" :class="{ active: s.section && activeSection === s.section && route.name === 'project' }">
         <button
-          v-if="s.views.length"
+          v-if="s.views.length || s.items.length"
           type="button"
           class="tree-Caret"
           :aria-expanded="isOpen(s.key)"
@@ -28,7 +28,7 @@
           <StatusDot v-if="sectionState.get(s.section)" :status="sectionState.get(s.section)!" kind="job" :size="6" :still="sectionState.get(s.section) !== 'running'" />
           <span v-else class="sub-bullet" />
           <span class="tree-label">{{ s.label }}</span>
-          <span class="tree-count">{{ s.jobs }}</span>
+          <span class="tree-count">{{ s.flows }}</span>
         </router-link>
         <button v-else type="button" class="tree-link plain" @click="toggle(s.key)">
           <v-icon size="13" class="tree-icon">mdi-table-eye</v-icon>
@@ -36,7 +36,7 @@
           <span class="tree-count">{{ s.views.length }}</span>
         </button>
       </div>
-      <div v-if="isOpen(s.key) && s.views.length" class="tree-children">
+      <div v-if="isOpen(s.key) && (s.views.length || s.items.length)" class="tree-children">
         <router-link
           v-for="v in s.views"
           :key="v.name"
@@ -45,7 +45,17 @@
           :aria-current="activeViewName === v.name ? 'page' : undefined"
           :title="`${v.title || v.name} (${v.name})`"
           :to="{ name: 'view', params: { project, name: v.name } }"
-        ><span class="view-text">{{ v.title || v.name }}</span></router-link>
+        ><v-icon size="12" class="tree-icon">mdi-table-eye</v-icon><span class="view-text">{{ v.title || v.name }}</span></router-link>
+        <router-link
+          v-for="f in s.items.slice(0, FLOWS)"
+          :key="f.key"
+          class="tree-view-item"
+          :class="{ on: activeFlow === f.key }"
+          :aria-current="activeFlow === f.key ? 'page' : undefined"
+          :title="f.flow"
+          :to="{ name: 'flow-run', params: { project, flowRunId: f.latest.id } }"
+        ><StatusDot :status="f.latest.status" kind="job" :size="6" still class="tree-dot" /><span class="view-text">{{ f.flow }}</span></router-link>
+        <router-link v-if="s.items.length > FLOWS" class="tree-view-item more" :to="{ name: 'project', params: { project }, query: { section: s.section } }">{{ t('project.more_flows', { n: s.items.length - FLOWS }) }}</router-link>
       </div>
     </template>
   </div>
@@ -57,33 +67,39 @@ import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { useSectionsQuery } from '@/queries/useDraftQueries'
 import { useViewsQuery } from '@/queries/useViewQueries'
-import { useJobsListQuery } from '@/queries/useJobQueries'
+import { useFlowRunQuery, useFlowRunsQuery } from '@/queries/useFlowRunQueries'
+import { useTableQuery } from '@/queries/useTableQueries'
+import { flowsOf } from '@/utils/flows'
 import type { ViewSummary } from '@/types/views'
 import StatusDot from './StatusDot.vue'
 import { sectionDots } from '@/utils/sectionDots'
 
 const PROJECT_KEY = '_project'
+/** Flows named under a section; the rest are on its page. */
+const FLOWS = 6
 
-const props = defineProps<{ project: string; jobCount: number }>()
+const props = defineProps<{ project: string }>()
 const { t } = useI18n()
 const route = useRoute()
 
 const sectionsQuery = useSectionsQuery(() => props.project)
 const viewsQuery = useViewsQuery(() => props.project)
-const jobsQuery = useJobsListQuery()
+const runsQuery = useFlowRunsQuery()
+const openRun = useFlowRunQuery(() => String(route.params.flowRunId ?? ''))
+const openTable = useTableQuery(() => String(route.params.tableId ?? ''))
 
 const sections = computed(() => sectionsQuery.data.value ?? [])
 const views = computed<ViewSummary[]>(() => (Array.isArray(viewsQuery.data.value) ? viewsQuery.data.value : []))
-const activeJobs = computed(() =>
-  (jobsQuery.data.value ?? []).filter((j) => !j.archived && j.project === props.project),
-)
+// a flow's state is its latest run's
+const flows = computed(() => flowsOf((runsQuery.data.value ?? []).filter((f) => f.project === props.project), []))
+const latestRuns = computed(() => flows.value.map((f) => f.latest))
 
 function sectionLabel(name: string) {
   return name === 'unsorted' ? t('sections.unsorted') : name
 }
 
-// blue while one of a section's experiments runs, red when one failed
-const sectionState = computed(() => sectionDots(activeJobs.value))
+// blue while one of a section's flows runs, red when one failed
+const sectionState = computed(() => sectionDots(latestRuns.value))
 
 /** A branch per section (in the project's order), then the views filed
  *  under no section. */
@@ -94,26 +110,28 @@ const branches = computed(() => {
     by.set(k, [...(by.get(k) ?? []), v])
   }
   const out = sections.value.map((s) => ({
-    key: s.name, section: s.name, label: sectionLabel(s.name), jobs: s.jobs, views: by.get(s.name) ?? [],
+    key: s.name, section: s.name, label: sectionLabel(s.name), flows: s.flows, views: by.get(s.name) ?? [], items: flows.value.filter((f) => f.section === s.name),
   }))
   const loose = by.get(PROJECT_KEY) ?? []
-  if (loose.length) out.push({ key: PROJECT_KEY, section: '', label: t('views.project_level_group'), jobs: 0, views: loose })
+  if (loose.length) out.push({ key: PROJECT_KEY, section: '', label: t('views.project_level_group'), flows: 0, views: loose, items: [] })
   return out
 })
 
+const activeFlow = computed(() => {
+  const f = route.name === 'flow-run' ? openRun.data.value?.flow_run : undefined
+  return f ? `${f.project}\n${f.section}\n${f.flow}` : ''
+})
 const activeViewName = computed(() => (route.name === 'view' ? String(route.params.name ?? '') : ''))
 /** The section being looked at: the section page's, the open view's, or the
- *  open experiment's. */
+ *  open graph's or table's. */
 const activeSection = computed(() => {
   if (route.name === 'project') return typeof route.query.section === 'string' ? route.query.section : ''
   if (route.name === 'view') {
     const v = views.value.find((x) => x.name === activeViewName.value)
     return v ? (v.in_section || PROJECT_KEY) : ''
   }
-  if (route.params.jobId) {
-    const j = activeJobs.value.find((x) => x.id === route.params.jobId)
-    return j ? (j.section || 'unsorted') : ''
-  }
+  if (route.name === 'flow-run') return openRun.data.value?.flow_run.section ?? ''
+  if (route.name === 'table') return openTable.data.value?.section ?? ''
   return ''
 })
 
@@ -194,26 +212,6 @@ function toggle(key: string) {
 .tree-children {
   padding: 2px 0 4px 12px;
 }
-.tree-sub {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 25px;
-  padding: 2px 8px;
-  border-radius: var(--radius-sm);
-  text-decoration: none;
-  font-size: var(--fs-meta);
-  color: rgb(var(--v-theme-on-surface-variant));
-}
-.tree-sub:hover {
-  background: rgb(var(--v-theme-on-surface), 0.05);
-  color: rgb(var(--v-theme-on-surface));
-}
-.tree-sub.on {
-  background: rgb(var(--v-theme-primary), 0.12);
-  color: rgb(var(--v-theme-primary));
-  font-weight: 500;
-}
 .sub-bullet {
   width: 6px;
   height: 6px;
@@ -221,57 +219,10 @@ function toggle(key: string) {
   background: rgb(var(--v-theme-outline-variant));
   flex: none;
 }
-.sub-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.tree-filter-wrap {
-  position: relative;
-  display: flex;
-  align-items: center;
-  margin: 2px 4px 6px 2px;
-  padding: 2px 6px;
-  border-radius: var(--radius-sm);
-  border: var(--border-hairline) solid rgb(var(--v-theme-outline-variant));
-  background: rgb(var(--v-theme-background), 0.5);
-}
-.filter-icon { color: rgb(var(--v-theme-on-surface-variant)); margin-right: 4px; flex: none; }
-.tree-filter {
-  flex: 1;
-  min-width: 0;
-  border: none;
-  outline: none;
-  background: transparent;
-  color: rgb(var(--v-theme-on-surface));
-  font-size: var(--fs-micro);
-  line-height: 1.4;
-}
-.filter-clear {
-  display: inline-flex;
-  align-items: center;
-  background: none;
-  border: none;
-  padding: 0;
-  cursor: pointer;
-  color: rgb(var(--v-theme-on-surface-variant));
-}
-.view-group-label {
-  display: block;
-  font-size: var(--fs-micro);
-  font-weight: 500;
-  color: rgb(var(--v-theme-on-surface-variant));
-  padding: 8px 6px 2px;
-  text-decoration: none;
-}
-.view-group-label.link:hover {
-  color: rgb(var(--v-theme-on-surface));
-  text-decoration: underline;
-}
 .tree-view-item {
-  display: block;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
   font-size: var(--fs-micro);
   line-height: 1.35;
   padding: 4px 6px;
@@ -289,10 +240,8 @@ function toggle(key: string) {
   color: rgb(var(--v-theme-primary));
   font-weight: 500;
 }
+.tree-view-item .tree-icon { align-self: flex-start; margin-top: 2px; }
+.tree-dot { flex: none; margin: 0 3px; }
+.more { padding-left: 24px; }
 .view-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-.tree-empty {
-  padding: 6px;
-  font-size: var(--fs-micro);
-  color: rgb(var(--v-theme-on-surface-variant));
-}
 </style>

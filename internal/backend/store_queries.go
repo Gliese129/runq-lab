@@ -60,10 +60,10 @@ func (b *storeQueries) MatchProjects(ctx context.Context, dir string) ([]Project
 // configsToSummaries converts a slice of project configs into ProjectSummary
 // values, enriching with job counts and archive status from the store.
 func (b *storeQueries) configsToSummaries(ctx context.Context, configs []project.Config) ([]ProjectSummary, error) {
-	jobs, _ := b.store.ListJobs(ctx, "", "")
+	frs, _ := b.store.ListFlowRuns(ctx, store.FlowRunListOptions{Archived: "all"})
 	jobCounts := make(map[string]int, len(configs))
-	for _, j := range jobs {
-		jobCounts[j.ProjectName]++
+	for _, fr := range frs {
+		jobCounts[fr.ProjectName]++
 	}
 	archived, _ := b.reg.ArchivedNames(ctx)
 	out := make([]ProjectSummary, 0, len(configs))

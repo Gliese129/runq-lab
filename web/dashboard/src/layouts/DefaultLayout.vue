@@ -90,13 +90,8 @@
                 <span class="proj-tail">
                   <span
                     v-if="projectActivity.get(proj.name)" class="proj-marker" :class="projectActivity.get(proj.name)"
-                    :title="projectActivity.get(proj.name) === 'running' ? t('status.task.running') : t('job.marker_queued')"
+                    :title="projectActivity.get(proj.name) === 'running' ? t('status.task.running') : t('status.task.pending')"
                   />
-                  <span
-                    v-if="projectDrafts.get(proj.name)" class="proj-drafts"
-                    :title="t('drafts.open', { n: projectDrafts.get(proj.name) })"
-                  >{{ projectDrafts.get(proj.name) }}</span>
-                  <span class="text-caption text-on-surface-variant">{{ proj.job_count }}</span>
                 </span>
               </template>
             </v-list-item>
@@ -104,7 +99,6 @@
             <ProjectSidebarTree
               v-if="activeProject === proj.name"
               :project="proj.name"
-              :job-count="proj.job_count"
             />
           </div>
         </template>
@@ -269,7 +263,7 @@
              page (even the wrong component type) stayed on screen for
              seconds under the new URL (Codex finding, RQ-49). -->
         <router-view v-slot="{ Component, route: r }">
-          <component :is="Component" :key="r.path" />
+          <component :is="Component" :key="pageKey(r)" />
         </router-view>
       </v-container>
     </v-main>
@@ -285,25 +279,23 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useRoute } from 'vue-router'
+import { useRoute, type RouteLocationNormalizedLoaded } from 'vue-router'
 import { useTheme, useDisplay } from 'vuetify'
 import { useQueryClient } from '@tanstack/vue-query'
 import { useConfigStore } from '@/stores/config'
 import { useSettingsStore } from '@/stores/settings'
 import { useProjectStore } from '@/stores/projects'
 import { useConnection } from '@/composables/useConnection'
-import { navRoomWanted } from '@/composables/useNavRoom'
 import { useProjectColors } from '@/composables/useProjectColors'
 import { useSidebarState } from '@/composables/useSidebarState'
 import { middleEllipsis } from '@/utils/middleEllipsis'
 import { useGpuQuery } from '@/queries/useGpuQuery'
 import { qk } from '@/queries/keys'
-import { useJobDetailQuery, useJobsListQuery } from '@/queries/useJobQueries'
-import { useDraftsQuery } from '@/queries/useDraftQueries'
+import { useDraftQuery } from '@/queries/useDraftQueries'
+import { useFlowRunQuery, useFlowRunsQuery } from '@/queries/useFlowRunQueries'
+import { useTableQuery } from '@/queries/useTableQueries'
 import { useViewsQuery } from '@/queries/useViewQueries'
-import { activityMarker } from '@/utils/jobCells'
 import { installFailureWatch } from '@/composables/useFailureWatch'
-import type { TaskCountGroup } from '@/types/api'
 import RunqLogo from '@/components/RunqLogo.vue'
 import StatusBar from '@/components/StatusBar.vue'
 import KeyboardLayer from '@/components/KeyboardLayer.vue'
@@ -322,14 +314,7 @@ const qc = useQueryClient()
 const { freeCount: gpuFree, totalCount: gpuTotal } = useGpuQuery()
 
 const drawerOpen = ref(!mobile.value)
-// The navigation is a rail when the user collapsed it, or while a page with
-// a side panel asks for its room (useNavRoom). The toggle still works then:
-// one click brings the full navigation (and the project tree) back until the
-// page stops asking.
-const { collapsed: userCollapsed, toggleCollapse: toggleUserCollapse } = useSidebarState()
-const keepOpen = ref(false)
-const collapsed = computed(() => userCollapsed.value || (navRoomWanted.value && !keepOpen.value))
-watch(navRoomWanted, (wanted) => { if (!wanted) keepOpen.value = false })
+const { collapsed, toggleCollapse } = useSidebarState()
 const keyboardLayer = ref<InstanceType<typeof KeyboardLayer> | null>(null)
 const jumpShortcut = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform) ? '⌘K' : 'Ctrl K'
 
@@ -341,14 +326,6 @@ watch(activeProject, (p) => { if (p) projects.select(p) }, { immediate: true })
 watch(mobile, (isMobile) => {
   drawerOpen.value = !isMobile
 })
-
-function toggleCollapse() {
-  if (navRoomWanted.value && !userCollapsed.value) {
-    keepOpen.value = !keepOpen.value
-    return
-  }
-  toggleUserCollapse()
-}
 
 function toggleTheme() {
   const next = settings.theme === 'dark' ? 'light' : 'dark'
@@ -375,85 +352,64 @@ function isActive(name: string): boolean {
   return route.name === name
 }
 
-// Sidebar hints per project: is anything running / only queued (summed
-// over its experiments' cell counts), and how many drafts wait for review.
-const sidebarJobs = useJobsListQuery()
-installFailureWatch(sidebarJobs.data)
-const sidebarDrafts = useDraftsQuery()
+// Picking another run of a graph changes the URL, not the page.
+function pageKey(r: RouteLocationNormalizedLoaded): string {
+  return r.name === 'flow-run' ? `flow-run/${String(r.params.flowRunId)}` : r.path
+}
+
+// Sidebar hints per project: is anything running, or only queued.
+const flowRuns = useFlowRunsQuery()
+installFailureWatch(flowRuns.data)
 const projectActivity = computed(() => {
-  const sums = new Map<string, TaskCountGroup>()
-  for (const j of sidebarJobs.data.value ?? []) {
-    if (j.archived) continue
-    const s = sums.get(j.project) ?? { total: 0, pending: 0, running: 0, completed: 0, failed: 0, unknown: 0 }
-    s.total += j.tasks.total; s.pending += j.tasks.pending; s.running += j.tasks.running
-    s.completed += j.tasks.completed; s.failed += j.tasks.failed; s.unknown = (s.unknown ?? 0) + (j.tasks.unknown ?? 0)
-    sums.set(j.project, s)
-  }
   const out = new Map<string, 'running' | 'queued'>()
-  for (const [name, c] of sums) {
-    const m = activityMarker(c)
-    if (m) out.set(name, m)
+  for (const f of flowRuns.data.value ?? []) {
+    if (f.status === 'running') out.set(f.project, 'running')
+    else if (f.status === 'pending' && !out.has(f.project)) out.set(f.project, 'queued')
   }
-  return out
-})
-const projectDrafts = computed(() => {
-  const out = new Map<string, number>()
-  for (const d of sidebarDrafts.data.value ?? []) if (d.status === 'open') out.set(d.project, (out.get(d.project) ?? 0) + 1)
   return out
 })
 
-// Crumbs read names, not ids: the experiment's name and the version as
-// cell@vN, or the view's title. Queries share keys with the active page.
-const crumbJob = useJobDetailQuery(() => String(route.params.jobId ?? ''))
+// Crumbs read names, not ids: project › section › flow or table or view.
+// Queries share keys with the open page.
+const crumbRun = useFlowRunQuery(() => String(route.params.flowRunId ?? ''))
+const crumbTable = useTableQuery(() => String(route.params.tableId ?? ''))
+const crumbDraft = useDraftQuery(() => String(route.params.draftId ?? ''))
 const crumbViews = useViewsQuery(() => activeProject.value)
 const breadcrumbs = computed(() => {
-  const detail = crumbJob.data.value
-  const task = route.params.taskId ? detail?.tasks.find((x) => x.id === route.params.taskId) : undefined
   const items: { title: string; to?: object; disabled?: boolean }[] = []
-  if (route.params.project) {
-    const onProjectRoot = route.name === 'project' && route.query.tab !== 'views'
-    items.push({
-      title: String(route.params.project),
-      to: onProjectRoot ? undefined : { name: 'project', params: { project: route.params.project } },
-      disabled: onProjectRoot,
-    })
+  const project = String(route.params.project ?? '')
+  const push = (title: string, to?: object) => items.push({ title, to, disabled: !to })
+  const inSection = (section?: string) => {
+    if (section && section !== 'unsorted') push(section, { name: 'project', params: { project }, query: { section } })
   }
-  if (route.name === 'project' && route.query.tab === 'views') {
-    items.push({ title: t('project.tab_views'), disabled: true })
+  if (project) push(project, route.name === 'project' && !route.query.section ? undefined : { name: 'project', params: { project } })
+  if (route.name === 'project' && typeof route.query.section === 'string') {
+    push(route.query.section === 'unsorted' ? t('sections.unsorted') : route.query.section)
   }
-  if (route.name === 'view' && route.params.name) {
-    // project / section / view: the section links to its page; a view filed
-    // under no section goes to the project's views
-    const viewName = String(route.params.name)
-    const found = (crumbViews.data.value ?? []).find((v) => v.name === viewName)
-    items.push(found?.in_section
-      ? { title: found.in_section, to: { name: 'project', params: { project: route.params.project }, query: { section: found.in_section } } }
-      : { title: t('views.project_level_group'), to: { name: 'project', params: { project: route.params.project }, query: { tab: 'views' } } })
-    items.push({
-      title: middleEllipsis(found?.title || viewName, 52),
-      disabled: true,
-    })
+  if (route.name === 'flow-run') {
+    const fr = crumbRun.data.value?.flow_run
+    inSection(fr?.section)
+    push(fr ? `${middleEllipsis(fr.flow, 48)} #${fr.seq}` : String(route.params.flowRunId))
   }
-  if (route.params.jobId) {
-    items.push({
-      title: middleEllipsis(detail?.job.name || String(route.params.jobId).slice(0, 8), 48),
-      to: route.params.taskId
-        ? {
-            name: 'job-detail',
-            params: { project: route.params.project, jobId: route.params.jobId },
-          }
-        : undefined,
-      disabled: !route.params.taskId,
-    })
+  if (route.name === 'table') {
+    const tb = crumbTable.data.value
+    inSection(tb?.section)
+    push(middleEllipsis(tb?.name ?? String(route.params.tableId), 52))
   }
-  if (route.params.taskId) {
-    items.push({
-      title: task?.run_name ? `${task.run_name}@v${task.version ?? 1}` : String(route.params.taskId).slice(0, 8),
-      disabled: true,
-    })
+  if (route.name === 'view') {
+    const name = String(route.params.name ?? '')
+    const found = (crumbViews.data.value ?? []).find((v) => v.name === name)
+    inSection(found?.in_section)
+    push(middleEllipsis(found?.title || name, 52))
   }
-  if (route.params.draftId) {
-    items.push({ title: t('drafts.crumb', { id: String(route.params.draftId).slice(0, 10) }), disabled: true })
+  if (route.name === 'draft') {
+    const d = crumbDraft.data.value?.draft
+    if (d) {
+      push(d.project, { name: 'project', params: { project: d.project } })
+      if (d.section !== 'unsorted') push(d.section, { name: 'project', params: { project: d.project }, query: { section: d.section } })
+      push(middleEllipsis(d.flow, 48))
+    }
+    push(String(route.params.draftId))
   }
   return items
 })
@@ -463,8 +419,8 @@ const projectColor = useProjectColors()
 
 function refreshShellData() {
   projects.fetch()
-  // invalidating ['jobs'] refreshes every list variant wherever mounted
-  qc.invalidateQueries({ queryKey: qk.jobs })
+  // every list variant, wherever mounted
+  qc.invalidateQueries({ queryKey: qk.flowRuns })
 }
 
 onMounted(async () => {
@@ -484,11 +440,6 @@ onMounted(async () => {
 .proj-marker { width: 7px; height: 7px; border-radius: 50%; }
 .proj-marker.running { background: rgb(var(--v-theme-info)); }
 .proj-marker.queued { border: 1.5px solid rgb(var(--v-theme-neutral)); }
-.proj-drafts {
-  font-size: var(--fs-micro); line-height: 16px; min-width: 16px; padding: 0 4px; text-align: center;
-  border-radius: 8px; border: var(--border-hairline) dashed rgb(var(--v-theme-on-surface-variant));
-  color: rgb(var(--v-theme-on-surface-variant));
-}
 .jump-trigger {
   display: inline-flex;
   align-items: center;
@@ -527,11 +478,8 @@ onMounted(async () => {
 .nav-btn.justify-center :deep(.v-btn__prepend) {
   margin-inline: 0;
 }
-/* Nudge list-item prepend icons left to align with the nav visual grid. */
-:deep(.v-list-item__prepend > .v-icon) {
-  position: relative;
-  left: -8px;
-}
+/* The nav's icons and words sit on the footer buttons' grid. */
+:deep(.v-list-item__prepend > .v-list-item__spacer) { width: 12px; }
 /* RQ-74: reconnect banner — amber, never red: the daemon being briefly away
    is a degraded state, not a failure verdict. */
 .reconnect-banner {

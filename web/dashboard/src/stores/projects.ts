@@ -69,7 +69,7 @@ export const useProjectStore = defineStore('projects', () => {
       fetch(),
       ...(archiveLoaded.value ? [loadArchived(archivedPage.value)] : []),
       ...(focused.value ? [ensure(focused.value.name)] : []),
-      queryClient.invalidateQueries({ queryKey: qk.jobs }),
+      queryClient.invalidateQueries({ queryKey: qk.flowRuns }),
     ])
   }
 

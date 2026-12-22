@@ -29,7 +29,7 @@ func TestEnvPreludeSharedAcrossSurfaces(t *testing.T) {
 	script := b.buildRunScript(submitplan.PlannedTask{
 		TaskID: "tk1", TaskDir: "/ws/tk1", LogPath: "/ws/tk1.log",
 		WorkingDir: "/wd", Command: "bash run.sh", Env: env,
-	}, submitplan.Plan{JobID: "jb1", Project: "p"})
+	}, submitplan.Plan{FlowRunID: "jb1", Project: "p"})
 	for _, w := range want {
 		if !strings.Contains(script, w) {
 			t.Errorf("run.sh missing %q:\n%s", w, script)

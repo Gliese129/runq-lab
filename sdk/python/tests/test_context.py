@@ -180,33 +180,46 @@ def test_params_get_requires_an_explicit_default():
 
 
 
-def test_seed_is_per_cell_not_per_version(clean_env, tmp_path, monkeypatch):
+def _run_env(monkeypatch, tmp_path, run="tk-1", **env):
+    """The environment runq gives a run; returns its fresh context."""
     import runq._context as rc
 
-    seeds = []
-    for task in ("t1", "t2"):
-        monkeypatch.setenv("RUNQ_TASK_ID", task)
-        monkeypatch.setenv("RUNQ_TASK_DIR", str(tmp_path / task))
-        monkeypatch.setenv("RUNQ_EXPERIMENT_ID", "ex1")
-        monkeypatch.setenv("RUNQ_CELL", "base")
-        rc._ctx = None
-        seeds.append(runq.context().seed)
-    assert seeds[0] == seeds[1]
+    for key in ("RUNQ_EXPERIMENT_ID", "RUNQ_CELL_NUMBER", "RUNQ_CELL_KEY", "RUNQ_VERSION", "RUNQ_SHARD", "RUNQ_NUM_SHARDS"):
+        monkeypatch.delenv(key, raising=False)
+    base = {"RUNQ_TASK_ID": run, "RUNQ_JOB_ID": "fr-1", "RUNQ_FLOW_RUN_ID": "fr-1", "RUNQ_JOB_NAME": "kl",
+            "RUNQ_STEP": "train", "RUNQ_PROJECT_NAME": "math-rl", "RUNQ_TASK_DIR": str(tmp_path / run)}
+    for key, value in {**base, **env}.items():
+        monkeypatch.setenv(key, value)
+    rc._reset_for_tests()
+    return runq.context()
 
 
-def test_experiment_cell_version(clean_env, tmp_path, monkeypatch):
-    monkeypatch.setenv("RUNQ_TASK_ID", "tk1")
-    monkeypatch.setenv("RUNQ_EXPERIMENT_ID", "ex9")
-    monkeypatch.setenv("RUNQ_JOB_ID", "ex9")
-    monkeypatch.setenv("RUNQ_CELL", "A1-ja")
-    monkeypatch.setenv("RUNQ_VERSION", "3")
-    monkeypatch.setenv("RUNQ_TASK_DIR", str(tmp_path / "tk1"))
-    ctx = runq.context()
-    assert (ctx.experiment_id, ctx.cell, ctx.version) == ("ex9", "A1-ja", 3)
+def test_seed_belongs_to_the_cell(clean_env, tmp_path, monkeypatch):
+    def seed(run, **env):
+        return _run_env(monkeypatch, tmp_path, run, **env).seed
+
+    cell = {"RUNQ_EXPERIMENT_ID": "ex-1", "RUNQ_CELL_NUMBER": "1", "RUNQ_CELL_KEY": "aa"}
+    first = seed("tk-1", **cell, RUNQ_VERSION="1")
+    assert seed("tk-2", **cell, RUNQ_VERSION="2") == first
+    assert seed("tk-3", **cell, RUNQ_SHARD="1", RUNQ_NUM_SHARDS="2") == first
+    assert seed("tk-4", **{**cell, "RUNQ_CELL_NUMBER": "2"}) != first
+    # In no table: the step and its params say what it is.
+    loose = seed("tk-5", RUNQ_CELL_KEY="aa")
+    assert seed("tk-6", RUNQ_CELL_KEY="aa") == loose
+    assert seed("tk-7", RUNQ_CELL_KEY="bb") != loose
+    assert seed("tk-8", RUNQ_CELL_KEY="aa", RUNQ_STEP="eval") != loose
+
+
+def test_context_says_where_the_run_is(clean_env, tmp_path, monkeypatch):
+    ctx = _run_env(monkeypatch, tmp_path, RUNQ_EXPERIMENT_ID="ex-9", RUNQ_CELL_NUMBER="3", RUNQ_VERSION="2",
+                   RUNQ_SHARD="1", RUNQ_NUM_SHARDS="4")
+    assert (ctx.run_id, ctx.flow_run_id, ctx.flow, ctx.step) == ("tk-1", "fr-1", "kl", "train")
+    assert (ctx.experiment_id, ctx.cell, ctx.version) == ("ex-9", "#3", 2)
+    assert (ctx.shard, ctx.num_shards) == (1, 4)
     with pytest.warns(DeprecationWarning, match="experiment_id"):
-        assert ctx.job_id == "ex9"
+        assert ctx.job_id == "ex-9"
 
 
-def test_version_defaults_to_1(clean_env, tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    assert runq.context().version == 1
+def test_a_run_in_no_table_has_no_table(clean_env, tmp_path, monkeypatch):
+    ctx = _run_env(monkeypatch, tmp_path)
+    assert (ctx.experiment_id, ctx.cell, ctx.version, ctx.shard, ctx.num_shards) == ("", "", 0, 0, 1)

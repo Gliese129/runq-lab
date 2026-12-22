@@ -13,7 +13,6 @@ import (
 
 	"github.com/gliese129/runq-lab/internal/backend"
 	"github.com/gliese129/runq-lab/internal/config"
-	"github.com/gliese129/runq-lab/internal/job"
 	"github.com/gliese129/runq-lab/internal/store"
 	"github.com/gliese129/runq-lab/internal/utils"
 )
@@ -41,10 +40,10 @@ func TestNewClientDaemonWithoutTargetsDoesNotRequireRunqd(t *testing.T) {
 	if got := d.multiBe.DefaultTargetName(); got != "" {
 		t.Fatalf("default target = %q, want empty", got)
 	}
-	if _, err := d.multiBe.ListJobs(context.Background(), ""); err != nil {
+	if _, err := d.multiBe.ListFlowRuns(context.Background(), ""); err != nil {
 		t.Fatalf("status/list path must remain available: %v", err)
 	}
-	if _, err := d.multiBe.PreviewSubmit(context.Background(), job.JobConfig{}); !errors.Is(err, backend.ErrNoTargetConfigured) {
+	if _, err := d.multiBe.CreateDraft(context.Background(), backend.DraftRequest{Source: "project: p\nname: f\nsteps:\n  s: {command: x}\n"}); !errors.Is(err, backend.ErrNoTargetConfigured) {
 		t.Fatalf("target-dependent path error = %v, want ErrNoTargetConfigured", err)
 	}
 }

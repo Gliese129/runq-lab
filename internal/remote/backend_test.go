@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/gliese129/runq-lab/internal/config"
-	"github.com/gliese129/runq-lab/internal/job"
 	"github.com/gliese129/runq-lab/internal/project"
 	"github.com/gliese129/runq-lab/internal/store"
 )
@@ -48,16 +47,10 @@ func TestPrepareRefreshKill(t *testing.T) {
 		WorkingDir:  workDir,
 		CmdTemplate: "python x.py --lr {{lr}}",
 	}
-	jobCfg := job.JobConfig{
-		Project: "p",
-		Sweep: []job.SweepBlock{{
-			Method:     "grid",
-			Parameters: map[string]job.ParameterSpec{"lr": {Values: []any{0.1, 0.2}}},
-		}},
-	}
+	jobCfg := testJob{Project: "p", LRs: []any{0.1, 0.2}}
 
 	ctx := context.Background()
-	jobID, rows, err := b.Prepare(ctx, jobCfg, proj, SubmitOpts{})
+	jobID, rows, err := prepareJob(b, ctx, jobCfg, proj, SubmitOpts{})
 	if err != nil {
 		t.Fatalf("Prepare: %v", err)
 	}
@@ -66,12 +59,12 @@ func TestPrepareRefreshKill(t *testing.T) {
 	}
 	externalIDs := []string{"100", "101"}
 	for i, row := range rows {
-		if err := st.UpdateTaskStatus(ctx, row.ID, "pending", map[string]any{"external_id": externalIDs[i]}); err != nil {
+		if err := st.UpdateRunStatus(ctx, row.ID, "pending", map[string]any{"external_id": externalIDs[i]}); err != nil {
 			t.Fatalf("seed external id: %v", err)
 		}
 	}
 
-	tasks, err := st.ListTasks(ctx, store.TaskFilter{JobID: jobID})
+	tasks, err := st.ListRuns(ctx, store.RunFilter{FlowRunID: jobID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +101,7 @@ func TestPrepareRefreshKill(t *testing.T) {
 		t.Fatalf("EnsureFresh: %v", err)
 	}
 
-	got, err := st.GetTask(ctx, done.ID)
+	got, err := st.GetRun(ctx, done.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +112,7 @@ func TestPrepareRefreshKill(t *testing.T) {
 		t.Errorf("finished_at not stamped on terminal task")
 	}
 
-	metrics, err := st.ListMetricSummaries(ctx, jobID, "loss")
+	metrics, err := st.ListMetricSummaries(ctx, "", "loss")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +124,7 @@ func TestPrepareRefreshKill(t *testing.T) {
 	if err := b.EnsureFresh(ctx, jobID, 0); err != nil {
 		t.Fatalf("EnsureFresh #2: %v", err)
 	}
-	if m, _ := st.ListMetricSummaries(ctx, jobID, "loss"); len(m) != 1 || m[0].Count != 1 {
+	if m, _ := st.ListMetricSummaries(ctx, "", "loss"); len(m) != 1 || m[0].Count != 1 {
 		t.Fatalf("summaries duplicated after second refresh: %+v", m)
 	}
 
@@ -144,7 +137,7 @@ func TestPrepareRefreshKill(t *testing.T) {
 	if killed != 1 {
 		t.Fatalf("killed %d, want 1", killed)
 	}
-	gotOther, _ := st.GetTask(ctx, other.ID)
+	gotOther, _ := st.GetRun(ctx, other.ID)
 	if gotOther.Status != "killed" {
 		t.Fatalf("task %s status=%s, want killed", other.ID, gotOther.Status)
 	}

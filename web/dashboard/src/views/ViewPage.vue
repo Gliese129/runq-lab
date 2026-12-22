@@ -16,22 +16,13 @@
 
       <header class="view-header">
         <div class="min-w-0 flex-grow-1">
-          <!-- project / section: a view belongs to its section's page (its
-               views and experiments together) -->
-          <div class="crumbs">
-            <router-link :to="{ name: 'project', params: { project } }">{{ project }}</router-link>
-            <span aria-hidden="true">/</span>
-            <router-link v-if="inSection" :to="{ name: 'project', params: { project }, query: { section: inSection } }">{{ inSection }}</router-link>
-            <router-link v-else :to="{ name: 'project', params: { project }, query: { tab: 'views' } }">{{ t('views.project_level_group') }}</router-link>
-          </div>
           <h1 class="view-title">{{ title }} <TagChips :tags="tags" class="ml-1" /></h1>
-          <!-- what the view reads, linked to those experiments -->
-          <router-link
-            class="view-scope"
-            :to="inSection ? { name: 'project', params: { project }, query: { section: inSection } } : { name: 'project', params: { project } }"
-          >{{ inSection ? t('views.scope_section', { section: inSection, n: sectionCount }) : t('views.scope_project') }}</router-link>
           <div class="view-meta">
             <code>{{ name }}</code>
+            <ViewExperiments
+              :project="project" :selected="selected" :tables="tables" :sources="result?.sources" :empty="compared.empty"
+              @add="add" @remove="remove"
+            />
             <span v-for="e in result?.extra ?? []" :key="e.name" class="extra">{{ e.name }}<template v-if="e.agg">[{{ e.agg }}]</template> = {{ e.text }}</span>
           </div>
         </div>
@@ -41,12 +32,7 @@
         />
       </header>
 
-      <ViewExperiments
-        :project="project" :selected="selected" :jobs="projectJobs" :sources="result?.sources" :empty="compared.empty"
-        @add="add" @remove="remove"
-      />
-
-      <!-- No experiments yet: the view's shape, faded, and why it is empty -->
+      <!-- No tables yet: the view's shape, faded -->
       <ViewSkeleton v-if="!savedQuery.data.value && savedQuery.isLoading.value" />
       <ViewSkeleton
         v-else-if="!selected.length"
@@ -81,7 +67,7 @@ import { useSidebarState } from '@/composables/useSidebarState'
 import { intersectColumns } from '@/components/views/viewCompare'
 import { viewsApi } from '@/apis/views'
 import { useSavedViewQuery, useViewRenderQuery, useViewsQuery } from '@/queries/useViewQueries'
-import { useJobsListQuery } from '@/queries/useJobQueries'
+import { useTablesQuery } from '@/queries/useTableQueries'
 
 const props = defineProps<{ project: string; name: string }>()
 const { t } = useI18n()
@@ -93,15 +79,15 @@ const showInlineSwitcher = computed(() => mobile.value || sidebarCollapsed.value
 
 const viewsQuery = useViewsQuery(() => props.project)
 const savedQuery = useSavedViewQuery(() => props.project, () => props.name)
-const jobsQuery = useJobsListQuery()
+const tablesQuery = useTablesQuery(() => props.project)
 
 const views = computed(() => (viewsQuery.data.value ?? []).map((v) => ({ ...v, title: v.title || v.name })))
-const projectJobs = computed(() => (jobsQuery.data.value ?? []).filter((j) => j.project === props.project))
+const tables = computed(() => tablesQuery.data.value ?? [])
 const inSection = computed(() => savedQuery.data.value?.in_section ?? views.value.find((v) => v.name === props.name)?.in_section ?? '')
 const sectionCount = computed(() => savedQuery.data.value?.default_jobs?.length ?? 0)
 
 // Selection: ?jobs=a,b in the URL; else, for a view filed under a section,
-// that section's experiments (fresh each time, so new ones join); else last
+// that section's tables (fresh each time, so new ones join); else last
 // time's choice for this view (none chosen is a choice too), else the
 // view's explicit job list. Note-pattern selectors are not used.
 const storeKey = () => `runq-view-jobs:${props.project}/${props.name}`
@@ -138,7 +124,7 @@ function add(id: string) { selected.value = [...selected.value, id] }
 function remove(id: string) { selected.value = selected.value.filter((x) => x !== id) }
 
 // The header reads the same render the panel shows (one cached query):
-// each experiment's status and data age, and which charts cannot show.
+// each table's data age, and which charts cannot show.
 const renderQuery = useViewRenderQuery(() => props.project, () => props.name, selected, () => selected.value.length > 0)
 const result = computed(() => (selected.value.length ? renderQuery.data.value : undefined))
 const compared = computed(() => (result.value
@@ -168,14 +154,9 @@ const exportText = (format: 'latex' | 'markdown' | 'csv') => viewsApi.exportText
   color: rgb(var(--v-theme-on-surface)); min-width: 0;
 }
 .rail-project:hover { text-decoration: underline; }
-.crumbs { display: flex; flex-wrap: wrap; gap: 6px; font-size: var(--fs-meta); color: rgb(var(--v-theme-on-surface-variant)); margin-bottom: 2px; }
-.crumbs a { color: inherit; text-decoration: none; }
-.crumbs a:hover { color: rgb(var(--v-theme-on-surface)); text-decoration: underline; }
-.view-scope { font-size: var(--fs-meta); color: rgb(var(--v-theme-on-surface-variant)); margin-top: 4px; display: inline-block; text-decoration: none; }
-.view-scope:hover { color: rgb(var(--v-theme-on-surface)); text-decoration: underline; text-underline-offset: 2px; }
 .view-header { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 14px; }
 .view-title { font-size: var(--fs-title); font-weight: 500; line-height: 1.35; margin: 0; }
-.view-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin-top: 4px; font-size: var(--fs-meta); color: rgb(var(--v-theme-on-surface-variant)); }
+.view-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-top: 6px; font-size: var(--fs-meta); color: rgb(var(--v-theme-on-surface-variant)); }
 .view-meta code { font-family: var(--font-mono); background: none; padding: 0; }
 .view-meta .extra { color: rgb(var(--v-theme-on-surface)); }
 .min-w-0 { min-width: 0; }

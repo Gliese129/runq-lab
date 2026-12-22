@@ -13,7 +13,7 @@ func TestReapLinksIngestsReplacesAndFreezes(t *testing.T) {
 	ctx := context.Background()
 	taskDir := t.TempDir()
 	st := openMemoryStoreAndSeed(t, "t1", "j1", taskDir)
-	target := Target{TaskID: "t1", JobID: "j1", Dir: taskDir}
+	target := Target{TaskID: "t1", ExperimentID: "j1", Dir: taskDir}
 	write := func(s string) {
 		t.Helper()
 		if err := os.WriteFile(workspace.LinksPath(taskDir), []byte(s), 0o644); err != nil {
@@ -62,7 +62,7 @@ func TestReapLinksSeesSameSizeRewrite(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	st := openMemoryStoreAndSeed(t, "t1", "j1", dir)
-	target := Target{TaskID: "t1", JobID: "j1", Dir: dir}
+	target := Target{TaskID: "t1", ExperimentID: "j1", Dir: dir}
 	path := workspace.LinksPath(dir)
 	for i, url := range []string{"https://a.test/one", "https://a.test/two"} {
 		if err := os.WriteFile(path, []byte(`{"wandb":"`+url+`"}`), 0o600); err != nil {

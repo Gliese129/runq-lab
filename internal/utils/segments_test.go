@@ -66,7 +66,7 @@ func TestRenderSubmitDroppedSegmentSpacing(t *testing.T) {
 
 func TestRenderSubmitSegmentErrors(t *testing.T) {
 	for tmpl, wantSub := range map[string]string{
-		"qsub [[-l h_rt={{param.h_rt}},gpu={{param.g}}]] x": "use one {{param.*}} per segment: [[... {{param.h_rt}}]] [[... {{param.g}}]]",
+		"qsub [[-l h_rt={{param.h_rt}},gpu={{param.g}}]] x": "use one {{param.*}} or {{deps}} per segment: [[... {{param.h_rt}}]] [[... {{param.g}}]]",
 		"qsub [[-ar {{param.x}} x":                          "without a closing",
 		"qsub -ar x]] y":                                    "without a matching",
 		"qsub [[a [[-ar {{param.x}}]] b]]":                  "cannot be nested",
@@ -77,6 +77,35 @@ func TestRenderSubmitSegmentErrors(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), wantSub) {
 			t.Errorf("%q: got err %v, want it to contain %q", tmpl, err, wantSub)
 		}
+	}
+}
+
+func TestRenderSubmitDepsSegment(t *testing.T) {
+	for _, tc := range []struct{ tmpl, deps, want string }{
+		{"qsub [[-hold_jid {{deps}}]] -N n run.sh", "101,102", "qsub -hold_jid '101,102' -N n run.sh"},
+		{"qsub [[-hold_jid {{deps}}]] -N n run.sh", "", "qsub -N n run.sh"},
+		{"sbatch [[--dependency=afterok:{{deps}} --kill-on-invalid-dep=yes]] run.sh", "7:8", "sbatch --dependency=afterok:'7:8' --kill-on-invalid-dep=yes run.sh"},
+		{"qsub [[-W depend=afterok:{{deps}}]] run.sh", "", "qsub run.sh"},
+	} {
+		got, params, err := RenderSubmitWithParams(tc.tmpl, map[string]string{"deps": tc.deps})
+		if err != nil || got != tc.want {
+			t.Errorf("%q deps=%q: got %q (%v), want %q", tc.tmpl, tc.deps, got, err, tc.want)
+		}
+		if len(params) != 0 {
+			t.Errorf("deps must not count as a scheduler param, got %v", params)
+		}
+	}
+	if _, err := RenderSubmit("qsub [[-hold_jid {{deps}} -ar {{param.ar}}]] x", map[string]string{"deps": "1"}); err == nil {
+		t.Fatal("a segment holding deps and a param must be rejected")
+	}
+}
+
+func TestDepsOutsideSegment(t *testing.T) {
+	if !DepsOutsideSegment("qsub -hold_jid {{deps}} x") {
+		t.Error("bare {{deps}} not reported")
+	}
+	if DepsOutsideSegment("qsub [[-hold_jid {{deps}}]] x") || DepsOutsideSegment("qsub x") {
+		t.Error("segment-only or absent {{deps}} reported")
 	}
 }
 

@@ -79,7 +79,7 @@ func seedRunningTask(t *testing.T, s *Scheduler, q *Queue, id string) *Task {
 
 func taskStatus(t *testing.T, s *Scheduler, id string) string {
 	t.Helper()
-	row, err := s.store.GetTask(context.Background(), id)
+	row, err := s.store.GetRun(context.Background(), id)
 	if err != nil || row == nil {
 		t.Fatalf("get task %s: %v", id, err)
 	}
@@ -99,7 +99,7 @@ func TestKillFlagSettlesFailureAsKilled(t *testing.T) {
 	if got := taskStatus(t, s, task.ID); got != "killed" {
 		t.Fatalf("status = %q, want killed (kill intent must win)", got)
 	}
-	row, err := s.store.GetTask(context.Background(), task.ID)
+	row, err := s.store.GetRun(context.Background(), task.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ func TestKillFlagKeepsInferredFailureProvisional(t *testing.T) {
 	s.RequestKill(task.ID)
 	s.FinishTask(task, StatusFailed, map[string]any{"status_source": "inferred"})
 
-	row, err := s.store.GetTask(context.Background(), task.ID)
+	row, err := s.store.GetRun(context.Background(), task.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

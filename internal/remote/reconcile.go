@@ -94,6 +94,9 @@ type Observed struct {
 	ExitCode      *int
 	Scheduler     SchedulerSignal
 	KillRequested bool
+	// NeverReached: the run's scheduler job is over and had other runs
+	// before this one (a pack); it left no trace of starting.
+	NeverReached bool
 }
 
 // evidenceClass is deliberately closed: every persisted/candidate provenance
@@ -197,6 +200,9 @@ func observedCandidate(o Observed) (Decision, bool) {
 	case SchedKilled:
 		return Decision{"killed", SourceScheduler}, true
 	}
+	if o.NeverReached {
+		return Decision{"failed", SourceInferred}, true
+	}
 	if o.WrapperStatus == "started" || o.WrapperStatus == "running" {
 		if o.Scheduler == SchedGone {
 			return Decision{"failed", SourceInferred}, true
@@ -221,6 +227,7 @@ func observedCandidate(o Observed) (Decision, bool) {
 //	KillRequested                              → killed   / runq
 //	wrapper success|failed|killed              → that     / wrapper
 //	scheduler Success|Failed|Killed            → that     / scheduler
+//	packed, job over, run never reached        → failed   / inferred
 //	wrapper started|running + scheduler Gone   → failed   / inferred
 //	wrapper started|running                    → running  / wrapper
 //	wrapper "" + scheduler Running             → running  / scheduler

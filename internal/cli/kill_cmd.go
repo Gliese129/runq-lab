@@ -1,152 +1,113 @@
 package cli
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
 
 	"github.com/gliese129/runq-lab/internal/backend"
+	"github.com/gliese129/runq-lab/internal/utils"
 	"github.com/spf13/cobra"
 )
 
-// ── runq kill (shortcut for task kill) ──
-
 var killCmd = &cobra.Command{
-	Use:   "kill <experiment | version>",
-	Short: "Kill an experiment's running versions, or one version (tk…, ex…/<cell>[@vN])",
-	Args:  cobra.ExactArgs(1),
-	RunE:  runKill,
+	Use:   "kill <fr-…>",
+	Short: "Stop a whole flow run; runs another flow run needs go on unless --shared",
+	Long: `Stop a flow run. Its running runs are cancelled on their target, its pending
+ones never start, and the flow run ends as killed, whatever had succeeded by
+then. Runs that another flow run needs too keep going, and the output names
+them; with --shared they are stopped as well, which that flow run loses.
+
+Runs are stopped by the whole flow run, not one by one. To run part of it
+again afterwards: runq draft --from fr-…`,
+	Args: cobra.ExactArgs(1),
+	RunE: runKill,
 }
 
 func runKill(cmd *cobra.Command, args []string) error {
-	id := args[0]
+	ref := args[0]
 	jsonOut, _ := cmd.Flags().GetBool("json")
-
-	if err := consumerRetired(id); err != nil {
-		return err
-	}
+	stopShared, _ := cmd.Flags().GetBool("shared")
 	return withBackend(cmd, func(be backend.Backend) error {
 		ctx := cmd.Context()
-		if target := resolveTarget(cmd); target != "" {
-			return killOnTarget(ctx, be, id, target, jsonOut)
+		switch kindOf(ref) {
+		case refFlowRun:
+		case refRun:
+			if v, err := be.GetTask(ctx, ref); err == nil {
+				return fmt.Errorf("kill stops a whole flow run, not one run: %s is in %s (runq kill %s)", v.ID, v.FlowRunID, v.FlowRunID)
+			}
+			return wrongRef("kill", "a flow run (fr-…)", ref)
+		default:
+			return wrongRef("kill", "a flow run (fr-…)", ref)
 		}
-		// Short ids resolve as in ps/show; an ambiguous prefix is an answer.
-		var fn func(context.Context, backend.Backend, string) (string, error)
-		switch {
-		case isVersionRef(id):
-			fn = resolveTaskRef
-		case isExperimentRef(id):
-			fn = resolveJobRef
+		d, err := be.GetFlowRun(ctx, ref)
+		if err != nil {
+			return err
 		}
-		if fn != nil {
-			full, err := fn(ctx, be, id)
-			if err != nil && !errors.Is(err, backend.ErrNotFound) {
+		id := d.FlowRun.ID
+		running, pending := 0, 0
+		kept, users := []string{}, []string{}
+		for _, t := range d.Tasks {
+			switch t.Status {
+			case "success", "failed", "killed":
+				continue
+			}
+			for _, u := range t.SharedWith {
+				if !slices.Contains(users, u.ID) {
+					users = append(users, u.ID)
+				}
+			}
+			if len(t.SharedWith) > 0 && !stopShared {
+				kept = append(kept, t.ID)
+				continue
+			}
+			if t.Status == "pending" {
+				pending++
+			} else {
+				running++
+			}
+		}
+		if running+pending > 0 {
+			// A partial failure ("killed 2; could not cancel 2: …") is the
+			// service's own report: pass it on as it is.
+			kill := be.KillFlowRun
+			if stopShared {
+				sk, ok := be.(backend.SharedKiller)
+				if !ok {
+					return fmt.Errorf("--shared: %w", backend.ErrNotSupported)
+				}
+				kill = sk.KillFlowRunAndShared
+			}
+			if err := kill(ctx, id); err != nil {
 				return err
 			}
-			if err == nil {
-				id = full
-			}
 		}
-
-		// Prefix dispatch: try task, fall through to job — but ONLY on
-		// not-found (D21: branch on the code, never on error presence).
-		// Any other error is a real answer: a partial-cancel report
-		// ("killed 2; could not cancel 2: ...") is the most valuable
-		// output this command produces — swallowing it into "no task or
-		// job found" was RQ-65 retest #3.
-		taskErr := be.KillTask(ctx, id)
-		if taskErr == nil {
-			if jsonOut {
-				printJSON(map[string]bool{"ok": true})
-				return nil
-			}
-			fmt.Printf("cancellation requested for version %s\n", id)
+		if jsonOut {
+			printJSON(map[string]any{"ok": true, "flow_run_id": id, "running": running, "pending": pending, "kept": kept, "shared_with": users})
 			return nil
 		}
-		if !errors.Is(taskErr, backend.ErrNotFound) {
-			return taskErr
+		switch {
+		case running+pending > 0:
+			fmt.Printf("stopping %s: %d running, %d pending\n", utils.IDColor(id), running, pending)
+		case len(kept) > 0:
+			fmt.Printf("%s has nothing of its own left to stop\n", utils.IDColor(id))
+		default:
+			fmt.Printf("%s has nothing left to stop\n", utils.IDColor(id))
 		}
-
-		jobErr := be.KillJob(ctx, id)
-		if jobErr == nil {
-			if jsonOut {
-				printJSON(map[string]bool{"ok": true})
-				return nil
-			}
-			fmt.Printf("cancellation requested for experiment %s\n", id)
-			return nil
+		switch by := strings.Join(users, ", "); {
+		case len(kept) > 0:
+			fmt.Printf("%d shared with %s keep going: %s\n", len(kept), by, strings.Join(kept, ", "))
+			fmt.Printf("stop them too: runq kill %s --shared\n", id)
+		case len(users) > 0:
+			fmt.Printf("%s loses the shared ones too\n", by)
 		}
-		if !errors.Is(jobErr, backend.ErrNotFound) {
-			return jobErr
-		}
-
-		return fmt.Errorf("no version or experiment found with id %q", id)
+		return nil
 	})
 }
 
-// killOnTarget is `kill <ref> -t <target>`: the ref resolves as without
-// -t, and the kill acts only on that target. A version on another target
-// is refused; an experiment loses only its versions on the target (its
-// submissions may run elsewhere) and is refused when it has none there.
-func killOnTarget(ctx context.Context, be backend.Backend, id, target string, jsonOut bool) error {
-	done := func(what string) error {
-		if jsonOut {
-			printJSON(map[string]bool{"ok": true})
-			return nil
-		}
-		fmt.Println(what)
-		return nil
-	}
-	if !isExperimentRef(id) {
-		v, err := be.GetTask(ctx, id)
-		switch {
-		case err == nil:
-			if v.Target != target {
-				return fmt.Errorf("version %s runs on target %q, not %q: %w", v.ID, v.Target, target, backend.ErrNotOnTarget)
-			}
-			if err := be.KillTask(ctx, v.ID); err != nil {
-				return err
-			}
-			return done(fmt.Sprintf("cancellation requested for version %s", v.ID))
-		case !errors.Is(err, backend.ErrNotFound):
-			return err
-		}
-	}
-	d, err := be.GetJob(ctx, id)
-	if errors.Is(err, backend.ErrNotFound) {
-		return fmt.Errorf("no version or experiment found with id %q", id)
-	}
-	if err != nil {
-		return err
-	}
-	taskTargets := make([]string, len(d.Tasks))
-	for i, t := range d.Tasks {
-		taskTargets[i] = t.Target
-	}
-	on := backend.JobTargets(d.Job.Target, taskTargets)
-	if !slices.Contains(on, target) {
-		return backend.NotOnTargetError("experiment", d.Job.ID, target, on)
-	}
-	tk, ok := be.(backend.TargetKiller)
-	if !ok {
-		return fmt.Errorf("kill -t: %w", backend.ErrNotSupported)
-	}
-	if err := tk.KillJobOnTarget(ctx, d.Job.ID, target); err != nil {
-		return err
-	}
-	if len(on) > 1 {
-		return done(fmt.Sprintf("cancellation requested for experiment %s on %s (its versions on %s keep running)",
-			d.Job.ID, target, strings.Join(slices.DeleteFunc(on, func(t string) bool { return t == target }), ", ")))
-	}
-	return done(fmt.Sprintf("cancellation requested for experiment %s on %s", d.Job.ID, target))
-}
-
 func init() {
-	addJSONFlags(killCmd, "output JSON ({\"ok\": true}; --detail adds nothing)")
-	killCmd.Flags().StringP("target", "t", "", "Only kill on this target: refuse a version elsewhere, kill only an experiment's versions here")
-
-	killCmd.GroupID = groupCore
+	addJSONFlags(killCmd, "output JSON (--detail adds nothing)")
+	killCmd.Flags().Bool("shared", false, "also stop the runs another flow run needs")
+	killCmd.GroupID = groupDaily
 	rootCmd.AddCommand(killCmd)
 }

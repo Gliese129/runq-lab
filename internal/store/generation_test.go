@@ -19,17 +19,13 @@ func genTestStore(t *testing.T) *Store {
 func seedGenTask(t *testing.T, s *Store, id, target, gen, status, extID string) {
 	t.Helper()
 	jobID := "j-" + id
-	_ = s.InsertJob(context.Background(), &JobRow{
-		ID: jobID, ProjectName: "p", Status: "pending", TotalTasks: 1,
-		CreatedAt: time.Now(), Target: target,
-	})
-	row := &TaskRow{
-		ID: id, JobID: jobID, ProjectName: "p", Command: "true",
+	row := &Run{
+		ID: id, FlowRunID: jobID, ProjectName: "p", Command: "true",
 		ParamsJSON: "{}", GPUsNeeded: 1, Status: status,
 		EnqueuedAt: time.Now(), Target: target,
 		TargetGeneration: gen, ExternalID: extID,
 	}
-	if err := s.InsertTask(context.Background(), row); err != nil {
+	if err := s.InsertRun(context.Background(), row); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -38,7 +34,7 @@ func seedGenTask(t *testing.T, s *Store, id, target, gen, status, extID string) 
 func TestTargetGenerationRoundTrip(t *testing.T) {
 	s := genTestStore(t)
 	seedGenTask(t, s, "t1", "hpc", "gen-A", "pending", "")
-	row, err := s.GetTask(context.Background(), "t1")
+	row, err := s.GetRun(context.Background(), "t1")
 	if err != nil || row == nil {
 		t.Fatal(err)
 	}
@@ -76,7 +72,7 @@ func TestActiveScopeDoesNotAdoptSettledRecordedGeneration(t *testing.T) {
 	seedGenTask(t, s, "t-own", "hpc", "active", "running", "1")
 	seedGenTask(t, s, "t-orphan", "hpc", "unrecorded", "running", "2")
 	seedGenTask(t, s, "t-settled", "hpc", "settled", "running", "3")
-	rows, err := s.ListTasks(ctx, TaskFilter{Target: "hpc", Scope: NewLaneScope("hpc", "active")})
+	rows, err := s.ListRuns(ctx, RunFilter{Target: "hpc", Scope: NewLaneScope("hpc", "active")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,11 +140,11 @@ func TestRestampPendingTasks(t *testing.T) {
 	if err != nil || n != 1 {
 		t.Fatalf("restamped %d (err %v), want 1", n, err)
 	}
-	row, _ := s.GetTask(ctx, "t-pend")
+	row, _ := s.GetRun(ctx, "t-pend")
 	if row.TargetGeneration != "gen-B" {
 		t.Fatalf("pending row not migrated: %q", row.TargetGeneration)
 	}
-	row, _ = s.GetTask(ctx, "t-inflight")
+	row, _ = s.GetRun(ctx, "t-inflight")
 	if row.TargetGeneration != "gen-A" {
 		t.Fatalf("in-flight row stolen from its generation: %q", row.TargetGeneration)
 	}
@@ -166,14 +162,14 @@ func TestStopPendingTasks(t *testing.T) {
 	if err != nil || len(ids) != 1 || ids[0] != "t-pend" {
 		t.Fatalf("stopped = %v, err %v", ids, err)
 	}
-	row, _ := s.GetTask(ctx, "t-pend")
+	row, _ := s.GetRun(ctx, "t-pend")
 	if row.Status != "killed" || row.StatusSource != "runq" {
 		t.Fatalf("stopped row: status %q source %q", row.Status, row.StatusSource)
 	}
 	if row.FailureDetail == "" || row.FinishedAt == nil {
 		t.Fatalf("stopped row missing reason/finish: %+v", row)
 	}
-	row, _ = s.GetTask(ctx, "t-run")
+	row, _ = s.GetRun(ctx, "t-run")
 	if row.Status != "running" {
 		t.Fatalf("in-flight row was touched: %q", row.Status)
 	}

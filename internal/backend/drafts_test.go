@@ -6,497 +6,624 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/gliese129/runq-lab/internal/job"
-	"github.com/gliese129/runq-lab/internal/preflight"
+	"github.com/gliese129/runq-lab/internal/flow"
 	"github.com/gliese129/runq-lab/internal/project"
 	"github.com/gliese129/runq-lab/internal/store"
+	"github.com/gliese129/runq-lab/internal/submitplan"
 )
 
-type countingLane struct {
-	v2PreviewLane
-	submits atomic.Int32
-}
+const draftFlow = `
+project: p
+section: main
+name: lang
+params: {group: g1}
+steps:
+  prep: {command: "prep --group-free"}
+  train:
+    into: 训练
+    tags: [Train]
+    sweep: {model: [a, b]}
+    command: "train {{@prep}} {{model}}"
+  eval:
+    into: 评测
+    sweep: {ckpt: "@train[*]", w: [1, 2]}
+    command: "eval {{ckpt}} {{w}}"
+`
 
-func (l *countingLane) SubmitJob(ctx context.Context, cfg job.JobConfig, opts SubmitOptions) (string, int, error) {
-	n := l.submits.Add(1)
-	l.received = cfg
-	if opts.Preflight != nil {
-		*opts.Preflight = preflight.Report{Results: []preflight.CheckResult{
-			{Name: "entry", Status: "warning", Detail: "t.py does not exist"}, {Name: "data_dirs", Status: "passed"}}}
-	}
-	return fmt.Sprintf("jb%08d", n), len(cfg.Tasks), nil
-}
-
-func newDraftBackend(t *testing.T) (*MultiBackend, *countingLane, *store.Store) {
+func newDraftHarness(t *testing.T) (*MultiBackend, *fakeFlowLane, *store.Store) {
 	t.Helper()
 	st, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	lane := &countingLane{v2PreviewLane: v2PreviewLane{UnavailableBackend: NewUnavailableBackend(nil)}}
-	m, err := NewMultiBackend(map[string]Backend{"a": lane}, st, "a")
+	lane := newFakeFlowLane(st)
+	m, err := NewMultiBackend(map[string]Backend{"fake": lane}, st, "fake")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.CreateProject(context.Background(), project.Config{ProjectName: "kl", Target: "a", WorkingDir: t.TempDir(), CmdTemplate: "python t.py {{args}}"}); err != nil {
+	ctx := context.Background()
+	if err := m.registry.Add(ctx, project.Config{ProjectName: "p", Target: "fake", WorkingDir: "/w",
+		Params: []project.ParamDef{{Name: "group", Scope: project.ScopeExternal}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateSection(ctx, "p", "main"); err != nil {
 		t.Fatal(err)
 	}
 	return m, lane, st
 }
 
-const sweepYAML = `
-project: kl
-name: kl sweep
-fixed_params: { lr: 0.000001 }
-sweep:
-  - method: grid
-    parameters: { kl: [0.0, 0.1], seed: [1, 2] }
-`
+func decisions(res *DraftResult) map[string]string {
+	out := map[string]string{}
+	for _, r := range res.Plan.Runs {
+		out[r.Key] = r.Decision
+	}
+	return out
+}
 
-func TestDraftCreateRetentionAndYAML(t *testing.T) {
+func markAll(t *testing.T, st *store.Store, status string) {
+	t.Helper()
+	if _, err := st.DB().Exec(`UPDATE runs SET status = ?`, status); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDraftSubmitMakesOneFlowRunWithTablesAndEdges(t *testing.T) {
+	m, lane, st := newDraftHarness(t)
 	ctx := context.Background()
-	m, lane, _ := newDraftBackend(t)
-	res, err := m.CreateDraft(ctx, DraftRequest{JobYAML: sweepYAML, SourcePath: "exp/kl.yaml"})
+	res, err := m.CreateDraft(ctx, DraftRequest{Source: draftFlow, SourcePath: "flows/lang.yaml"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Draft.Rows != 4 || res.Draft.Rev != 1 || res.Draft.Target != "a" || !strings.Contains(res.Table, "base (baseline)") {
-		t.Fatalf("draft = %+v\n%s", res.Draft, res.Table)
+	if !strings.HasPrefix(res.Draft.ID, "dr-") || res.Draft.New != 7 || res.Draft.Reused != 0 || res.Draft.Section != "main" {
+		t.Fatalf("draft = %+v", res.Draft)
 	}
-	if lane.submits.Load() != 0 {
-		t.Fatal("creating a draft must not submit")
+	if lane.previews != 1 || res.Preview == "" {
+		t.Fatalf("the draft carries the lane's preview: %d %q", lane.previews, res.Preview)
 	}
-	if _, err := m.CreateDraft(ctx, DraftRequest{JobYAML: "name: x\nfixed_params: {a: 1}"}); err == nil || !strings.Contains(err.Error(), "explicit project") {
-		t.Fatalf("project must be explicit, got %v", err)
+	sub, err := m.SubmitDraft(ctx, res.Draft.ID, DraftSubmitOptions{Rev: res.Draft.Rev, Note: "first"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(sub.FlowRunID, "fr-") || sub.NewRuns != 7 || sub.Reused != 0 {
+		t.Fatalf("submit = %+v", sub)
+	}
+	// Idempotent: the same draft again returns the same flow run.
+	again, err := m.SubmitDraft(ctx, res.Draft.ID, DraftSubmitOptions{})
+	if err != nil || !again.AlreadySubmitted || again.FlowRunID != sub.FlowRunID {
+		t.Fatalf("resubmit = %+v %v", again, err)
+	}
+	// …and the draft itself is gone.
+	if _, err := m.GetDraft(ctx, res.Draft.ID); !errors.Is(err, ErrDraftGone) {
+		t.Fatalf("submitted draft = %v", err)
 	}
 
-	// The editable YAML is stable: a draft made from it renders identically.
-	first, err := m.DraftYAML(ctx, res.Draft.ID)
+	detail, err := m.GetFlowRun(ctx, sub.FlowRunID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	again, err := m.CreateDraft(ctx, DraftRequest{JobYAML: string(first)})
+	if detail.FlowRun.Flow != "lang" || detail.FlowRun.Section != "main" || detail.FlowRun.Note != "first" || len(detail.Tasks) != 7 {
+		t.Fatalf("flow run = %+v (%d runs)", detail.FlowRun, len(detail.Tasks))
+	}
+	if len(detail.Steps) != 3 || detail.Steps[1].Table != "训练" || len(detail.Steps[2].Runs) != 4 {
+		t.Fatalf("steps = %+v", detail.Steps)
+	}
+	// prep→train×2 and train→eval×4: 6 read edges.
+	if len(detail.Edges) != 6 {
+		t.Fatalf("edges = %+v", detail.Edges)
+	}
+	// eval commands read the train run's directory; the external param
+	// stays out.
+	req := lane.requests[0]
+	var evalCmd string
+	for _, r := range req.Plan.Runs {
+		if r.Step == "eval" {
+			evalCmd = r.Command
+			if r.ExperimentID == "" {
+				t.Errorf("an eval run names its table in its environment")
+			}
+			break
+		}
+	}
+	if !strings.HasPrefix(evalCmd, "eval /data/") || !strings.Contains(evalCmd, "/"+sub.FlowRunID+"/tk-") || strings.Contains(evalCmd, "g1") {
+		t.Fatalf("eval command = %q", evalCmd)
+	}
+	exps, err := m.ListExperiments(ctx, "p")
+	if err != nil || len(exps) != 2 {
+		t.Fatalf("tables = %+v %v", exps, err)
+	}
+	ev, err := m.GetExperiment(ctx, exps[1].ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, _ := m.DraftYAML(ctx, again.Draft.ID)
-	body := func(b []byte) string {
-		s := string(b)
-		return s[strings.Index(s, "project:"):]
+	if ev.Name != "评测" || len(ev.Cells) != 4 || ev.Cells[0].Params["model"] != "a" || !flow.SameValue(ev.Cells[0].Params["w"], 1) || len(ev.FlowRuns) != 1 {
+		t.Fatalf("eval table = %+v", ev)
 	}
-	if body(first) != body(second) {
-		t.Fatalf("draft YAML not stable:\n%s\n---\n%s", first, second)
+	if _, ok := ev.Cells[0].Params["group"]; ok {
+		t.Fatal("an external param is not part of a cell")
+	}
+	tr, _ := m.GetExperiment(ctx, exps[0].ID)
+	if strings.Join(tr.Tags, ",") != "train" {
+		t.Fatalf("train tags = %v", tr.Tags)
+	}
+	// Upstreams for the executor: every eval run waits on one train run.
+	evRun := ev.Cells[0].Shown[0]
+	ups, err := st.RunUpstreams(ctx, evRun)
+	if err != nil || len(ups) != 1 || ups[0].Kind != "read" || !strings.HasPrefix(ups[0].TaskDir, "/data/") {
+		t.Fatalf("upstreams of %s = %+v %v", evRun, ups, err)
+	}
+	ins, err := m.RunInputs(ctx, evRun)
+	if err != nil || len(ins) != 1 || ins[0].Upstream != ups[0].RunID {
+		t.Fatalf("inputs = %+v %v", ins, err)
+	}
+}
+
+func TestDraftReuseAcrossSubmissions(t *testing.T) {
+	m, _, st := newDraftHarness(t)
+	ctx := context.Background()
+	first, _ := m.CreateDraft(ctx, DraftRequest{Source: draftFlow})
+	sub1, err := m.SubmitDraft(ctx, first.Draft.ID, DraftSubmitOptions{})
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	// Retention is by time, not count: five more open drafts all stay.
-	before, _ := m.ListDrafts(ctx, "kl")
-	for i := 0; i < 5; i++ {
-		if _, err = m.CreateDraft(ctx, DraftRequest{JobYAML: sweepYAML}); err != nil {
+	// Still running: the same file reuses everything (a running run is
+	// reused too) and submits a flow run of reused members only.
+	same, err := m.CreateDraft(ctx, DraftRequest{Source: draftFlow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if same.Draft.New != 0 || same.Draft.Reused != 7 {
+		t.Fatalf("same file while running = %+v", same.Draft)
+	}
+	sub2, err := m.SubmitDraft(ctx, same.Draft.ID, DraftSubmitOptions{})
+	if err != nil || sub2.NewRuns != 0 || sub2.Reused != 7 {
+		t.Fatalf("all-reused submit = %+v %v", sub2, err)
+	}
+	fr2, _ := st.GetFlowRun(ctx, sub2.FlowRunID)
+	if fr2.Status != "pending" || fr2.TotalRuns != 7 || fr2.Seq != 2 {
+		t.Fatalf("all-reused flow run = %+v", fr2)
+	}
+
+	// A changed eval command: train and prep reused, eval runs anew.
+	markAll(t, st, "success")
+	changed := strings.Replace(draftFlow, `"eval {{ckpt}} {{w}}"`, `"eval2 {{ckpt}} {{w}}"`, 1)
+	res, err := m.CreateDraft(ctx, DraftRequest{Source: changed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := decisions(res)
+	if d["prep#1"] != flow.DecisionReuse || d["train#2"] != flow.DecisionReuse || d["eval#1"] != flow.DecisionNew {
+		t.Fatalf("decisions = %v", d)
+	}
+	if note := res.Plan.Run("eval#1").Note; note != flow.NoteCommandChanged {
+		t.Fatalf("eval note = %q", note)
+	}
+
+	// A failed train run reruns, and its evals behind it.
+	if _, err := st.DB().Exec(`UPDATE runs SET status = 'failed' WHERE step = 'train' AND flow_run_id = ? AND params_json = '{}' AND id IN (SELECT id FROM runs WHERE step = 'train' ORDER BY rowid LIMIT 1)`, sub1.FlowRunID); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := m.CreateDraft(ctx, DraftRequest{Source: draftFlow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2 := decisions(res2)
+	if d2["train#1"] != flow.DecisionNew || d2["eval#1"] != flow.DecisionNew || d2["eval#2"] != flow.DecisionNew ||
+		d2["train#2"] != flow.DecisionReuse || d2["eval#3"] != flow.DecisionReuse {
+		t.Fatalf("after a failed train run = %v", d2)
+	}
+	sub3, err := m.SubmitDraft(ctx, res2.Draft.ID, DraftSubmitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The rerun cell's next execution is its v2.
+	runs, _ := st.FlowRunRuns(ctx, sub3.FlowRunID)
+	for _, r := range runs {
+		if r.FlowRunID == sub3.FlowRunID && r.Step == "train" && r.Version != 2 {
+			t.Fatalf("rerun train run is v%d", r.Version)
+		}
+	}
+}
+
+func TestRerunDraftAndGrouping(t *testing.T) {
+	m, lane, st := newDraftHarness(t)
+	ctx := context.Background()
+	res, _ := m.CreateDraft(ctx, DraftRequest{Source: draftFlow})
+	// Two shards per prep run; rev-checked.
+	if _, err := m.EditDraft(ctx, res.Draft.ID, DraftEdit{Rev: res.Draft.Rev + 1, Shards: map[string]int{"prep": 2}}); !errors.Is(err, ErrDraftConflict) {
+		t.Fatalf("stale rev = %v", err)
+	}
+	edited, err := m.EditDraft(ctx, res.Draft.ID, DraftEdit{Rev: res.Draft.Rev, Shards: map[string]int{"prep": 2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if edited.Draft.Rev != 2 || edited.Draft.New != 8 {
+		t.Fatalf("edited = %+v", edited.Draft)
+	}
+	if _, err := m.EditDraft(ctx, res.Draft.ID, DraftEdit{Rev: 2, Shards: map[string]int{"nope": 2}}); err == nil {
+		t.Fatal("a shard count for a step the flow lacks is refused")
+	}
+	sub, err := m.SubmitDraft(ctx, res.Draft.ID, DraftSubmitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prepShards int
+	for _, r := range lane.requests[0].Plan.Runs {
+		if r.Step == "prep" {
+			prepShards++
+			if r.ShardCount != 2 {
+				t.Fatalf("prep shard = %+v", r)
+			}
+		}
+		if r.Step == "train" && strings.Count(r.Command, "/data/") != 2 {
+			t.Fatalf("train reads both prep shards: %q", r.Command)
+		}
+	}
+	if prepShards != 2 {
+		t.Fatalf("prep shards = %d", prepShards)
+	}
+
+	// Rerun everything: a draft from the flow run with every run fresh.
+	markAll(t, st, "success")
+	rr, err := m.RerunDraft(ctx, RerunRequest{FlowRun: sub.FlowRunID, All: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rr.Draft.ParentFR != sub.FlowRunID || rr.Draft.Reused != 0 || rr.Draft.Shards["prep"] != 2 {
+		t.Fatalf("rerun-all draft = %+v", rr.Draft)
+	}
+	// Rerun one eval run: only it is fresh.
+	evalRun := ""
+	runs, _ := st.FlowRunRuns(ctx, sub.FlowRunID)
+	for _, r := range runs {
+		if r.Step == "eval" {
+			evalRun = r.ID
+			break
+		}
+	}
+	one, err := m.RerunDraft(ctx, RerunRequest{FlowRun: sub.FlowRunID, Runs: []string{evalRun}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if one.Draft.New != 1 || one.Draft.Reused != 6 {
+		t.Fatalf("rerun-one draft = %+v", one.Draft)
+	}
+}
+
+func TestDraftsExpireAndDiscard(t *testing.T) {
+	m, _, _ := newDraftHarness(t)
+	ctx := context.Background()
+	now := time.Now()
+	m.drafts().now = func() time.Time { return now }
+	res, err := m.CreateDraft(ctx, DraftRequest{Source: draftFlow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Draft.ExpiresAt != now.Add(DraftTTL).Unix() {
+		t.Fatalf("expires_at = %d", res.Draft.ExpiresAt)
+	}
+	now = now.Add(50 * time.Minute)
+	if _, err := m.GetDraft(ctx, res.Draft.ID); err != nil {
+		t.Fatalf("within the hour: %v", err)
+	}
+	now = now.Add(59 * time.Minute) // activity reset the clock at +50m
+	if _, err := m.GetDraft(ctx, res.Draft.ID); err != nil {
+		t.Fatalf("an hour after the last activity it is still there: %v", err)
+	}
+	now = now.Add(61 * time.Minute)
+	if _, err := m.GetDraft(ctx, res.Draft.ID); !errors.Is(err, ErrDraftGone) || !strings.Contains(err.Error(), "草稿已过期") {
+		t.Fatalf("expired draft = %v", err)
+	}
+	res2, _ := m.CreateDraft(ctx, DraftRequest{Source: draftFlow})
+	if err := m.DiscardDraft(ctx, res2.Draft.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.SubmitDraft(ctx, res2.Draft.ID, DraftSubmitOptions{}); !errors.Is(err, ErrDraftGone) {
+		t.Fatalf("a discarded draft cannot be submitted: %v", err)
+	}
+}
+
+func TestDraftPlanErrors(t *testing.T) {
+	m, _, _ := newDraftHarness(t)
+	ctx := context.Background()
+	for name, c := range map[string]struct{ src, want string }{
+		"unknown section": {strings.Replace(draftFlow, "section: main", "section: nope", 1), "runq section create"},
+		"zero runs":       {strings.Replace(draftFlow, `"@train[*]"`, `"@train[model=z]"`, 1), "no run of train has model=z"},
+		"unknown project": {strings.Replace(draftFlow, "project: p", "project: q", 1), "q"},
+	} {
+		if _, err := m.CreateDraft(ctx, DraftRequest{Source: c.src}); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: err = %v, want %q", name, err, c.want)
+		}
+	}
+}
+
+// What the CLI's draft and ps read beyond the plan: a grouping given when
+// the draft is made, the status of what is reused, the draft's own source,
+// and each run's table and cell number.
+func TestDraftGroupingAtCreateAndRunPlaces(t *testing.T) {
+	m, _, st := newDraftHarness(t)
+	ctx := context.Background()
+	if _, err := m.CreateDraft(ctx, DraftRequest{Source: draftFlow, Shards: map[string]int{"nope": 2}}); err == nil || !strings.Contains(err.Error(), "steps: prep, train, eval") {
+		t.Fatalf("a grouping of an unknown step names the steps: %v", err)
+	}
+	res, err := m.CreateDraft(ctx, DraftRequest{Source: draftFlow, Shards: map[string]int{"prep": 2}, Pack: map[string]int{"eval": 4}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Draft.Rev != 1 || res.Draft.New != 8 || res.Draft.Pack["eval"] != 4 || res.Source != draftFlow {
+		t.Fatalf("draft = %+v", res.Draft)
+	}
+	sub, err := m.SubmitDraft(ctx, res.Draft.ID, DraftSubmitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := m.GetFlowRun(ctx, sub.FlowRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Shards and shared jobs are said per step; train has neither.
+	for _, sv := range d.Steps {
+		want := map[string][2]int{"prep": {2, 0}, "eval": {0, 1}}[sv.Name]
+		if got := [2]int{sv.Shards, sv.Jobs}; got != want {
+			t.Errorf("%s: shards, jobs = %v, want %v", sv.Name, got, want)
+		}
+	}
+	cells := map[string]int{}
+	for _, r := range d.Tasks {
+		if r.Step == "prep" && (r.Table != "" || r.Cell != 0) {
+			t.Fatalf("a run out of every table has no cell: %+v", r)
+		}
+		if r.Cell > 0 {
+			cells[r.Table]++
+		}
+	}
+	if cells["训练"] != 2 || cells["评测"] != 4 {
+		t.Fatalf("cells by table = %v", cells)
+	}
+	// The four evals are one scheduler job; every other run has its own.
+	runs, err := st.ListRuns(ctx, store.RunFilter{FlowRunID: sub.FlowRunID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs := map[int64]int{}
+	for _, r := range runs {
+		if (r.SchedJobID != 0) != (r.Step == "eval") {
+			t.Errorf("%s run in scheduler job %d", r.Step, r.SchedJobID)
+		}
+		jobs[r.SchedJobID]++
+	}
+	if len(runs) != 8 || len(jobs) != 2 || jobs[0] != 4 {
+		t.Fatalf("%d runs, runs by scheduler job = %v", len(runs), jobs)
+	}
+	markAll(t, st, "success")
+	// The rerun keeps the grouping except where told otherwise.
+	rr, err := m.RerunDraft(ctx, RerunRequest{FlowRun: sub.FlowRunID, Shards: map[string]int{"prep": 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rr.Draft.Shards != nil || rr.Draft.Pack["eval"] != 4 || rr.Plan.Run("prep#1").ReusedStatus != "success" {
+		t.Fatalf("rerun draft = %+v %+v", rr.Draft, rr.Plan.Run("prep#1"))
+	}
+}
+
+// A flow is its section + name: a rerun stays with the flow it came from
+// even when the file names another section, so its history is reused.
+func TestRerunDraftKeepsTheFlowsSection(t *testing.T) {
+	m, _, st := newDraftHarness(t)
+	ctx := context.Background()
+	res, err := m.CreateDraft(ctx, DraftRequest{Source: draftFlow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := m.SubmitDraft(ctx, res.Draft.ID, DraftSubmitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	markAll(t, st, "success")
+	if err := m.MoveFlow(ctx, "p", "main", "lang", "unsorted"); err != nil {
+		t.Fatal(err)
+	}
+	rr, err := m.RerunDraft(ctx, RerunRequest{FlowRun: sub.FlowRunID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rr.Draft.Section != "unsorted" || rr.Draft.New != 0 || rr.Draft.Reused != 7 {
+		t.Fatalf("rerun draft = %+v", rr.Draft)
+	}
+}
+
+func TestPackRunsFillsJobsInOrderPerStep(t *testing.T) {
+	var runs []store.NewRun
+	add := func(step string, ids ...string) {
+		for _, id := range ids {
+			runs = append(runs, store.NewRun{Run: store.Run{ID: id, Step: step}})
+		}
+	}
+	add("a", "a1", "a2")
+	add("b", "b1", "b2", "b3")
+	add("a", "a3", "a4", "a5")
+	add("c", "c1", "c2")
+	got := fmt.Sprint(packRuns(runs, map[string]int{"a": 2, "b": 9, "c": 1}))
+	if got != "[[a1 a2] [b1 b2 b3] [a3 a4]]" { // a5 is left alone: a job of its own
+		t.Fatalf("packs = %s", got)
+	}
+	if packRuns(runs, nil) != nil {
+		t.Fatal("no grouping, no packs")
+	}
+}
+
+// A run's environment says which cell and version it is, under a name a
+// person can read; a script lists the table's runs with their directories.
+func TestRunsKnowTheirCellAndTablesListTheirRuns(t *testing.T) {
+	m, lane, st := newDraftHarness(t)
+	ctx := context.Background()
+	submit := func(src string) {
+		t.Helper()
+		res, err := m.CreateDraft(ctx, DraftRequest{Source: src, Shards: map[string]int{"prep": 2}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.SubmitDraft(ctx, res.Draft.ID, DraftSubmitOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if list, _ := m.ListDrafts(ctx, "kl"); len(list) != len(before)+5 {
-		t.Fatalf("open drafts = %d, want %d (no count cap)", len(list), len(before)+5)
+	describe := func() string {
+		var out []string
+		for _, r := range lane.requests[len(lane.requests)-1].Plan.Runs {
+			out = append(out, fmt.Sprintf("%s #%d v%d %s", r.Step, r.Cell, r.Version, r.Label))
+		}
+		return strings.Join(out, "\n")
 	}
-}
+	submit(draftFlow)
+	want := "prep #0 v0 prep shard 1/2\nprep #0 v0 prep shard 2/2\ntrain #1 v1 model=a\ntrain #2 v1 model=b\n" +
+		"eval #1 v1 model=a w=1\neval #2 v1 model=a w=2\neval #3 v1 model=b w=1\neval #4 v1 model=b w=2"
+	if got := describe(); got != want {
+		t.Fatalf("first submit:\n%s\nwant:\n%s", got, want)
+	}
+	key := map[string]string{}
+	at := func(r submitplan.RunSpec) string { return fmt.Sprintf("%s#%d", r.Step, r.Cell) }
+	for _, r := range lane.requests[0].Plan.Runs {
+		key[at(r)] = r.CellKey
+	}
+	// The failed ones again: the same cells, version 2.
+	if _, err := st.DB().Exec(`UPDATE runs SET status = CASE step WHEN 'eval' THEN 'failed' ELSE 'success' END`); err != nil {
+		t.Fatal(err)
+	}
+	submit(draftFlow)
+	if got := describe(); !strings.HasPrefix(got, "eval #1 v2 model=a w=1\n") {
+		t.Fatalf("second submit:\n%s", got)
+	}
+	for _, r := range lane.requests[1].Plan.Runs {
+		if r.CellKey == "" || r.CellKey != key[at(r)] {
+			t.Errorf("%s: cell key %q, was %q", at(r), r.CellKey, key[at(r)])
+		}
+	}
 
-func TestDraftExpiry(t *testing.T) {
-	m, _, st := newDraftBackend(t)
-	ctx := context.Background()
-	res, err := m.CreateDraft(ctx, DraftRequest{JobYAML: sweepYAML})
+	list, err := m.ListExperiments(ctx, "p")
 	if err != nil {
 		t.Fatal(err)
 	}
-	id := res.Draft.ID
-	if left := time.Until(time.Unix(res.Draft.ExpiresAt, 0)); left < 23*time.Hour || left > 25*time.Hour {
-		t.Fatalf("new draft expires in %v, want about a day", left)
-	}
-
-	// Kept longer by hand; an edit never pulls it back to a day.
-	v, err := m.ExpireDraft(ctx, id, "3d")
-	if err != nil {
-		t.Fatal(err)
-	}
-	three := v.ExpiresAt
-	if left := time.Until(time.Unix(three, 0)); left < 71*time.Hour {
-		t.Fatalf("3d keep expires in %v", left)
-	}
-	text, err := m.DraftYAML(ctx, id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	edited, err := m.EditDraft(ctx, id, strings.Replace(string(text), "kl sweep", "kl sweep 2", 1))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if edited.Draft.ExpiresAt != three {
-		t.Fatalf("edit moved a later expiry: %d -> %d", three, edited.Draft.ExpiresAt)
-	}
-
-	// never: kept until discarded or submitted, edits keep it kept.
-	if v, err = m.ExpireDraft(ctx, id, "never"); err != nil || v.ExpiresAt != 0 {
-		t.Fatalf("never: %+v %v", v, err)
-	}
-	if _, err := m.ExpireDraft(ctx, id, "soon"); err == nil {
-		t.Fatal("a non-duration keep should be refused")
-	}
-
-	// Past its expiry a draft is gone from list and lookup.
-	if _, err := st.DB().ExecContext(ctx, `UPDATE drafts SET expires_at = ? WHERE id = ?`, time.Now().Add(-time.Minute).Unix(), id); err != nil {
-		t.Fatal(err)
-	}
-	if list, _ := m.ListDrafts(ctx, "kl"); len(list) != 0 {
-		t.Fatalf("expired draft still listed: %d", len(list))
-	}
-	if _, err := m.GetDraft(ctx, id); !errors.Is(err, store.ErrDraftNotFound) || !strings.Contains(err.Error(), "runq draft expire") {
-		t.Fatalf("expired draft lookup: %v", err)
-	}
-}
-
-func TestDraftEditIsRevChecked(t *testing.T) {
-	ctx := context.Background()
-	m, _, _ := newDraftBackend(t)
-	res, err := m.CreateDraft(ctx, DraftRequest{JobYAML: sweepYAML})
-	if err != nil {
-		t.Fatal(err)
-	}
-	text, _ := m.DraftYAML(ctx, res.Draft.ID)
-	edited := strings.Replace(string(text), "{cell: base}", "{cell: B0, lr: 0.000003}", 1)
-
-	ok, err := m.EditDraft(ctx, res.Draft.ID, edited)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ok.Draft.Rev != 2 || !ok.Draft.Edited || !strings.Contains(ok.Table, "B0") {
-		t.Fatalf("edit not applied: %+v\n%s", ok.Draft, ok.Table)
-	}
-	if _, err := m.EditDraft(ctx, res.Draft.ID, edited); !errors.Is(err, store.ErrDraftChanged) {
-		t.Fatalf("stale rev must be refused, got %v", err)
-	}
-	bad := strings.Replace(edited, "rev: 1", "rev: 2", 1)
-	if _, err := m.EditDraft(ctx, res.Draft.ID, strings.Replace(bad, "{cell: seed=2", "{cell: B0", 1)); err == nil || !strings.Contains(err.Error(), "twice") {
-		t.Fatalf("invalid plan must be refused, got %v", err)
-	}
-	if _, err := m.EditDraft(ctx, res.Draft.ID, strings.Replace(bad, "project: kl", "project: other", 1)); err == nil {
-		t.Fatal("project is fixed")
-	}
-	if cur, _ := m.GetDraft(ctx, res.Draft.ID); cur.Draft.Rev != 2 {
-		t.Fatalf("refused edits must leave the draft alone, rev %d", cur.Draft.Rev)
-	}
-}
-
-func TestDraftSubmitIsIdempotent(t *testing.T) {
-	ctx := context.Background()
-	m, lane, st := newDraftBackend(t)
-	res, err := m.CreateDraft(ctx, DraftRequest{JobYAML: sweepYAML})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.SubmitDraft(ctx, res.Draft.ID, DraftSubmitOptions{Rev: 7}); !errors.Is(err, store.ErrDraftChanged) {
-		t.Fatalf("wrong rev must be refused, got %v", err)
-	}
-
-	var wg sync.WaitGroup
-	ids := make([]string, 5)
-	for i := range ids {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			r, err := m.SubmitDraft(ctx, res.Draft.ID[:5], DraftSubmitOptions{})
-			if err != nil {
-				t.Error(err)
-				return
+	for _, e := range list {
+		if e.Name != "评测" {
+			continue
+		}
+		runs, err := m.ExperimentRuns(ctx, e.ID)
+		if err != nil || len(runs) != 8 {
+			t.Fatalf("runs = %d, %v; want 4 cells × 2 versions", len(runs), err)
+		}
+		for i, r := range runs {
+			if r.Cell != i/2+1 || r.Version != i%2+1 || r.Shown != (r.Version == 2) || r.OutputDir != r.TaskDir+"/outputs" {
+				t.Errorf("run %d = %+v", i, r)
 			}
-			ids[i] = r.JobID
-		}(i)
-	}
-	wg.Wait()
-	if lane.submits.Load() != 1 {
-		t.Fatalf("concurrent submits made %d jobs, want 1", lane.submits.Load())
-	}
-	for _, id := range ids {
-		if id != ids[0] {
-			t.Fatalf("submits disagree on the job: %v", ids)
 		}
 	}
-	if lane.received.DraftID != res.Draft.ID || len(lane.received.Tasks) != 4 {
-		t.Fatalf("lane got %+v", lane.received)
-	}
-	again, err := m.SubmitDraft(ctx, res.Draft.ID, DraftSubmitOptions{})
-	if err != nil || !again.AlreadySubmitted || again.JobID != ids[0] {
-		t.Fatalf("resubmit = %+v, %v", again, err)
-	}
-	text, _ := m.DraftYAML(ctx, res.Draft.ID)
-	if _, err := m.EditDraft(ctx, res.Draft.ID, string(text)); !errors.Is(err, store.ErrDraftSubmitted) {
-		t.Fatalf("a submitted draft is frozen, got %v", err)
-	}
-	if err := m.DiscardDraft(ctx, res.Draft.ID); !errors.Is(err, store.ErrDraftSubmitted) {
-		t.Fatalf("a submitted draft cannot be discarded, got %v", err)
-	}
-	if n, _ := st.CountOpenDrafts(ctx); n != 0 {
-		t.Fatalf("open drafts = %d", n)
-	}
 }
 
-type hookLane struct {
-	*countingLane
-	hook     func(cfg job.JobConfig)
-	admitted job.JobConfig
-}
-
-func (l *hookLane) SubmitJob(ctx context.Context, cfg job.JobConfig, opts SubmitOptions) (string, int, error) {
-	id, n, err := l.countingLane.SubmitJob(ctx, cfg, opts)
-	l.admitted = cfg
-	if l.hook != nil {
-		l.hook(cfg)
-	}
-	return id, n, err
-}
-
-// An edit racing a submit waits for it and then finds the draft frozen:
-// the stored draft is the rev that was submitted.
-func TestDraftEditDuringSubmitWaits(t *testing.T) {
+// A failed shard runs again alone, and the cell stays whole: its new version
+// holds the new shard and the ones that stand, in the table, for what reads
+// it, and for the next rerun.
+func TestRerunOnlyTheFailedShard(t *testing.T) {
+	m, lane, st := newDraftHarness(t)
 	ctx := context.Background()
-	m, lane, _ := newDraftBackend(t)
-	d, err := m.CreateDraft(ctx, DraftRequest{JobYAML: sweepYAML})
-	if err != nil {
-		t.Fatal(err)
+	submit := func(res *DraftResult, err error) *DraftSubmitResult {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub, err := m.SubmitDraft(ctx, res.Draft.ID, DraftSubmitOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sub
 	}
-	raw, _ := m.DraftYAML(ctx, d.Draft.ID)
-	edited := strings.Replace(string(raw), "name: kl sweep", "name: changed during submit", 1)
-	editErr := make(chan error, 1)
-	m.targets["a"] = &hookLane{countingLane: lane, hook: func(job.JobConfig) {
-		go func() { _, err := m.EditDraft(ctx, d.Draft.ID, edited); editErr <- err }()
-		time.Sleep(20 * time.Millisecond) // let the edit reach the draft lock
-	}}
-	if _, err := m.SubmitDraft(ctx, d.Draft.ID, DraftSubmitOptions{Rev: 1}); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-editErr; !errors.Is(err, store.ErrDraftSubmitted) {
-		t.Fatalf("edit during submit = %v, want ErrDraftSubmitted", err)
-	}
-	got, _ := m.GetDraft(ctx, d.Draft.ID)
-	if got.Draft.Rev != 1 || got.Draft.Name != "kl sweep" {
-		t.Fatalf("stored draft = rev %d %q, want the submitted rev 1", got.Draft.Rev, got.Draft.Name)
-	}
-}
-
-// A submit whose caller goes away after the job landed still marks the
-// draft; and a retry over a landed-but-unmarked draft returns that job.
-func TestDraftSubmitSurvivesCancelAfterAdmission(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	m, lane, st := newDraftBackend(t)
-	d, err := m.CreateDraft(ctx, DraftRequest{JobYAML: sweepYAML})
-	if err != nil {
-		t.Fatal(err)
-	}
-	m.targets["a"] = &hookLane{countingLane: lane, hook: func(job.JobConfig) { cancel() }}
-	first, err := m.SubmitDraft(ctx, d.Draft.ID, DraftSubmitOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	again, err := m.SubmitDraft(context.Background(), d.Draft.ID, DraftSubmitOptions{})
-	if err != nil || !again.AlreadySubmitted || again.JobID != first.JobID || lane.submits.Load() != 1 {
-		t.Fatalf("retry = %+v, %v (admissions %d)", again, err, lane.submits.Load())
-	}
-
-	// The job row landed but the mark did not (the daemon died in between).
-	d2, err := m.CreateDraft(context.Background(), DraftRequest{JobYAML: sweepYAML})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := st.InsertJob(context.Background(), &store.JobRow{ID: "jblanded1", ProjectName: "kl", ConfigJSON: "{}", Status: "pending",
-		Target: "a", CreatedAt: time.Now(), TotalTasks: 4, DraftID: d2.Draft.ID}); err != nil {
-		t.Fatal(err)
-	}
-	res, err := m.SubmitDraft(context.Background(), d2.Draft.ID, DraftSubmitOptions{})
-	if err != nil || !res.AlreadySubmitted || res.JobID != "jblanded1" || res.TotalTasks != 4 || lane.submits.Load() != 1 {
-		t.Fatalf("submit over a landed job = %+v, %v (admissions %d)", res, err, lane.submits.Load())
-	}
-	if got, _ := m.GetDraft(context.Background(), d2.Draft.ID); got.Draft.Status != "submitted" {
-		t.Fatalf("draft status = %s", got.Draft.Status)
-	}
-}
-
-// updated_at is stored in ns; reads must agree with the create response.
-func TestDraftTimestampsAgree(t *testing.T) {
-	m, _, _ := newDraftBackend(t)
-	d, err := m.CreateDraft(context.Background(), DraftRequest{JobYAML: sweepYAML})
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := m.GetDraft(context.Background(), d.Draft.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Draft.UpdatedAt != d.Draft.UpdatedAt {
-		t.Fatalf("updated_at: create %d, reread %d", d.Draft.UpdatedAt, got.Draft.UpdatedAt)
-	}
-}
-
-// Drafts run preflight (they used to skip it): the result carries every
-// check, and a submit hands back its warnings without blocking.
-func TestDraftRunsPreflightAndSubmitWarns(t *testing.T) {
-	ctx := context.Background()
-	m, _, _ := newDraftBackend(t)
-	res, err := m.CreateDraft(ctx, DraftRequest{JobYAML: sweepYAML})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var entry *preflight.CheckResult
-	for i, c := range res.Preflight {
-		if c.Name == "entry" {
-			entry = &res.Preflight[i]
+	fail := func(id string) {
+		t.Helper()
+		if _, err := st.DB().Exec(`UPDATE runs SET status = CASE WHEN id = ? THEN 'failed' ELSE 'success' END`, id); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if entry == nil || entry.Status != "warning" || !strings.Contains(entry.Detail, "t.py does not exist") {
-		t.Fatalf("draft preflight: %+v", res.Preflight)
+	first := submit(m.CreateDraft(ctx, DraftRequest{Source: draftFlow, Shards: map[string]int{"train": 3}}))
+	a := map[int]string{} // model=a by shard
+	var ex string
+	runs, _ := st.FlowRunRuns(ctx, first.FlowRunID)
+	for _, r := range runs {
+		if r.Step == "train" && strings.HasSuffix(r.Command, " a") {
+			a[r.ShardIndex], ex = r.ID, r.ExperimentID
+		}
 	}
+	fail(a[1])
 
-	sub, err := m.SubmitDraft(ctx, res.Draft.ID, DraftSubmitOptions{})
+	res, err := m.RerunDraft(ctx, RerunRequest{FlowRun: first.FlowRunID})
 	if err != nil {
-		t.Fatalf("warnings must not block the submit: %v", err)
+		t.Fatal(err)
 	}
-	if len(sub.PreflightWarnings) != 1 || sub.PreflightWarnings[0].Name != "entry" {
-		t.Fatalf("submit warnings: %+v", sub.PreflightWarnings)
+	// One shard of model=a and the two evals that read it.
+	if res.Draft.New != 3 || strings.Join(res.Plan.Run("train#1").Kept, ",") != a[0]+",,"+a[2] {
+		t.Fatalf("draft = %+v, train#1 = %+v", res.Draft, res.Plan.Run("train#1"))
 	}
-}
+	second := submit(res, nil)
+	req := lane.requests[len(lane.requests)-1].Plan
+	var again string
+	for _, r := range req.Runs {
+		if r.Step == "train" {
+			if again != "" || r.ShardIndex != 1 || r.ShardCount != 3 {
+				t.Fatalf("train run = %+v", r)
+			}
+			again = r.RunID
+		}
+	}
+	for _, r := range req.Runs {
+		if r.Step == "eval" && !(strings.Contains(r.Command, a[0]) && strings.Contains(r.Command, again) && strings.Contains(r.Command, a[2]) && !strings.Contains(r.Command, a[1])) {
+			t.Fatalf("eval reads the shards that stand and the new one: %s", r.Command)
+		}
+	}
+	whole := []string{a[0], again, a[2]}
+	check := func(when, status string) {
+		t.Helper()
+		v, err := m.GetExperiment(ctx, ex)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := v.Cells[0]
+		shown := append([]string(nil), c.Shown...)
+		slices.Sort(shown)
+		if want := slices.Sorted(slices.Values(whole)); !slices.Equal(shown, want) {
+			t.Fatalf("%s: the table shows %v, want %v", when, shown, want)
+		}
+		if len(c.Versions) != 2 || c.Versions[0].Status != "failed" || c.Versions[1].Status != status || !slices.Equal(c.Versions[1].Runs, whole) {
+			t.Fatalf("%s: versions = %+v", when, c.Versions)
+		}
+		rows, err := m.ExperimentRuns(ctx, ex)
+		if err != nil || len(rows) != 7 { // 6 of the first flow run, 1 of the second
+			t.Fatalf("%s: %d rows %v", when, len(rows), err)
+		}
+	}
+	fail(a[1])
+	check("after the rerun", "success")
 
-// The draft page opens with the preview and preflight (re-planned), and its
-// YAML is the same rev as its table.
-func TestGetDraftPreviewCarriesPreviewAndYAML(t *testing.T) {
-	ctx := context.Background()
-	m, _, _ := newDraftBackend(t)
-	d, err := m.CreateDraft(ctx, DraftRequest{JobYAML: sweepYAML})
-	if err != nil {
+	// Nothing is missing now: the whole cell is reused, also from the first
+	// flow run, and --all starts every shard.
+	for _, fr := range []string{first.FlowRunID, second.FlowRunID} {
+		res, err := m.RerunDraft(ctx, RerunRequest{FlowRun: fr})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := res.Plan.Run("train#1"); res.Draft.New != 0 || !slices.Equal(r.Reused, whole) {
+			t.Fatalf("rerun of %s: %+v %+v", fr, res.Draft, r)
+		}
+	}
+	if all, err := m.RerunDraft(ctx, RerunRequest{FlowRun: second.FlowRunID, All: true}); err != nil || all.Draft.New != 11 || all.Plan.Run("train#1").Kept != nil {
+		t.Fatalf("--all: %+v %v", all, err)
+	}
+	// The table can still show the first flow run as it was.
+	if err := m.SelectFlowRun(ctx, ex, first.FlowRunID); err != nil {
 		t.Fatal(err)
 	}
-	plain, err := m.GetDraft(ctx, d.Draft.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if plain.Preview != "" || !strings.Contains(plain.YAML, "rev: 1") {
-		t.Fatalf("GetDraft: preview %q, yaml %q", plain.Preview, plain.YAML)
-	}
-	got, err := m.GetDraftPreview(ctx, d.Draft.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Preview == "" || len(got.Preflight) == 0 || got.YAML != plain.YAML {
-		t.Fatalf("GetDraftPreview: preview %q, preflight %v, yaml same rev: %v", got.Preview, got.Preflight, got.YAML == plain.YAML)
-	}
-}
-
-// A draft is the plan it was created with: the -t target that overrode the
-// file's target: and the job file's path both survive an unchanged edit,
-// and submit uses them.
-func TestDraftKeepsResolvedTargetAndSourceAcrossEdit(t *testing.T) {
-	ctx := context.Background()
-	st, err := store.Open(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	a := &countingLane{v2PreviewLane: v2PreviewLane{UnavailableBackend: NewUnavailableBackend(nil)}}
-	b := &countingLane{v2PreviewLane: v2PreviewLane{UnavailableBackend: NewUnavailableBackend(nil)}}
-	m, err := NewMultiBackend(map[string]Backend{"a": a, "b": b}, st, "a")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := m.CreateProject(ctx, project.Config{ProjectName: "kl", Target: "a", Targets: []string{"a", "b"},
-		WorkingDir: t.TempDir(), CmdTemplate: "python t.py {{args}}"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.CreateSection(ctx, "kl", "probe"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.AddSectionRule(ctx, "kl", "probe", "path", "experiments/probe/*"); err != nil {
-		t.Fatal(err)
-	}
-	d, err := m.CreateDraft(ctx, DraftRequest{JobYAML: "project: kl\ntarget: b\nfixed_params: {x: 1}\n",
-		Target: "a", SourcePath: "experiments/probe/job.yaml"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if d.Draft.Target != "a" || !strings.Contains(d.YAML, "target: a") || strings.Contains(d.YAML, "target: b") {
-		t.Fatalf("the editable YAML must say the draft's target a:\n%s", d.YAML)
-	}
-	edited, err := m.EditDraft(ctx, d.Draft.ID, d.YAML)
-	if err != nil {
-		t.Fatalf("saving the draft's own YAML unchanged: %v", err)
-	}
-	row, _ := st.GetDraft(ctx, d.Draft.ID)
-	if !strings.Contains(row.ConfigJSON, `"source_path":"experiments/probe/job.yaml"`) {
-		t.Fatalf("edit dropped the source path: %s", row.ConfigJSON)
-	}
-	if !strings.Contains(edited.Preview, "section: probe (rule") {
-		t.Fatalf("the path rule must still place the edited draft:\n%s", edited.Preview)
-	}
-	if _, err := m.SubmitDraft(ctx, d.Draft.ID, DraftSubmitOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	if a.submits.Load() != 1 || b.submits.Load() != 0 {
-		t.Fatalf("submit went to a=%d b=%d, want the draft's target a", a.submits.Load(), b.submits.Load())
-	}
-	if a.received.Target != "a" || a.received.SectionID == "" {
-		t.Fatalf("submitted target %q section %q", a.received.Target, a.received.SectionID)
-	}
-}
-
-// The draft names its cells as submit's plan does: a scope: scheduler param
-// is not in a generated name, and the table, rows and YAML agree.
-func TestDraftCellNamesSkipSchedulerParams(t *testing.T) {
-	ctx := context.Background()
-	m, lane, _ := newDraftBackend(t)
-	if err := m.CreateProject(ctx, project.Config{ProjectName: "hp", Target: "a", WorkingDir: t.TempDir(), CmdTemplate: "python t.py {{args}}",
-		Params: []project.ParamDef{{Name: "h_rt", Type: "int", Scope: "scheduler"}, {Name: "lr", Type: "float"}}}); err != nil {
-		t.Fatal(err)
-	}
-	d, err := m.CreateDraft(ctx, DraftRequest{JobYAML: "project: hp\nsweep:\n  - method: list\n    parameters: {lr: [0.1, 0.2], h_rt: [1, 2]}\n"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(d.Rows) != 2 || d.Rows[0].Run != "base" || d.Rows[1].Run != "lr=0.2" {
-		t.Fatalf("rows = %+v", d.Rows)
-	}
-	if strings.Contains(d.YAML, "cell: h_rt") || !strings.Contains(d.YAML, "cell: lr=0.2") ||
-		slices.Contains(d.Plan.Columns, "h_rt") || len(d.Plan.Scheduler) != 1 || d.Plan.Scheduler[0] != [2]string{"h_rt", "1 / 2"} ||
-		!strings.Contains(d.Table, "scheduler: h_rt=1 / 2") {
-		t.Fatalf("table/YAML disagree with the rows:\n%s\n%s\n%+v", d.Table, d.YAML, d.Plan)
-	}
-	if _, err := m.SubmitDraft(ctx, d.Draft.ID, DraftSubmitOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	if got := lane.received.Tasks; len(got) != 2 || got[1].Run != "lr=0.2" {
-		t.Fatalf("submitted cells = %+v", got)
-	}
-	_, err = m.CreateDraft(ctx, DraftRequest{JobYAML: "project: hp\nsweep:\n  - method: grid\n    parameters: {lr: [0.1], h_rt: [1, 2]}\n"})
-	if err == nil || !strings.Contains(err.Error(), "differ only in scheduler params (h_rt)") {
-		t.Fatalf("one cell planned twice must be a plan error, got %v", err)
-	}
-}
-
-// A draft whose cell names repeat the experiment name says so while the
-// agent reads it.
-func TestDraftWarnsCellNamesRepeatExperiment(t *testing.T) {
-	m, _, _ := newDraftBackend(t)
-	yamlText := "project: kl\nname: kl sweep\nfixed_params: { lr: 0.000001 }\ncells:\n  - {cell: kl sweep base, kl: 0.0}\n  - {cell: kl sweep strong, kl: 0.1}\n"
-	res, err := m.CreateDraft(context.Background(), DraftRequest{JobYAML: yamlText})
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, w := range res.Warnings {
-		found = found || strings.Contains(w, `repeat the experiment name "kl sweep"`)
-	}
-	if !found {
-		t.Fatalf("warnings = %v", res.Warnings)
+	if v, _ := m.GetExperiment(ctx, ex); !slices.Contains(v.Cells[0].Shown, a[1]) || slices.Contains(v.Cells[0].Shown, again) {
+		t.Fatalf("selected flow run shows %v", v.Cells[0].Shown)
 	}
 }

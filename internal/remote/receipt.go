@@ -103,7 +103,7 @@ func readSubmitReceipt(fsys rfs.FS, taskDir string) (submitReceipt, error) {
 }
 
 // launchAttemptAt is when the scheduler last handed the task to the launcher.
-func launchAttemptAt(tk store.TaskRow) time.Time {
+func launchAttemptAt(tk store.Run) time.Time {
 	if e, ok := store.CurrentTaskTimes(tk)["dispatch_started_at"]; ok && e.At > 0 {
 		return time.Unix(e.At, 0)
 	}
@@ -113,11 +113,11 @@ func launchAttemptAt(tk store.TaskRow) time.Time {
 // settleFromReceipt settles an interrupted launch from its submit receipt.
 // settled reports that the task is handled for this pass. Called under
 // lifecycleMu; the row is re-read so a verdict that landed first wins.
-func (b *Backend) settleFromReceipt(ctx context.Context, loaded store.TaskRow) (settled bool, err error) {
+func (b *Backend) settleFromReceipt(ctx context.Context, loaded store.Run) (settled bool, err error) {
 	if loaded.Status != "unknown" || loaded.ExternalID != "" {
 		return false, nil
 	}
-	row, err := b.Store.GetTask(ctx, loaded.ID)
+	row, err := b.Store.GetRun(ctx, loaded.ID)
 	if err != nil || row == nil {
 		return false, err
 	}
@@ -125,14 +125,18 @@ func (b *Backend) settleFromReceipt(ctx context.Context, loaded store.TaskRow) (
 	if tk.Status != "unknown" || tk.ExternalID != "" || !strings.Contains(tk.FailureDetail, launchReceiptMarker) {
 		return false, nil
 	}
-	r, err := readSubmitReceipt(rfs.WithContext(b.FS, ctx), tk.TaskDir)
+	dir, err := b.receiptDir(ctx, tk)
+	if err != nil {
+		return false, fmt.Errorf("task %s: %w", tk.ID, err)
+	}
+	r, err := readSubmitReceipt(rfs.WithContext(b.FS, ctx), dir)
 	if err != nil {
 		return false, fmt.Errorf("task %s: %w", tk.ID, err)
 	}
 	return b.applySubmitReceipt(ctx, tk, r)
 }
 
-func (b *Backend) applySubmitReceipt(ctx context.Context, tk store.TaskRow, r submitReceipt) (bool, error) {
+func (b *Backend) applySubmitReceipt(ctx context.Context, tk store.Run, r submitReceipt) (bool, error) {
 	switch {
 	case r.finished && r.code == 0:
 		extID, perr := utils.ExtractSubmitID(r.out, b.Cfg.SubmitIDRegex)
@@ -143,20 +147,20 @@ func (b *Backend) applySubmitReceipt(ctx context.Context, tk store.TaskRow, r su
 		fields := store.ControllerTime(tk, "submitted_at", time.Now())
 		fields["external_id"] = extID
 		fields["failure_detail"] = nil
-		store.FenceTaskStatusUpdate(fields, tk)
-		if err := b.Store.UpdateTaskStatus(ctx, tk.ID, "pending", fields); err != nil {
-			if errors.Is(err, store.ErrTaskStatusConflict) {
+		store.FenceRunStatusUpdate(fields, tk)
+		if err := b.Store.UpdateRunStatus(ctx, tk.ID, "pending", fields); err != nil {
+			if errors.Is(err, store.ErrRunStatusConflict) {
 				return true, nil // a newer durable status superseded this receipt
 			}
 			return false, fmt.Errorf("adopt job %s for %s: %w", extID, tk.ID, err)
 		}
-		opLog("SUBMIT RECOVERED task=%s job=%s ext=%s (from its submit receipt)", tk.ID, tk.JobID, extID)
+		opLog("SUBMIT RECOVERED task=%s job=%s ext=%s (from its submit receipt)", tk.ID, tk.FlowRunID, extID)
 		if ru, ok := b.Finisher.(interface{ ResumeUnknown(taskID string) }); ok {
 			ru.ResumeUnknown(tk.ID)
 		}
 		return true, nil
 	case r.finished:
-		opLog("SUBMIT REJECTED task=%s job=%s exit=%d (from its submit receipt)", tk.ID, tk.JobID, r.code)
+		opLog("SUBMIT REJECTED task=%s job=%s exit=%d (from its submit receipt)", tk.ID, tk.FlowRunID, r.code)
 		detail := fmt.Sprintf("submit %s rejected (exit %d), from its submit receipt:\n%s", tk.ID, r.code, strings.TrimSpace(r.out))
 		return true, b.persistDecision(ctx, tk, Decision{Status: "failed", Source: SourceSubmit},
 			map[string]any{"failure_detail": detail, "finished_at": nowUnix()})
@@ -169,7 +173,7 @@ func (b *Backend) applySubmitReceipt(ctx context.Context, tk store.TaskRow, r su
 	if !ok {
 		return false, nil
 	}
-	opLog("SUBMIT NEVER STARTED task=%s job=%s: returned to the queue", tk.ID, tk.JobID)
+	opLog("SUBMIT NEVER STARTED task=%s job=%s: returned to the queue", tk.ID, tk.FlowRunID)
 	rq.RequeueUnknown(tk.ID)
 	return true, nil
 }

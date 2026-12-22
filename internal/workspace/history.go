@@ -127,12 +127,26 @@ func QueryExactFramesAt(ctx context.Context, fsys rfs.FS, dir, stream, by string
 	if !historyStream.MatchString(stream) || stream == "metrics" {
 		return nil, fmt.Errorf("invalid history stream")
 	}
+	if ats == nil {
+		return queryExactHistory(ctx, fsys, dir, stream, by, 2, nil)
+	}
 	return queryExactHistory(ctx, fsys, dir, stream, by, 2, ats)
 }
-func queryExactHistory(ctx context.Context, fsys rfs.FS, dir, stream, by string, count int, ats []float64) (*ExactHistory, error) {
+
+// QueryCurves reads the named curves whole, at most count points each.
+func QueryCurves(ctx context.Context, fsys rfs.FS, dir string, keys []string, count int) (*ExactHistory, error) {
+	return queryExactHistory(ctx, fsys, dir, "metrics", "step", count, keys)
+}
+
+// queryExactHistory runs history.py; pick (JSON) is the frame coordinates
+// of a results stream or the curve names of the metrics one, nil for all.
+func queryExactHistory(ctx context.Context, fsys rfs.FS, dir, stream, by string, count int, pick any) (*ExactHistory, error) {
 	args := []string{"-c", exactHistoryScript, dir, stream, strconv.Itoa(count), by}
-	if ats != nil {
-		raw, _ := json.Marshal(ats)
+	if pick != nil {
+		raw, err := json.Marshal(pick)
+		if err != nil {
+			return nil, err
+		}
 		args = append(args, string(raw))
 	}
 	stdout, stderr, code, err := fsys.Exec(ctx, "python3", args...)

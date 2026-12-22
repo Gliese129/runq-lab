@@ -25,12 +25,12 @@ import (
 // target filesystem that is one du Exec and one df Exec; the dry run also
 // records each terminal job's usage (job_usage) while its checkpoints are
 // still there.
-func cleanCheckpoints(ctx context.Context, st *store.Store, resolveFS func(store.TaskRow) (rfs.FS, error),
-	tasks []store.TaskRow, preview []CleanPreviewItem, dryRun bool) *CleanResult {
+func cleanCheckpoints(ctx context.Context, st *store.Store, resolveFS func(store.Run) (rfs.FS, error),
+	tasks []store.Run, preview []CleanPreviewItem, dryRun bool) *CleanResult {
 	type group struct {
 		target string
 		fs     rfs.FS
-		tasks  []store.TaskRow
+		tasks  []store.Run
 	}
 	var order []string
 	var failures []string
@@ -75,12 +75,12 @@ func cleanCheckpoints(ctx context.Context, st *store.Store, resolveFS func(store
 		jobDir := map[string]string{}
 		for _, t := range g.tasks {
 			ckDirs = append(ckDirs, workspace.CheckpointsDir(t.TaskDir))
-			j := jobs[t.JobID]
+			j := jobs[t.FlowRunID]
 			if j == nil {
-				j = &CheckpointJob{JobID: t.JobID, Project: t.ProjectName, Target: g.target}
-				jobs[t.JobID] = j
-				jobOrder = append(jobOrder, t.JobID)
-				jobDir[t.JobID] = path.Dir(t.TaskDir)
+				j = &CheckpointJob{JobID: t.FlowRunID, Project: t.ProjectName, Target: g.target}
+				jobs[t.FlowRunID] = j
+				jobOrder = append(jobOrder, t.FlowRunID)
+				jobDir[t.FlowRunID] = path.Dir(t.TaskDir)
 			}
 			j.Tasks++
 		}
@@ -92,7 +92,7 @@ func cleanCheckpoints(ctx context.Context, st *store.Store, resolveFS func(store
 		}
 		use, merr := diskspace.Measure(ctx, g.fs, measure...)
 		for _, t := range g.tasks {
-			j := jobs[t.JobID]
+			j := jobs[t.FlowRunID]
 			if merr != nil {
 				j.Bytes, j.Files = -1, -1
 				continue
@@ -149,7 +149,7 @@ func cleanCheckpoints(ctx context.Context, st *store.Store, resolveFS func(store
 // the attempt that was selected. The rest come back as skipped.
 // Returns the dirs emptied, the dirs handed to rm, the number of jobs among
 // them, the skipped tasks and the failures.
-func deleteCheckpointsGuarded(ctx context.Context, st *store.Store, fsys rfs.FS, tasks []store.TaskRow) (int, []string, int, []CleanSkip, []string) {
+func deleteCheckpointsGuarded(ctx context.Context, st *store.Store, fsys rfs.FS, tasks []store.Run) (int, []string, int, []CleanSkip, []string) {
 	const batch = 100
 	var (
 		cleaned  int
@@ -167,7 +167,7 @@ func deleteCheckpointsGuarded(ctx context.Context, st *store.Store, fsys rfs.FS,
 		_ = st.WithTaskLocks(ids, func() error {
 			var dirs []string
 			for _, t := range chunk {
-				current, err := st.GetTask(ctx, t.ID)
+				current, err := st.GetRun(ctx, t.ID)
 				if err != nil {
 					failures = append(failures, fmt.Sprintf("task %s: could not re-check its status, checkpoints kept: %v", t.ID, err))
 					continue
@@ -178,11 +178,11 @@ func deleteCheckpointsGuarded(ctx context.Context, st *store.Store, fsys rfs.FS,
 						status = current.Status
 					}
 					slog.Info("clean: skipping checkpoints of a task no longer cleanable", "task", t.ID, "reason", why)
-					skipped = append(skipped, CleanSkip{TaskID: t.ID, JobID: t.JobID, Status: status, Reason: why})
+					skipped = append(skipped, CleanSkip{TaskID: t.ID, JobID: t.FlowRunID, Status: status, Reason: why})
 					continue
 				}
 				dirs = append(dirs, workspace.CheckpointsDir(t.TaskDir))
-				jobs[t.JobID] = true
+				jobs[t.FlowRunID] = true
 			}
 			if len(dirs) == 0 {
 				return nil
@@ -203,11 +203,11 @@ func recordJobUsage(ctx context.Context, st *store.Store, jobID string, u disksp
 	if u.Bytes == 0 && u.Files == 0 {
 		return // not on disk
 	}
-	jr, err := st.GetJob(ctx, jobID)
-	if err != nil || jr == nil || !store.IsTerminalJobStatus(jr.Status) {
+	jr, err := st.GetFlowRun(ctx, jobID)
+	if err != nil || jr == nil || !store.IsTerminalFlowRunStatus(jr.Status) {
 		return
 	}
-	rows, err := st.ListTasks(ctx, store.TaskFilter{JobID: jobID})
+	rows, err := st.ListRuns(ctx, store.RunFilter{FlowRunID: jobID})
 	if err != nil {
 		return
 	}
@@ -220,7 +220,7 @@ func recordJobUsage(ctx context.Context, st *store.Store, jobID string, u disksp
 	if n == 0 {
 		return
 	}
-	_ = st.UpsertJobUsage(ctx, store.JobUsage{JobID: jobID, Bytes: u.Bytes, Files: u.Files, TaskCount: n, MeasuredAt: time.Now()})
+	_ = st.UpsertFlowRunUsage(ctx, store.FlowRunUsage{FlowRunID: jobID, Bytes: u.Bytes, Files: u.Files, RunCount: n, MeasuredAt: time.Now()})
 }
 
 // deleteCheckpointContents empties each existing checkpoints dir (dotfiles

@@ -1,12 +1,12 @@
 # Views: choose the shortest route
 
-Often no view is needed: write results with `runq.stats` and the experiment's
-Results tab (and `runq view --experiment <ex…>`) lays each section out from what
+Often no view is needed: write results with `runq.stats` and the table's
+Results tab (and `runq view --experiment ex-…`) lays each section out from what
 the rows say. Declare a view when the researcher wants a different table.
 Declare a view once. At later checks read `runq view <name>`; inspect source
 freshness/attention, then fetch logs only for actionable IDs.
 
-Name a view like an experiment: a `title:` of a few words saying what it shows,
+Name a view like a table: a `title:` of a few words saying what it shows,
 without the round or study the section already says (filed under F-round:
 `math-dev40 by update`, not `F round: math-dev40 by monitor update`), and
 `tags:` with the kind of table and the benchmark (`tags: [eval, math-dev40]`),
@@ -34,7 +34,7 @@ runq.result({"correct": correct, "scored": scored, "total": total},
 
 ## Default views (no YAML)
 
-Each (scoring script, section) gets a view laid out from the rows themselves:
+Each (scoring script, section) of a table gets a view laid out from the rows themselves:
 
 - **One index axis** (a `runq.stats` series, e.g. `k` from `pass_at_k`): rows =
   metrics, columns = the index values, plus a chart along the index — one line per
@@ -42,15 +42,15 @@ Each (scoring script, section) gets a view laid out from the rows themselves:
 - **No index axis**: a metric / value list, no chart.
 - **Two or more index axes**: a plain table with the axes as row keys, no chart.
 
-Several cells add one row key, `cell` (the cell's name; rows grouped by metric,
-then cell). Params are not row keys in a default view — the name is the cell's
-identity, so a short, telling cell name makes the table readable; for a column
-per param, save the spec and write `rows: [param.<name>]`. Every value prints with its own `show` (± stderr, ± std, [CI95], n), `unit`
+Several cells add one row key, `cell` (`#1`, `#2`, …; rows grouped by metric, then
+cell). `#n` says little on its own: for a table the researcher reads, save the
+spec and replace `cell` by the params that tell the rows apart,
+`rows: [param.kl, param.seed]`. In tables moved from the older model the former
+cell name is `param.cell`. Every value prints with its own `show` (± stderr, ± std, [CI95], n), `unit`
 (pct) and `better` (the best cell per metric and column is bold): the value in
 full, the error with two significant digits (`43.05% ± 2.3%`; hover shows it in
 full). Metrics keep the order of the section's first call.
-`runq view --experiment <ex…> --spec` prints these views as view YAML (with
-`producer:` naming whose rows they read) — save one,
+`runq view --experiment ex-… --spec` prints these views as view YAML — save one,
 edit it (e.g. `format: pct2` on a column for fixed decimals), then `runq view <file>`.
 
 **Keep the data contract stable.** Each source/section freezes its first axis and
@@ -62,8 +62,8 @@ sorted key names. Prefer explicit names for long-lived views.
 and the section signature. Include split/condition/seed/shard when they differ.
 The controller retains the latest snapshot per source/section/identity without a
 10k cap; raw history stays on the source filesystem. Within a source use step,
-then timestamp/file order. Across version/experiment sources use timestamp, then source ID;
-a new version's step zero can replace an older version's step 1000. Never add repeated
+then timestamp/file order. Across runs and tables use timestamp, then source ID;
+a new run's step zero can replace an older run's step 1000. Never add repeated
 snapshots together or silently merge old missing values into a new snapshot.
 
 ## Progress
@@ -95,11 +95,11 @@ rows, values and sources (`--detail` adds chart specs, formats and per-cell stat
 File a view under the project section of the study it reports on:
 `runq section move <section> --view <name>` (the researcher can also drag it there on
 the dashboard; "unsorted" makes it project-level again). A filed view reads every
-experiment in that section, so new experiments and `--into` cells join it; list extra
-ids in `jobs:` for a baseline from another section. A project-level view shows on every
-section; leave `jobs` out (the CLI then uses the latest experiment) and pass
-`--experiment <id>` (repeatable) to render for specific experiments. The experiment
-page's Results tab renders the views of its section and the project-level ones.
+table in that section, so new tables and cells join it; list extra
+`ex-…` ids in `jobs:` for a baseline from another section. A project-level view shows on
+every section; name its tables in `jobs: [ex-…]`, or leave it out (the CLI then uses the
+latest table) and pass `--experiment ex-…` (repeatable) to render for specific ones. A
+table page's Results tab renders the views of its section and the project-level ones.
 `--project` disambiguates names. `--wide` adds provenance.
 
 Rows must cover every identity axis. `expect` must cover exactly every row axis;
@@ -108,13 +108,14 @@ False/unknown column `when` hides the value. Type comparisons are strict.
 Use `group: [generation, eval]` only when their axis schemas match; qualify
 ambiguous metric names (`eval.scored`). No arbitrary functions in expressions.
 
-For sharded counters use `extra: [{name: Generated, experiment: ex123,
+For sharded counters use `extra: [{name: Generated, job: ex-9d2796ad,
 value: 'metric:generated:sum', format: int}]`. The explicit sum combines each
 source's latest value. An unqualified `metric:generated` selects the newest value.
 
 ## Paper table / plot
 
-Add these to a table whose rows include method, dataset and seed:
+Add these to a view whose rows include method, dataset and seed (axes of
+`runq.result`; a cell's param is `param.seed`, here and in `rows`):
 
 ```yaml
 aggregate: {over: [seed], stat: mean_std}
@@ -179,59 +180,60 @@ Scripts run on the project's default target in its working_dir/environment.
 Only run short summaries on login nodes. Expired sources run on demand;
 `--refresh` forces refresh. One execution per view at a time; stdout ≤2 MiB.
 Failures retain the last good value/time and display the last 20 stderr lines.
-Put expensive work in a task or a scoring script and write `runq.result` rows.
+Put expensive work in a step of the flow and write `runq.result` rows.
 
-## Scoring scripts (runq.experiment)
+## Scoring
 
-Scoring that is not part of training (an LLM judge, an offline evaluator) is a
-plain script you start yourself where the experiment dir is readable — login node or a
-CPU node in your own iqrsh/tmux; runq does not start, watch or stop it.
+Scoring (an offline evaluator, an LLM judge) is a step that reads the runs it
+scores and writes `runq.result`. Its results fill its own table, the scored runs'
+params come along as columns, and what is scored once is not scored again:
 
-Worked example: cells [base, A1] × [ja, en] (params `model`, `lang`), 125 PolyMath
-high problems × 16 samples each. The language is a cell param, not part of a
-metric name; delivery rate is pass@k over answers that are correct *and* in the
-asked language:
+```yaml
+steps:
+  generate:
+    into: samples
+    sweep: {model: [base, A1], lang: [ja, en]}
+    command: python generate.py --model {{model}} --lang {{lang}}
+  score:
+    into: PolyMath high
+    sweep: {run: "@generate[*]"}
+    command: python score.py {{run}}/outputs/polymath_high.jsonl
+```
 
 ```python
-import json
+# score.py — 125 problems × 16 samples per run
+import json, sys
 import numpy as np
 import runq
 from runq import stats
 
-exp = runq.experiment("/gs/work/kl/ex123")          # the experiment dir (holds job.json)
-for cell in exp.cells:                              # base-ja, base-en, A1-ja, A1-en
-    v = cell.selected
-    if v.status != "success":
-        continue
-    rows = [json.loads(l) for l in open(v.output_dir / "polymath_high.jsonl")]
-    correct = np.array([r["correct"] for r in rows], dtype=bool)   # (125, 16)
-    lang_ok = np.array([r["lang_ok"] for r in rows], dtype=bool)   # answer in cell.params["lang"]
-    v.result({"准确率": stats.pass_at_k(correct, unit=stats.PCT),
-              "交付率": stats.pass_at_k(correct & lang_ok, unit=stats.PCT)},
-             section="PolyMath high")
+runq.context()
+rows = [json.loads(l) for l in open(sys.argv[1])]
+correct = np.array([r["correct"] for r in rows], dtype=bool)   # (125, 16)
+lang_ok = np.array([r["lang_ok"] for r in rows], dtype=bool)   # answer in the asked language
+runq.result({"准确率": stats.pass_at_k(correct, unit=stats.PCT),
+             "交付率": stats.pass_at_k(correct & lang_ok, unit=stats.PCT)},
+            section="PolyMath high")
 ```
 
 One call writes a row per k (1, 2, 4, 8, 16) with stderr across problems. The
 Results tab then shows one table — rows 准确率 / 交付率 × the four cells, columns
-k — and one chart per metric with a line and a stderr band per cell. Diagnostics
-(token counts, format errors) go in a section of their own, e.g.
-`section="diagnostics"`, so the main table stays the one the researcher reads.
+k — and one chart per metric with a line and a stderr band per cell. The language is a
+cell param, not part of a metric name. Diagnostics (token counts, format errors) go in
+a section of their own, e.g. `section="diagnostics"`, so the main table stays the
+one the researcher reads.
 
-`v.result` is `runq.result` for that version, appended to
-`<task_dir>/results.<producer>.jsonl` (producer = script name). runq ingests it
-as source `<tk…>@<producer>` within 5 min (30 s while versions run) for experiments
-unfinished or from the last 14 days; `--fresh` on a command ingests at once and
-covers older experiments. The rows carry the version's
-params, so `rows: [param.…]` lines scores up with the sweep. job.json is
-rewritten when the experiment changes; a script waiting for versions re-reads
-`runq.experiment(...)` and decides itself when to stop. Keep a list of scored versions in
-the script's own output dir so a restart skips them.
+To score runs that exist already, add the step to their flow file and draft it: the
+runs it reads are reused and only the scoring runs. From another flow, name them:
+`{{@tk-…}}`. Scoring that is cheap and quick can go at the end of the script itself.
+To add scores to the scored runs' own table instead, write them back with
+`runq.read_run(dir).result(...)` (`references/sdk.md`).
 
 ## Errors → corrections
 
 - Unknown/ambiguous field → read available fields; qualify the metric section.
 - Rows missing identity / expect mismatch → include all axes in rows and expect.
 - Section key warning → fix the writer to emit every key, null when unknown.
-- No data yet → check selected experiments, section, expected axes; for a scoring script, that `results.<producer>.jsonl` exists in the task dirs (and `--fresh` for an old experiment).
+- No data yet → check the selected tables, section, expected axes; `runq ps fr-… --fresh` reads rows written back moments ago.
 - Unconfirmed observation → report last observed time; inspect connection/source.
-- Failed version → read the error, fix, then `runq draft job.yaml --into <ex…>` with the same cell name (a new version); there is no in-place retry.
+- Failed run → read the error, fix, then `runq draft --from fr-…`; there is no in-place retry.

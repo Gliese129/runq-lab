@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-func observationTimeFields(tk store.TaskRow, sf statusFile, pr ProbeResult) map[string]any {
+func observationTimeFields(tk store.Run, sf statusFile, pr ProbeResult) map[string]any {
 	events := map[string]store.TimeEvidence{}
 	add := func(name string, at int64, source string, estimated bool) {
 		if at > 0 {
@@ -30,7 +30,7 @@ func observationTimeFields(tk store.TaskRow, sf statusFile, pr ProbeResult) map[
 	add("scheduler_finished_at", pr.FinishedAt, "scheduler", false)
 	return store.TimingFields(tk, events)
 }
-func (b *Backend) applyTimeOnly(ctx context.Context, tk store.TaskRow, fields map[string]any) error {
+func (b *Backend) applyTimeOnly(ctx context.Context, tk store.Run, fields map[string]any) error {
 	if len(fields) == 0 {
 		return nil
 	}

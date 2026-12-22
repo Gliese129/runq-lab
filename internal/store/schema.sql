@@ -1,178 +1,271 @@
 -- runq SQLite schema
 
 CREATE TABLE IF NOT EXISTS projects (
-    name         TEXT PRIMARY KEY,    -- renamable label; jobs/tasks/views carry it denormalized
-    id           TEXT,                -- immutable "pj…" id (unique index added by Migrate)
+    name         TEXT PRIMARY KEY,    -- renamable label; flows/runs/views carry it denormalized
+    id           TEXT NOT NULL UNIQUE, -- immutable "pj-…" id
     config_json  TEXT NOT NULL,       -- serialized project.Config as JSON
     created_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
     archived_at  INTEGER              -- Unix timestamp, nullable. Archived = hidden from default lists; data untouched
 );
 
-CREATE TABLE IF NOT EXISTS jobs (
-    id           TEXT PRIMARY KEY,    -- ULID or short UUID
-    -- No FK to projects: target lanes may carry a remote scheduler's tasks,
-    -- where the project name is a client-side label. Existing databases may
-    -- retain the historical FK because CREATE IF NOT EXISTS does not alter
-    -- tables; the client registers projects before writing jobs either way.
-    project_name TEXT NOT NULL,
-    description  TEXT,
-    note         TEXT,                -- user-supplied experiment note (--note flag or job.yaml note: field)
-    config_json  TEXT NOT NULL,       -- serialized job.JobConfig as JSON
-    status       TEXT NOT NULL DEFAULT 'pending',  -- pending/running/paused | done/failed/partial/killed (terminal)
-    total_tasks  INTEGER NOT NULL DEFAULT 0,
-    target       TEXT NOT NULL DEFAULT 'local',    -- compute target name (Phase 1: MultiBackend routing)
-    created_at   INTEGER,             -- Unix timestamp
-    finished_at  INTEGER,             -- Unix timestamp, nullable
-    refreshed_at INTEGER,             -- Unix timestamp, nullable. Last reconcile from external sources (HPC mode only; hpc.Refresh is the sole writer)
-    archived_at  INTEGER              -- Unix timestamp, nullable. Archived = hidden from default lists; data untouched
+-- ── Data layer ─────────────────────────────────────────────────────────────
+-- section → flow (one flow file, named by section + name) → experiment (a
+-- table, declared in the flow with into:) → cell (a combination of
+-- experiment-scope params; no name, shown as #ordinal).
+
+-- A flow: one flow file. Referred to by section + name; the id is internal.
+CREATE TABLE IF NOT EXISTS flows (
+ id          TEXT PRIMARY KEY,
+ project_id  TEXT NOT NULL,
+ section_id  TEXT NOT NULL DEFAULT '',      -- '' = unsorted
+ name        TEXT NOT NULL,
+ source_path TEXT NOT NULL DEFAULT '',
+ created_at  INTEGER NOT NULL,
+ archived_at INTEGER,
+ UNIQUE(project_id, section_id, name)
 );
 
-CREATE TABLE IF NOT EXISTS tasks (
-    id           TEXT PRIMARY KEY,    -- ULID or short UUID
-    job_id       TEXT NOT NULL REFERENCES jobs(id),
+-- A table (ex-…): what a flow step with into: fills. Its data is the flow
+-- run it selects (selected_fr; NULL = each cell's latest version).
+CREATE TABLE IF NOT EXISTS experiments (
+ id            TEXT PRIMARY KEY,
+ flow_id       TEXT NOT NULL REFERENCES flows(id),
+ project_name  TEXT NOT NULL,              -- denormalized for project-scoped lists
+ name          TEXT NOT NULL,
+ description   TEXT NOT NULL DEFAULT '',
+ tags          TEXT NOT NULL DEFAULT '[]', -- JSON list (tags.Normalize)
+ baseline_cell TEXT,                       -- cells.id; NULL = the first cell
+ selected_fr   TEXT,                       -- flow_runs.id; NULL = latest
+ created_at    INTEGER NOT NULL,
+ archived_at   INTEGER,
+ UNIQUE(flow_id, name)
+);
+
+-- A cell: one combination of the table's experiment-scope params.
+-- last_version only grows: vN keeps meaning one execution.
+CREATE TABLE IF NOT EXISTS cells (
+ id            TEXT PRIMARY KEY,
+ experiment_id TEXT NOT NULL REFERENCES experiments(id),
+ ordinal       INTEGER NOT NULL,
+ params_json   TEXT NOT NULL,
+ params_key    TEXT NOT NULL,
+ last_version  INTEGER NOT NULL DEFAULT 0,
+ UNIQUE(experiment_id, params_key),
+ UNIQUE(experiment_id, ordinal)
+);
+
+-- ── Run layer ──────────────────────────────────────────────────────────────
+-- A flow run (fr-…): one submission of a flow, expanded into runs and the
+-- edges between them. spec_json is the snapshot: the flow file as submitted
+-- and its expansion (steps, runs, edges, grouping).
+CREATE TABLE IF NOT EXISTS flow_runs (
+ id           TEXT PRIMARY KEY,
+ flow_id      TEXT NOT NULL REFERENCES flows(id),
+ project_name TEXT NOT NULL,
+ seq          INTEGER NOT NULL,             -- #n within the flow
+ status       TEXT NOT NULL DEFAULT 'pending', -- aggregated from its runs
+ total_runs   INTEGER NOT NULL DEFAULT 0,  -- members, new and reused
+ target       TEXT NOT NULL DEFAULT '',
+ note         TEXT NOT NULL DEFAULT '',
+ spec_json    TEXT NOT NULL,
+ parent_fr    TEXT,                         -- the flow run a rerun came from
+ created_at   INTEGER NOT NULL,
+ finished_at  INTEGER,
+ refreshed_at INTEGER,                      -- last reconcile from the target (remote lanes only)
+ archived_at  INTEGER,
+ cancelled_at INTEGER,                      -- someone stopped the whole flow run; NULL for migrated ones (their killed runs were single cells)
+ UNIQUE(flow_id, seq)
+);
+
+-- The steps of a flow run, for the folded graph. kind: run | join.
+CREATE TABLE IF NOT EXISTS steps (
+ flow_run_id   TEXT NOT NULL REFERENCES flow_runs(id) ON DELETE CASCADE,
+ name          TEXT NOT NULL,
+ kind          TEXT NOT NULL,
+ experiment_id TEXT,
+ position      INTEGER NOT NULL,
+ PRIMARY KEY(flow_run_id, name)
+);
+
+-- A run (tk-…): one execution. flow_run_id is the flow run it was born in;
+-- later flow runs that reuse it list it in flow_run_members.
+CREATE TABLE IF NOT EXISTS runs (
+    id           TEXT PRIMARY KEY,
+    flow_run_id  TEXT NOT NULL,
     project_name TEXT NOT NULL,
-    command      TEXT NOT NULL,
-    params_json  TEXT NOT NULL,       -- serialized TaskParams as JSON
+    step         TEXT NOT NULL DEFAULT '',
+    cell_id      TEXT,                 -- NULL = in no table
+    experiment_id TEXT NOT NULL DEFAULT '', -- the cell's table ('' = none), denormalized
+    version      INTEGER NOT NULL DEFAULT 0, -- the cell's vN (shards share it)
+    shard_index  INTEGER NOT NULL DEFAULT 0,
+    shard_count  INTEGER NOT NULL DEFAULT 1,
+    sched_job_id INTEGER,              -- packed runs share one scheduler job
+    cell_key     TEXT NOT NULL DEFAULT '', -- hash of its experiment params (identity, table or not)
+    template     TEXT NOT NULL DEFAULT '', -- the step's command template (reuse compares it)
+    command      TEXT NOT NULL,        -- rendered: refs are upstream directories
+    params_json  TEXT NOT NULL,        -- every scope
     gpus_needed  INTEGER NOT NULL DEFAULT 1,
-    gpus         TEXT,                -- comma-separated GPU indices, e.g. "0,1,3"
-    target       TEXT NOT NULL DEFAULT 'local',    -- compute target name (Phase 1: MultiBackend routing)
+    gpus         TEXT,
+    target       TEXT NOT NULL DEFAULT 'local',
     status       TEXT NOT NULL DEFAULT 'pending',
     retry_count  INTEGER NOT NULL DEFAULT 0,
-    max_retry    INTEGER NOT NULL DEFAULT 0,  -- -1 = unlimited, 0 = no retries
+    max_retry    INTEGER NOT NULL DEFAULT 0,
     pid          INTEGER,
-    start_time   INTEGER,            -- /proc starttime for reclaim validation
+    start_time   INTEGER,
     log_path     TEXT,
-    working_dir  TEXT,               -- working directory for the task
-    env_json     TEXT,               -- environment variables as JSON, e.g. {"WANDB_PROJECT":"myproj"}
-    resumable    INTEGER NOT NULL DEFAULT 0,  -- 0=false, 1=true
-    extra_args   TEXT DEFAULT '',     -- extra args appended to command on resume
-    uid          INTEGER,            -- submitting user's UID (os.Getuid)
-    timeout      INTEGER,            -- task timeout in seconds, nullable (0 = no timeout)
-    enqueued_at  INTEGER,            -- Unix timestamp
-    started_at   INTEGER,            -- Unix timestamp, nullable
-    finished_at  INTEGER,            -- Unix timestamp, nullable
-    task_dir     TEXT,                -- L2-C: <root>/<job_id>/<task_id>, holds params.json / metrics.jsonl / checkpoints/
-    external_id  TEXT,                -- L2-E: runqd attempt id or HPC scheduler job id
-    status_source TEXT,               -- L2-E: provenance: "" | wrapper | scheduler | inferred | runq | submit | retry
-    kill_requested INTEGER NOT NULL DEFAULT 0, -- durable user cancellation intent
-    failure_detail TEXT,              -- RQ-74: verbatim failure evidence (scheduler stderr, exit code, rendered command) for pre-run failures
-    target_generation TEXT NOT NULL DEFAULT '', -- RQ-75: semantic hash of the target config that owns this task (lane-generation routing)
-    max_inflight_exempt INTEGER NOT NULL DEFAULT 0, -- slot policy recorded with the rendered submission
-    location     TEXT NOT NULL DEFAULT ''  -- the filesystem its task_dir is on: ssh:<user>@<host>:<port> | local:<controller id>
+    working_dir  TEXT,
+    env_json     TEXT,
+    resumable    INTEGER NOT NULL DEFAULT 0,
+    extra_args   TEXT DEFAULT '',
+    uid          INTEGER,
+    timeout      INTEGER,
+    enqueued_at  INTEGER,
+    started_at   INTEGER,
+    finished_at  INTEGER,
+    task_dir     TEXT,                 -- <data_path>/<pj-…>/<fr-…>/<tk-…>
+    external_id  TEXT,                 -- runqd attempt id or HPC scheduler job id
+    status_source TEXT,
+    kill_requested INTEGER NOT NULL DEFAULT 0,
+    native_state TEXT,
+    queue        TEXT,
+    failure_detail TEXT,
+    target_generation TEXT NOT NULL DEFAULT '',
+    timing_json  TEXT,
+    location     TEXT NOT NULL DEFAULT '',
+    max_inflight_exempt INTEGER NOT NULL DEFAULT 0,
+    sched_name   TEXT NOT NULL DEFAULT '', -- its scheduler job name ({{name}}; what qstat prints)
+    orphaned_at  INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_runs_flow_run    ON runs(flow_run_id);
+CREATE INDEX IF NOT EXISTS idx_runs_cell        ON runs(cell_id, version);
+CREATE INDEX IF NOT EXISTS idx_runs_experiment  ON runs(experiment_id);
+CREATE INDEX IF NOT EXISTS idx_runs_status      ON runs(status);
+CREATE INDEX IF NOT EXISTS idx_runs_finished_at ON runs(finished_at);
+CREATE INDEX IF NOT EXISTS idx_flow_runs_status ON flow_runs(status);
+
+-- Which runs a flow run is made of: the ones it started (new) and the
+-- earlier ones it reused (reused).
+CREATE TABLE IF NOT EXISTS flow_run_members (
+ flow_run_id TEXT NOT NULL REFERENCES flow_runs(id) ON DELETE CASCADE,
+ run_id      TEXT NOT NULL,
+ step        TEXT NOT NULL,
+ role        TEXT NOT NULL,                 -- new | reused
+ kept        INTEGER NOT NULL DEFAULT 0,    -- goes on although this flow run was cancelled: another one needs it
+ PRIMARY KEY(flow_run_id, run_id)
+);
+CREATE INDEX IF NOT EXISTS idx_members_run ON flow_run_members(run_id);
+
+-- What each run read and waited on, fixed at submit and never changed:
+-- kind read (a ref) / wait (after:, a join) name an upstream run; kind path
+-- is a .runq/…/tk-… path found in the command (source detected). No file is
+-- stat'ed: no sizes, no mtimes.
+CREATE TABLE IF NOT EXISTS run_inputs (
+ run_id          TEXT NOT NULL,
+ kind            TEXT NOT NULL,
+ upstream_run_id TEXT NOT NULL DEFAULT '',
+ path            TEXT NOT NULL DEFAULT '',
+ source          TEXT NOT NULL,
+ PRIMARY KEY(run_id, kind, upstream_run_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_run_inputs_upstream ON run_inputs(upstream_run_id);
+
+CREATE INDEX IF NOT EXISTS idx_runs_sched_job ON runs(sched_job_id);
+
+-- A scheduler job holding several packed runs, made with them at submit.
+-- external_id repeats its runs' (kept in step by UpdateRunStatuses); status:
+-- pending (not handed to the scheduler) | submitted. How each run ended is
+-- on the run.
+CREATE TABLE IF NOT EXISTS sched_jobs (
+ id          INTEGER PRIMARY KEY AUTOINCREMENT,
+ target      TEXT NOT NULL,
+ external_id TEXT NOT NULL DEFAULT '',
+ status      TEXT NOT NULL DEFAULT 'pending'
 );
 
-CREATE INDEX IF NOT EXISTS idx_tasks_job_id      ON tasks(job_id);
-CREATE INDEX IF NOT EXISTS idx_tasks_status      ON tasks(status);
-CREATE INDEX IF NOT EXISTS idx_tasks_finished_at ON tasks(finished_at);
-CREATE INDEX IF NOT EXISTS idx_jobs_status       ON jobs(status);
-CREATE INDEX IF NOT EXISTS idx_jobs_finished_at  ON jobs(finished_at);
+-- What a table shows: per cell, the runs of the selected flow run, or the
+-- latest version when the table selects none. A version that ran only the
+-- failed shards again shows the ones it kept too: they are reused members of
+-- the flow run that started it.
+CREATE VIEW IF NOT EXISTS shown_runs AS
+ SELECT r.id AS run_id, r.cell_id, r.experiment_id FROM runs r
+ JOIN experiments e ON e.id = r.experiment_id
+ WHERE r.cell_id IS NOT NULL AND (
+  (e.selected_fr IS NULL AND r.version = (SELECT MAX(r2.version) FROM runs r2 WHERE r2.cell_id = r.cell_id))
+  OR (e.selected_fr IS NULL AND r.shard_count > 1 AND EXISTS (
+   SELECT 1 FROM runs l JOIN flow_run_members m ON m.flow_run_id = l.flow_run_id AND m.run_id = r.id
+   WHERE l.cell_id = r.cell_id AND l.shard_count = r.shard_count
+    AND l.version = (SELECT MAX(r2.version) FROM runs r2 WHERE r2.cell_id = r.cell_id)))
+  OR (e.selected_fr IS NOT NULL AND r.id IN (SELECT m.run_id FROM flow_run_members m WHERE m.flow_run_id = e.selected_fr))
+ );
 
--- ── L2-C: metrics and checkpoints ─────────────────────────────────────────
--- Populated by remote-result ingestion from the task's SDK output files,
--- dispatching each event by type. Tables carry job_id as a redundant
--- column to avoid joining on `tasks` when querying by job.
--- New databases do not create the legacy raw-point `metrics` table.
--- Existing databases retain those rows under `metrics_legacy_v1`; current
--- summaries plus the on-target pyramid serve the active read path.
+-- ── Metrics and results ───────────────────────────────────────────────────
+-- Populated by remote-result ingestion from each run's SDK output files.
+-- Keyed by run; experiment_id is the run's table ('' = none), denormalized
+-- so table-level reads need no join.
 
--- Streaming metric summaries: ONE row per (task, key), maintained by the
--- incremental ingest's on-the-fly reduction — raw points are NOT stored
--- (a 3-day chatty task is 10M+ points; charts read the raw tail window or
--- the on-target pyramid index instead). min/max/count merge losslessly
--- across delta passes; best/collect/leaderboard are O(keys) lookups.
+-- Streaming metric summaries: ONE row per (run, key), maintained by the
+-- incremental ingest's on-the-fly reduction — raw points are NOT stored.
 CREATE TABLE IF NOT EXISTS metric_summary (
-    task_id  TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    job_id   TEXT NOT NULL,
+    run_id        TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    experiment_id TEXT NOT NULL DEFAULT '',
     key      TEXT NOT NULL,
     min      REAL NOT NULL,
     max      REAL NOT NULL,
     last     REAL NOT NULL,
     last_ts  INTEGER NOT NULL,
     count    INTEGER NOT NULL,
-    PRIMARY KEY (task_id, key)
+    PRIMARY KEY (run_id, key)
 );
-CREATE INDEX IF NOT EXISTS idx_metric_summary_job ON metric_summary(job_id, key);
+CREATE INDEX IF NOT EXISTS idx_metric_summary_exp ON metric_summary(experiment_id, key);
 
--- Incremental ingest marks (spec §8.1.4): (size, parsed_offset) instead of
--- a hash — hashing means reading the whole file, wasted IO. size grew →
--- parse from parsed_offset; size shrank (retry rerun rewrote the file) →
--- full rebuild. final=1 freezes the mark after the terminal pass: settled
--- tasks are never stat'ed again.
+-- Incremental ingest marks: (size, parsed_offset); final=1 freezes the
+-- mark after the terminal pass.
 CREATE TABLE IF NOT EXISTS metrics_ingest (
-    task_id       TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
-    file_size     INTEGER NOT NULL DEFAULT 0,  -- stat size at last pass
-    parsed_offset INTEGER NOT NULL DEFAULT 0,  -- consumed up to here (complete lines only)
-    final         INTEGER NOT NULL DEFAULT 0   -- 1 = terminal ingest done
+    run_id        TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    file_size     INTEGER NOT NULL DEFAULT 0,
+    parsed_offset INTEGER NOT NULL DEFAULT 0,
+    final         INTEGER NOT NULL DEFAULT 0
 );
 
--- ── RQ2-1: result records (runq.record data plane) ────────────────────────
--- Full-fidelity result records emitted by the SDK's `runq.record(metrics,
--- **axes)` into <task_dir>/results.jsonl and ingested by the incremental
--- reap. Unlike the unbounded per-step metric stream (summarized above),
--- result records are BOUNDED facts — one per eval checkpoint, same class
--- as the checkpoints table — so full rows go in. The ingest cap
--- (store.MaxResultRecordsPerTask) makes that boundedness enforced, not
--- assumed. Self-healing cache doctrine holds: results.jsonl on the target
--- remains the source of truth; these rows rebuild from it.
+-- Result records (runq.record): bounded facts, full rows.
 CREATE TABLE IF NOT EXISTS result_records (
-    task_id      TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    job_id       TEXT NOT NULL,       -- denormalized for job-level queries
-    ts           INTEGER NOT NULL,    -- Unix timestamp from SDK at record time
-    axes_json    TEXT NOT NULL,       -- JSON object: identity/coordinate keys
-    metrics_json TEXT NOT NULL        -- JSON object: metric name → number
+    run_id        TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    experiment_id TEXT NOT NULL DEFAULT '',
+    ts           INTEGER NOT NULL,
+    axes_json    TEXT NOT NULL,
+    metrics_json TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_result_records_job  ON result_records(job_id);
-CREATE INDEX IF NOT EXISTS idx_result_records_task ON result_records(task_id);
+CREATE INDEX IF NOT EXISTS idx_result_records_exp ON result_records(experiment_id);
+CREATE INDEX IF NOT EXISTS idx_result_records_run ON result_records(run_id);
 
--- External links a task reported via SDK runq.link(name, url) — e.g. its
--- W&B run. Ingested from <task_dir>/links.json (small JSON object); the
--- file stays the source of truth and rows are replaced wholesale.
-CREATE TABLE IF NOT EXISTS task_links (
-    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    name    TEXT NOT NULL,
-    url     TEXT NOT NULL,
-    PRIMARY KEY (task_id, name)
+-- External links a run reported via runq.link(name, url).
+CREATE TABLE IF NOT EXISTS run_links (
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    name   TEXT NOT NULL,
+    url    TEXT NOT NULL,
+    PRIMARY KEY (run_id, name)
 );
 
--- Incremental ingest marks for the post-split SDK files (results.jsonl;
--- "events" rows from pre-v0.6.0 are inert) — same (size, parsed_offset, final) semantics as
--- metrics_ingest, generalized to one row per (task, file) so a future
--- fourth file needs no new table. dropped_count persists the results cap's
--- overflow tally (feeds the results endpoint's `truncated` flag).
+-- Incremental ingest marks for results.jsonl, one row per (run, file).
 CREATE TABLE IF NOT EXISTS file_ingest (
-    task_id       TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    file          TEXT NOT NULL,               -- 'results' | 'events'
-    file_size     INTEGER NOT NULL DEFAULT 0,  -- stat size at last pass
-    parsed_offset INTEGER NOT NULL DEFAULT 0,  -- consumed up to here (complete lines only)
-    final         INTEGER NOT NULL DEFAULT 0,  -- 1 = terminal ingest done
-    dropped_count INTEGER NOT NULL DEFAULT 0,  -- results only: rows dropped over the cap
-    PRIMARY KEY (task_id, file)
+    run_id        TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    file          TEXT NOT NULL,
+    file_size     INTEGER NOT NULL DEFAULT 0,
+    parsed_offset INTEGER NOT NULL DEFAULT 0,
+    final         INTEGER NOT NULL DEFAULT 0,
+    dropped_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (run_id, file)
 );
 
--- (checkpoints table removed in v0.6.0 with SDK safe_save. Existing
--- databases keep the dead table — upgrades stay non-destructive.)
-
--- L4 freshness ledger: one row per (target, resource) recording the sync
--- loop's last outcome. refreshed_at is a property of the DATA (the photo's
--- timestamp), not of the daemon process — so it lives here and survives
--- restarts. Process state (in-flight flags, throttle timers) stays in
--- memory. resource: 'contact' (passive reachability, D6) | 'tasks'
--- (scheduler sync). last_success only advances on error-free passes.
--- ── RQ-75: retired target generations ─────────────────────────────────────
--- A target whose config changed (or that was removed) may still have
--- in-flight tasks on the OLD endpoint/templates. The old lane generation
--- keeps running ("retiring") until its unfinished-task count reaches zero;
--- this table is (a) the restart-survival record that lets the daemon
--- rebuild retiring lanes from the config snapshot, and (b) the data source
--- for the archived-generations view in CLI/WebUI.
+-- Retired target generations still owning in-flight runs.
 CREATE TABLE IF NOT EXISTS target_generations (
     target      TEXT NOT NULL,
-    generation  TEXT NOT NULL,               -- semantic hash of the target config
-    config_json TEXT NOT NULL,               -- TargetConfig snapshot (rebuild source)
-    reason      TEXT NOT NULL DEFAULT '',    -- 'changed' | 'removed'
-    retired_at  INTEGER NOT NULL,            -- unix: when superseded/removed
-    done_at     INTEGER,                     -- unix: unfinished count hit zero; NULL = still retiring
+    generation  TEXT NOT NULL,
+    config_json TEXT NOT NULL,
+    reason      TEXT NOT NULL DEFAULT '',
+    retired_at  INTEGER NOT NULL,
+    done_at     INTEGER,
     PRIMARY KEY (target, generation)
 );
 CREATE INDEX IF NOT EXISTS idx_target_generations_open ON target_generations(done_at);
@@ -180,30 +273,32 @@ CREATE INDEX IF NOT EXISTS idx_target_generations_open ON target_generations(don
 CREATE TABLE IF NOT EXISTS sync_state (
     target       TEXT NOT NULL,
     resource     TEXT NOT NULL,
-    last_success INTEGER NOT NULL DEFAULT 0,  -- unix; 0 = never succeeded
-    last_attempt INTEGER NOT NULL DEFAULT 0,  -- unix; 0 = never attempted
-    last_error   TEXT NOT NULL DEFAULT '',    -- '' = last attempt succeeded
+    last_success INTEGER NOT NULL DEFAULT 0,
+    last_attempt INTEGER NOT NULL DEFAULT 0,
+    last_error   TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (target, resource)
 );
 
--- Source IDs are task IDs, "<task_id>@<producer>" (results.<producer>.jsonl), or ids of
--- the removed consumers (cs…, read-only; consumers tables are no longer written).
--- The owning job is the FK.
+-- Latest result row per (source, section, key). Source ids are run ids or
+-- "<run_id>@<producer>" (results.<producer>.jsonl).
 CREATE TABLE IF NOT EXISTS record_latest (
- task_id TEXT NOT NULL, job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+ run_id TEXT NOT NULL, experiment_id TEXT NOT NULL DEFAULT '',
  section TEXT NOT NULL, key_json TEXT NOT NULL, step REAL, ts INTEGER NOT NULL,
  axes_json TEXT NOT NULL, metrics_json TEXT NOT NULL,
  index_json TEXT NOT NULL DEFAULT '[]',
- PRIMARY KEY(task_id, section, key_json)
+ PRIMARY KEY(run_id, section, key_json)
 );
-CREATE INDEX IF NOT EXISTS record_latest_job ON record_latest(job_id);
+CREATE INDEX IF NOT EXISTS record_latest_exp ON record_latest(experiment_id);
 CREATE TABLE IF NOT EXISTS record_schema (
- source_id TEXT NOT NULL, job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+ source_id TEXT NOT NULL, experiment_id TEXT NOT NULL DEFAULT '',
  section TEXT NOT NULL, axes_json TEXT NOT NULL, metrics_json TEXT NOT NULL,
  warning TEXT NOT NULL DEFAULT '', kinds_json TEXT NOT NULL DEFAULT '{}', PRIMARY KEY(source_id, section)
 );
--- Curves pinned on top of every experiment's curves page of a project
--- (a viewing preference set in the web UI).
+CREATE TABLE IF NOT EXISTS source_observations (
+ source_id TEXT PRIMARY KEY, observed_at INTEGER NOT NULL, step REAL,
+ last_output_at INTEGER, last_heartbeat_at INTEGER
+);
+-- Curves pinned on top of every experiment's curves page of a project.
 CREATE TABLE IF NOT EXISTS curve_pins (
  project_name TEXT NOT NULL, key TEXT NOT NULL, position INTEGER NOT NULL,
  PRIMARY KEY(project_name, key)
@@ -219,33 +314,12 @@ CREATE TABLE IF NOT EXISTS view_source_cache (
  PRIMARY KEY(project_name,view_name,source),
  FOREIGN KEY(project_name,view_name) REFERENCES views(project_name,name) ON DELETE CASCADE
 );
-CREATE TABLE IF NOT EXISTS consumers (
- id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
- name TEXT NOT NULL, target TEXT NOT NULL, generation TEXT NOT NULL,
- status TEXT NOT NULL, data_json TEXT NOT NULL, final_ingest INTEGER NOT NULL DEFAULT 0,
- UNIQUE(job_id,name)
-);
-CREATE TABLE IF NOT EXISTS source_file_ingest (
- source_id TEXT NOT NULL REFERENCES consumers(id) ON DELETE CASCADE, file TEXT NOT NULL,
- file_size INTEGER NOT NULL, parsed_offset INTEGER NOT NULL, final INTEGER NOT NULL DEFAULT 0,
- PRIMARY KEY(source_id,file)
-);
-CREATE TABLE IF NOT EXISTS consumer_metrics (
- source_id TEXT NOT NULL REFERENCES consumers(id) ON DELETE CASCADE, job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
- key TEXT NOT NULL, last REAL NOT NULL, last_ts INTEGER NOT NULL, step REAL,
- PRIMARY KEY(source_id,key)
-);
-CREATE TABLE IF NOT EXISTS source_observations (
- source_id TEXT PRIMARY KEY, observed_at INTEGER NOT NULL, step REAL,
- last_output_at INTEGER, last_heartbeat_at INTEGER
-);
 
--- rc6 sections: how a project's jobs are organized (no execution config).
--- Keyed by the immutable project id, so project renames never touch them.
--- A job with no section_id is "unsorted"; "smoke" is created per project.
+-- Sections: how a project's flows and views are organized (no execution
+-- config). Keyed by the immutable project id.
 CREATE TABLE IF NOT EXISTS sections (
  id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL,
- builtin TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
+ position INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
  UNIQUE(project_id, name)
 );
 CREATE TABLE IF NOT EXISTS section_rules (
@@ -254,59 +328,11 @@ CREATE TABLE IF NOT EXISTS section_rules (
  kind TEXT NOT NULL, pattern TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0
 );
 
--- rc6 drafts: an editable plan, frozen into a job by `runq submit dr…`.
--- updated_at is in nanoseconds (retention orders by it).
-CREATE TABLE IF NOT EXISTS drafts (
- id TEXT PRIMARY KEY, project_id TEXT NOT NULL, rev INTEGER NOT NULL,
- status TEXT NOT NULL, job_id TEXT, target TEXT NOT NULL DEFAULT '',
- config_json TEXT NOT NULL, source_path TEXT NOT NULL DEFAULT '', source_sha TEXT NOT NULL DEFAULT '',
- created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, expires_at INTEGER
-);
-
--- Submission batches: seq 1 is the job's first submit, each
--- `runq submit dr… --into jb…` adds the next. name is the job's name when
--- the batch was submitted (seq 1's is the W&B group for every batch).
-CREATE TABLE IF NOT EXISTS job_batches (
- job_id TEXT NOT NULL, seq INTEGER NOT NULL, submitted_at INTEGER NOT NULL,
- name TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
- command TEXT NOT NULL DEFAULT '', target TEXT NOT NULL DEFAULT '',
- task_count INTEGER NOT NULL DEFAULT 0, config_json TEXT NOT NULL DEFAULT '', draft_id TEXT,
- PRIMARY KEY (job_id, seq)
-);
-
--- Versions the researcher pinned: the cell (run name) shows this task
--- instead of its default (latest success, else latest). No row = latest.
-CREATE TABLE IF NOT EXISTS cell_picks (
- job_id TEXT NOT NULL, cell TEXT NOT NULL, task_id TEXT NOT NULL,
- PRIMARY KEY (job_id, cell)
-);
-
--- The highest version number each cell (run name) has handed out. A new
--- version gets last + 1; deleting versions never lowers it, so a number
--- is never reused and `<experiment>/<cell>@vN` keeps meaning one task.
-CREATE TABLE IF NOT EXISTS cell_versions (
- job_id TEXT NOT NULL, cell TEXT NOT NULL, last INTEGER NOT NULL,
- PRIMARY KEY (job_id, cell)
-);
-
--- The content hash of each job.json copy last published: one per lane
--- (target, generation) that owns versions of the job, so an experiment on
--- several targets rewrites a copy only when that copy changes.
-CREATE TABLE IF NOT EXISTS job_snapshots (
- job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
- target TEXT NOT NULL, generation TEXT NOT NULL, hash TEXT NOT NULL,
- PRIMARY KEY (job_id, target, generation)
-);
-
--- What a finished job left on disk (du of its job directory), measured
--- once in the background after it turns terminal and again by
--- `clean --checkpoints --show`. The draft preview's space estimate is
--- (largest bytes or files per task of the project's jobs) × planned tasks.
--- Re-measuring keeps the larger numbers: this is the footprint a job of
--- that shape needs, which deleting its checkpoints later doesn't change.
-CREATE TABLE IF NOT EXISTS job_usage (
- job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
- bytes INTEGER NOT NULL, files INTEGER NOT NULL, task_count INTEGER NOT NULL,
+-- What a finished flow run left on disk (du of its directory). The draft
+-- preview's space estimate is (largest bytes or files per run) × planned runs.
+CREATE TABLE IF NOT EXISTS flow_run_usage (
+ flow_run_id TEXT PRIMARY KEY REFERENCES flow_runs(id) ON DELETE CASCADE,
+ bytes INTEGER NOT NULL, files INTEGER NOT NULL, run_count INTEGER NOT NULL,
  measured_at INTEGER NOT NULL
 );
 

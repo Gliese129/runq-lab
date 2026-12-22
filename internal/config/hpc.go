@@ -41,11 +41,31 @@ func HPCPreset(name string) (*TargetConfig, error) {
 // HPCPlaceholders is the single source of truth for which {{vars}} each
 // template accepts.
 var HPCPlaceholders = map[string][]string{
-	"submit_template": {"run_sh", "gpus", "timeout", "job_id", "task_id", "task_dir", "name", "project", "log_path"},
+	"submit_template": {"run_sh", "gpus", "timeout", "job_id", "task_id", "task_dir", "name", "project", "log_path", "deps"},
 	"kill_template":   {"ext_id"},
 	"status_template": {"ext_id"},
 	"status_parser":   {"ext_id"},
 }
+
+// SupportsDeps reports whether this target's scheduler queues dependent runs
+// itself: its submit_template carries a [[... {{deps}} ...]] segment. Without
+// one, runq holds a downstream run in its own queue and submits it after its
+// upstreams succeed (approach/dag-execution).
+func (tc *TargetConfig) SupportsDeps() bool {
+	return tc != nil && hpcDepsRefRe.MatchString(tc.SubmitTemplate)
+}
+
+// DepsJoin joins upstream scheduler job ids for {{deps}}: deps_separator,
+// "," when unset (SGE/UGE -hold_jid). Slurm and PBS use ":".
+func (tc *TargetConfig) DepsJoin(ids []string) string {
+	sep := ","
+	if tc != nil && tc.DepsSeparator != "" {
+		sep = tc.DepsSeparator
+	}
+	return strings.Join(ids, sep)
+}
+
+var hpcDepsRefRe = regexp.MustCompile(`\{\{\s*deps\s*}}`)
 
 // hpcParamRefRe finds {{param.x}} references.
 var hpcParamRefRe = regexp.MustCompile(`\{\{\s*(param\.[\w\-]+)\s*}}`)
@@ -90,7 +110,11 @@ const hpcSectionHeader = `
 const genericHPCBody = `
 hpc:
   # Queue one task. Vars: {{run_sh}} {{gpus}} {{job_id}} {{task_id}} {{task_dir}} {{name}}
-  submit_template: "sbatch --gpus={{gpus}} --job-name={{name}} {{run_sh}}"
+  # [[... {{deps}} ...]] hands run→run dependencies to the scheduler: the
+  # upstream job ids, joined with deps_separator. Without it runq submits a
+  # downstream run itself once its upstreams succeed.
+  submit_template: "sbatch [[--dependency=afterok:{{deps}} --kill-on-invalid-dep=yes]] --gpus={{gpus}} --job-name={{name}} {{run_sh}}"
+  deps_separator: ":"
   submit_id_regex: "Submitted batch job ([0-9]+)"
 
   # Optional scheduler probe (Var: {{ext_id}}). Empty → status from status.json alone.
@@ -116,7 +140,8 @@ hpc:
 
 const slurmHPCBody = `
 hpc:
-  submit_template: "sbatch --gpus={{gpus}} --job-name={{name}} {{run_sh}}"
+  submit_template: "sbatch [[--dependency=afterok:{{deps}} --kill-on-invalid-dep=yes]] --gpus={{gpus}} --job-name={{name}} {{run_sh}}"
+  deps_separator: ":"
   submit_id_regex: "Submitted batch job ([0-9]+)"
 
   status_template: "SLURM_TIME_FORMAT=%s sacct -n -X -j {{ext_id}} --parsable2 -o State,Submit,Start,End"
@@ -151,7 +176,8 @@ hpc:
 
 const pbsHPCBody = `
 hpc:
-  submit_template: "qsub -l ngpus={{gpus}} -N {{name}} {{run_sh}}"
+  submit_template: "qsub [[-W depend=afterok:{{deps}}]] -l ngpus={{gpus}} -N {{name}} {{run_sh}}"
+  deps_separator: ":"
   submit_id_regex: "([0-9]+)"
 
   status_template: "qstat -f {{ext_id}} 2>/dev/null"
@@ -171,45 +197,52 @@ hpc:
 
 const sgeHPCBody = `
 hpc:
-  submit_template: "qsub -l gpu={{gpus}} -N {{name}} {{run_sh}}"
+  # -hold_jid waits for the upstream jobs to END, success or not; run.sh
+  # reads each upstream's status.json first and stops unless it succeeded.
+  submit_template: "qsub [[-hold_jid {{deps}}]] -l gpu={{gpus}} -N {{name}} {{run_sh}}"
   submit_id_regex: "Your job ([0-9]+)"
 
   status_template: "qstat"
   status_parser:
-    - awk -v id={{ext_id}} '$1==id{print $5; f=1} END{if(!f) print "gone"}'
-    - sed -e s/r/running/ -e s/qw/pending/ -e s/Eqw/failed/
+    - awk -v id={{ext_id}} '$1==id{s="unknown"; if($5~/E/) s="failed"; else if($5~/q/) s="pending"; else if($5~/[rtsST]/) s="running"; print s; f=1} END{if(!f) print "gone"}'
 
   # Batch probe: same qstat, but outputs all jobs at once.
   # SGE qstat $8 = queue@host; strip @host for the queue name.
+  # States combine letters: hqw (held on -hold_jid) and Rq are pending, t and
+  # Rr are running, any E is an error. $8 is the slot count until a job runs.
   # Output: ext_id signal queue
   status_list_template: "qstat"
   status_list_parser:
-    - awk 'NR>2{s="unknown"; if($5=="r") s="running"; else if($5=="qw") s="pending"; else if($5=="Eqw") s="failed"; q=$8; sub(/@.*/,"",q); print $1, s, q}'
+    - awk 'NR>2{s="unknown"; if($5~/E/) s="failed"; else if($5~/q/) s="pending"; else if($5~/[rtsST]/) s="running"; q=($8~/@/)?$8:""; sub(/@.*/,"",q); print $1, s, q}'
 
   kill_template: "qdel {{ext_id}}"
 `
 
 const tsubameHPCBody = `
 hpc:
-  # TSUBAME (UGE). Per-task scheduler knobs live in the sweep and are
-  # referenced as {{param.*}} — zip node_kind / h_rt columns with your tasks.
-  # Set fixed_params.group in job.yaml to the charged TSUBAME group.
-  # [[...]] is optional: set fixed_params.ar_id to run inside an advance
+  # TSUBAME (UGE). Scheduler knobs (node_kind, h_rt) are params of the flow
+  # file, shared or per step, referenced here as {{param.*}}.
+  # Set group in the flow file's params: to the charged TSUBAME group.
+  # [[...]] is optional: set ar_id there too to run inside an advance
   # reservation; leave it out (or empty) and -ar is not passed.
-  submit_template: "qsub -g {{param.group}} [[-ar {{param.ar_id}}]] -l {{param.node_kind}}=1 -l h_rt={{param.h_rt}} -N {{name}} -o {{task_dir}} -e {{task_dir}} {{run_sh}}"
+  # [[-hold_jid {{deps}}]] queues a downstream run behind its upstream jobs;
+  # -hold_jid waits for them to END, so run.sh checks each upstream's
+  # status.json and stops unless it succeeded.
+  submit_template: "qsub -g {{param.group}} [[-ar {{param.ar_id}}]] [[-hold_jid {{deps}}]] -l {{param.node_kind}}=1 -l h_rt={{param.h_rt}} -N {{name}} -o {{task_dir}} -e {{task_dir}} {{run_sh}}"
   submit_id_regex: "Your job ([0-9]+)"
 
   status_template: "qstat"
   status_parser:
-    - awk -v id={{ext_id}} '$1==id{print $5; f=1} END{if(!f) print "gone"}'
-    - sed -e s/r/running/ -e s/qw/pending/ -e s/Eqw/failed/
+    - awk -v id={{ext_id}} '$1==id{s="unknown"; if($5~/E/) s="failed"; else if($5~/q/) s="pending"; else if($5~/[rtsST]/) s="running"; print s; f=1} END{if(!f) print "gone"}'
 
   # Batch probe: same qstat, but outputs all jobs at once.
   # UGE qstat $8 = queue@host; strip @host for the queue name.
+  # States combine letters: hqw (held on -hold_jid) and Rq are pending, t and
+  # Rr are running, any E is an error. $8 is the slot count until a job runs.
   # Output: ext_id signal queue
   status_list_template: "qstat"
   status_list_parser:
-    - awk 'NR>2{s="unknown"; if($5=="r") s="running"; else if($5=="qw") s="pending"; else if($5=="Eqw") s="failed"; q=$8; sub(/@.*/,"",q); print $1, s, q}'
+    - awk 'NR>2{s="unknown"; if($5~/E/) s="failed"; else if($5~/q/) s="pending"; else if($5~/[rtsST]/) s="running"; q=($8~/@/)?$8:""; sub(/@.*/,"",q); print $1, s, q}'
 
   kill_template: "qdel {{ext_id}}"
 `
@@ -218,7 +251,8 @@ const abciHPCBody = `
 hpc:
   # ABCI (PBS Pro). Per-task knobs (queue, walltime) come from the sweep via
   # {{param.*}}. $ABCI_GROUP comes from the login shell (or hardcode it).
-  submit_template: "qsub -P $ABCI_GROUP -q {{param.node_kind}} -l select=1 -l walltime={{param.walltime}} -N {{name}} -o {{task_dir}} -e {{task_dir}} -- {{run_sh}}"
+  deps_separator: ":"
+  submit_template: "qsub -P $ABCI_GROUP [[-W depend=afterok:{{deps}}]] -q {{param.node_kind}} -l select=1 -l walltime={{param.walltime}} -N {{name}} -o {{task_dir}} -e {{task_dir}} -- {{run_sh}}"
   submit_id_regex: "([0-9]+)"
 
   status_template: "qstat -f {{ext_id}} 2>/dev/null"

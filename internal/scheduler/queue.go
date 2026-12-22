@@ -29,6 +29,10 @@ const (
 	StatusUnknown TaskStatus = "unknown"
 )
 
+func (s TaskStatus) terminal() bool {
+	return s == StatusSuccess || s == StatusFailed || s == StatusKilled
+}
+
 // Task represents the smallest schedulable unit.
 type Task struct {
 	ID          string
@@ -46,6 +50,11 @@ type Task struct {
 	EnqueuedAt  time.Time
 	StartedAt   *time.Time
 	FinishedAt  *time.Time
+
+	// SchedJobID groups the tasks packed into one scheduler job (0 = its
+	// own): they are handed off, requeued, lost and cancelled together and
+	// hold one submission slot, but each settles on its own verdict.
+	SchedJobID int64
 
 	// MaxInflightExempt skips the target's regular slots while retaining the
 	// same submission cadence and lifecycle bookkeeping.
@@ -65,7 +74,7 @@ type Task struct {
 	CheckpointDir string `json:"checkpoint_dir,omitempty"`
 
 	// L2-C: per-task workspace at <root>/<job_id>/<task_id>.
-	// Mirrors store.TaskRow.TaskDir; populated by service.JobService.SubmitJob.
+	// Mirrors store.Run.TaskDir; populated by service.JobService.SubmitJob.
 	// Used to inject RUNQ_TASK_DIR / RUNQ_PARAMS_FILE / etc. into the task env,
 	// and to locate metrics.jsonl during reap.
 	TaskDir string `json:"task_dir,omitempty"`
@@ -81,6 +90,14 @@ type Task struct {
 	// fence used by reconciliation. Per-lane lifecycle serialization plus
 	// that fence protects verdicts across active/retiring generations.
 	ExternalID string `json:"external_id,omitempty"`
+}
+
+// SlotKey names the submission slot the task occupies: its scheduler job's.
+func (t *Task) SlotKey() string {
+	if t.SchedJobID != 0 {
+		return fmt.Sprintf("sched-job:%d", t.SchedJobID)
+	}
+	return t.ID
 }
 
 // Queue is a FIFO remote-handoff queue. Thread-safe.
@@ -141,19 +158,30 @@ func (q *Queue) Peek() *Task {
 
 // MarkRunning transitions a task from pending to running.
 func (q *Queue) MarkRunning(taskID string) error {
+	return q.markRunning([]*Task{{ID: taskID}})
+}
+
+// markRunning transitions every task from pending to running, or none.
+func (q *Queue) markRunning(tasks []*Task) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	t := q.findLocked(taskID)
-	if t == nil {
-		return fmt.Errorf("task %q not found in queue", taskID)
+	found := make([]*Task, len(tasks))
+	for i, want := range tasks {
+		t := q.findLocked(want.ID)
+		if t == nil {
+			return fmt.Errorf("task %q not found in queue", want.ID)
+		}
+		if t.Status != StatusPending {
+			return fmt.Errorf("task %q is %s, expected pending", want.ID, t.Status)
+		}
+		found[i] = t
 	}
-	if t.Status != StatusPending {
-		return fmt.Errorf("task %q is %s, expected pending", taskID, t.Status)
-	}
-	t.Status = StatusRunning
 	now := time.Now()
-	t.StartedAt = &now
+	for _, t := range found {
+		t.Status = StatusRunning
+		t.StartedAt = &now
+	}
 	return nil
 }
 
@@ -294,6 +322,24 @@ func (q *Queue) ListByJob(jobID string) []*Task {
 		}
 	}
 	return result
+}
+
+// livePack returns the unfinished tasks that share taskID's scheduler job,
+// itself included, in queue order. A task of its own is its whole pack.
+func (q *Queue) livePack(taskID string) []*Task {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	task := q.findLocked(taskID)
+	if task == nil {
+		return nil
+	}
+	var out []*Task
+	for _, t := range q.tasks {
+		if (t == task || t.SchedJobID != 0 && t.SchedJobID == task.SchedJobID) && !t.Status.terminal() {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // Len returns the total number of tasks in the queue (all statuses).

@@ -85,14 +85,14 @@ func (s *Server) guardAllows(w http.ResponseWriter, r *http.Request, target stri
 		}
 		return get || deny("project mutation")
 
-	case "jobs":
+	case "flow-runs":
 		switch {
-		case len(seg) == 1 && get: // GET /jobs — scope the listing
+		case len(seg) == 1 && get: // GET /flow-runs — scope the listing
 			q := r.URL.Query()
 			q.Set("target", target)
 			r.URL.RawQuery = q.Encode()
 			return true
-		case len(seg) >= 2: // /jobs/{id}[/...] — ownership gate
+		case len(seg) >= 2: // /flow-runs/{id}[/...] — ownership gate
 			return s.checkOwner(w, r, target, seg[1], owner)
 		}
 		return deny(r.Method + " " + path)
@@ -117,7 +117,10 @@ func (s *Server) guardAllows(w http.ResponseWriter, r *http.Request, target stri
 		}
 		return got == target || deny("draft belongs to another target")
 
-	case "tasks":
+	case "experiments":
+		return get || deny(r.Method+" "+path)
+
+	case "runs":
 		switch {
 		case len(seg) == 1 && get:
 			q := r.URL.Query()

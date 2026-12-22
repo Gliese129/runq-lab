@@ -20,7 +20,7 @@ var projectCmd = &cobra.Command{
 	Short: "Register or update a project from its file (a code base, one Python env)",
 	Long: `Register or update a project from project.yaml (default: ./project.yaml).
 The file's project_name decides: a new name registers a project (and prints
-its pj… id), a known one updates it and lists what changed. runq never reads
+its pj-… id), a known one updates it and lists what changed. runq never reads
 or writes project.yaml on its own — run this again after editing the file;
 'runq draft' warns when the registered file has changed since.
 
@@ -151,44 +151,20 @@ func runProjectLs(cmd *cobra.Command, args []string) error {
 		}
 
 		w := newTable()
-		fmt.Fprintf(w, "ID\tNAME\tDIR\tGPUs/TASK\tJOBS\n")
+		fmt.Fprintf(w, "PROJECT\tNAME\tDIR\tTARGET\tFLOW RUNS\n")
 		for _, s := range summaries {
-			// Fetch full config for display fields not in ProjectSummary.
-			gpus := 1
-			if cfg, err := be.GetProject(ctx, s.Name); err == nil {
-				if cfg.Defaults.GPUsPerTask > 0 {
-					gpus = cfg.Defaults.GPUsPerTask
-				}
+			target := "-"
+			if cfg, err := be.GetProject(ctx, s.Name); err == nil && cfg.Target != "" {
+				target = cfg.Target
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%d\n", s.ID, s.Name, s.WorkDir, gpus, s.JobCount)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\n", s.ID, s.Name, s.WorkDir, target, s.JobCount)
 		}
-		w.Flush()
-		return nil
+		return w.Flush()
 	})
 }
 
 func init() {
 	projectCmd.AddCommand(projectLsCmd)
-	projectCmd.GroupID = groupManagement
+	projectCmd.GroupID = groupSetup
 	rootCmd.AddCommand(projectCmd)
-}
-
-func runProjectArchive(cmd *cobra.Command, name string, archive bool) error {
-	verb := "archived"
-	if !archive {
-		verb = "unarchived"
-	}
-	return withBackend(cmd, func(be backend.Backend) error {
-		var err error
-		if archive {
-			err = be.ArchiveProject(cmd.Context(), name)
-		} else {
-			err = be.UnarchiveProject(cmd.Context(), name)
-		}
-		if err != nil {
-			return err
-		}
-		fmt.Printf("project %q %s\n", name, verb)
-		return nil
-	})
 }

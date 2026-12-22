@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 )
 
 // An id prefix matches with its case, as the dashboard matches it.
@@ -15,16 +14,14 @@ func TestIDPrefixKeepsCase(t *testing.T) {
 	}
 	defer st.Close()
 	ctx := context.Background()
-	if _, err := st.DB().Exec(`INSERT INTO projects(name, config_json) VALUES('p','{}')`); err != nil {
-		t.Fatal(err)
+	seedRun(t, st, Run{ID: "tk-65aa", Status: "success"})
+	if fr, err := st.ResolveFlowRunRef(ctx, "fr-tk-65"); err != nil || fr.ID != "fr-tk-65aa" {
+		t.Fatalf("fr-tk-65: %v %v", fr, err)
 	}
-	if err := st.InsertJob(ctx, &JobRow{ID: "jb65aa", ProjectName: "p", ConfigJSON: "{}", Status: "done", CreatedAt: time.Now()}); err != nil {
-		t.Fatal(err)
+	if _, err := st.ResolveFlowRunRef(ctx, "FR-TK-65"); !errors.Is(err, ErrRefNotFound) {
+		t.Fatalf("FR-TK-65 must not match: %v", err)
 	}
-	if j, err := st.ResolveJobRef(ctx, "jb65"); err != nil || j.ID != "jb65aa" {
-		t.Fatalf("jb65: %v %v", j, err)
-	}
-	if _, err := st.ResolveJobRef(ctx, "JB65"); !errors.Is(err, ErrRefNotFound) {
-		t.Fatalf("JB65 must not match jb65aa: %v", err)
+	if id, err := st.ResolveRunRef(ctx, "tk-6"); err != nil || id != "tk-65aa" {
+		t.Fatalf("tk-6: %v %v", id, err)
 	}
 }

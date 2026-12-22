@@ -16,7 +16,7 @@ func TestOpenMemory(t *testing.T) {
 	// Verify tables exist by querying sqlite_master
 	var count int
 	err = s.DB().QueryRow(
-		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('projects','jobs','tasks')`,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('projects','flow_runs','runs')`,
 	).Scan(&count)
 	if err != nil {
 		t.Fatalf("failed to query sqlite_master: %v", err)
@@ -86,10 +86,11 @@ func TestUnknownIsActiveStatus(t *testing.T) {
 
 func TestProjectJobStatus(t *testing.T) {
 	tests := []struct {
-		name     string
-		statuses []string
-		want     string
-		wantErr  bool
+		name      string
+		statuses  []string
+		cancelled bool
+		want      string
+		wantErr   bool
 	}{
 		{name: "empty", want: "done"},
 		{name: "waiting", statuses: []string{"pending", "pending"}, want: "pending"},
@@ -100,15 +101,22 @@ func TestProjectJobStatus(t *testing.T) {
 		{name: "killed", statuses: []string{"killed", "killed"}, want: "killed"},
 		{name: "failed", statuses: []string{"failed", "killed"}, want: "failed"},
 		{name: "partial", statuses: []string{"success", "failed"}, want: "partial"},
+		// Stopped as a whole: killed, whatever had finished before.
+		{name: "cancelled after successes", statuses: []string{"success", "success", "killed"}, cancelled: true, want: "killed"},
+		{name: "cancelled after failures", statuses: []string{"success", "failed", "killed"}, cancelled: true, want: "killed"},
+		{name: "cancelled too late to stop anything", statuses: []string{"success", "success"}, cancelled: true, want: "done"},
+		{name: "cancelled, still stopping", statuses: []string{"killed", "running"}, cancelled: true, want: "running"},
+		// Runs killed without a cancel (single cells, before the migration).
+		{name: "some killed, not cancelled", statuses: []string{"success", "killed"}, want: "done"},
 		{name: "corrupt", statuses: []string{"teleported"}, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			rows := make([]TaskRow, len(tt.statuses))
+			rows := make([]Run, len(tt.statuses))
 			for i, status := range tt.statuses {
-				rows[i] = TaskRow{ID: fmt.Sprintf("t%d", i), Status: status}
+				rows[i] = Run{ID: fmt.Sprintf("t%d", i), Status: status}
 			}
-			got, err := ProjectJobStatus(rows)
+			got, err := ProjectFlowRunStatus(rows, tt.cancelled)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("error = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -119,64 +127,41 @@ func TestProjectJobStatus(t *testing.T) {
 	}
 }
 
-func TestArchiveJobGuardAndVisibility(t *testing.T) {
+func TestArchiveFlowRunGuardAndVisibility(t *testing.T) {
 	s, err := Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
 	ctx := context.Background()
-	mustExec := func(q string) {
-		t.Helper()
-		if _, err := s.db.Exec(q); err != nil {
-			t.Fatal(err)
-		}
+	seedRun(t, s, Run{ID: "tk-live", Status: "running"})
+	seedRun(t, s, Run{ID: "tk-done", Status: "success"})
+	if err := s.ArchiveFlowRun(ctx, "fr-tk-live"); err == nil {
+		t.Fatal("archiving a running flow run must be refused")
 	}
-	mustExec(`INSERT INTO projects (name, config_json) VALUES ('p', '{}'), ('q', '{}')`)
-	mustExec(`INSERT INTO jobs (id, project_name, description, config_json, status, created_at) VALUES
-		('jb1', 'p', '', '{}', 'running', 1),
-		('jb2', 'p', '', '{}', 'done', 2),
-		('jb3', 'q', '', '{}', 'done', 3)`)
-
-	// guard: active job refuses
-	if err := s.ArchiveJob(ctx, "jb1"); err == nil {
-		t.Fatal("archiving a running job must be refused")
+	if err := s.ArchiveFlowRun(ctx, "fr-tk-done"); err != nil {
+		t.Fatalf("archive done flow run: %v", err)
 	}
-	if err := s.ArchiveJob(ctx, "jb2"); err != nil {
-		t.Fatalf("archive done job: %v", err)
+	vis, err := s.ListFlowRuns(ctx, FlowRunListOptions{})
+	if err != nil || len(vis) != 1 || vis[0].ID != "fr-tk-live" {
+		t.Fatalf("visible = %v %v", vis, err)
 	}
-
-	vis, err := s.ListJobsVisible(ctx, "", "")
-	if err != nil {
+	if _, err := s.DB().Exec(`UPDATE projects SET archived_at = 1 WHERE name = 'p'`); err != nil {
 		t.Fatal(err)
 	}
-	if len(vis) != 2 { // jb1 (active) + jb3; jb2 hidden
-		t.Fatalf("visible: want 2, got %d", len(vis))
+	if vis, _ := s.ListFlowRuns(ctx, FlowRunListOptions{}); len(vis) != 0 {
+		t.Fatalf("an archived project hides its flow runs: %v", vis)
 	}
-
-	// cascade: archive project q → jb3 vanishes from the GLOBAL list...
-	mustExec(`UPDATE projects SET archived_at = 1 WHERE name = 'q'`)
-	vis, _ = s.ListJobsVisible(ctx, "", "")
-	if len(vis) != 1 || vis[0].ID != "jb1" {
-		t.Fatalf("cascade: want only jb1, got %v", vis)
+	if scoped, _ := s.ListFlowRuns(ctx, FlowRunListOptions{Project: "p"}); len(scoped) != 1 {
+		t.Fatalf("inside the project scope it stays: %v", scoped)
 	}
-	// ...but stays visible inside its explicit project scope
-	scoped, _ := s.ListJobsVisible(ctx, "q", "")
-	if len(scoped) != 1 || scoped[0].ID != "jb3" {
-		t.Fatalf("scoped: want jb3, got %v", scoped)
+	if arch, _ := s.ListFlowRuns(ctx, FlowRunListOptions{Archived: "only"}); len(arch) != 1 || arch[0].ID != "fr-tk-done" {
+		t.Fatalf("archived = %v", arch)
 	}
-	// archived listing shows only the explicitly archived job
-	arch, _ := s.ListJobsArchived(ctx, "", "")
-	if len(arch) != 1 || arch[0].ID != "jb2" {
-		t.Fatalf("archived: want jb2 only, got %v", arch)
-	}
-
-	// reversible; ListJobs (version-scan path) always sees everything
-	if err := s.UnarchiveJob(ctx, "jb2"); err != nil {
+	if err := s.UnarchiveFlowRun(ctx, "fr-tk-done"); err != nil {
 		t.Fatal(err)
 	}
-	all, _ := s.ListJobs(ctx, "", "")
-	if len(all) != 3 {
-		t.Fatalf("ListJobs must always return all rows, got %d", len(all))
+	if all, _ := s.ListFlowRuns(ctx, FlowRunListOptions{Archived: "all"}); len(all) != 2 {
+		t.Fatalf("all = %v", all)
 	}
 }

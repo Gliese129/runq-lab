@@ -57,7 +57,7 @@ func (s *Store) Observations(ctx context.Context, ids []string) (map[string]Obse
 }
 
 // JobObservation combines the owning generations' factual observation receipts.
-func (s *Store) JobObservation(ctx context.Context, tasks []TaskRow) (*int64, string, error) {
+func (s *Store) JobObservation(ctx context.Context, tasks []Run) (*int64, string, error) {
 	var at *int64
 	unknown, okCount := 0, 0
 	state := "ok"

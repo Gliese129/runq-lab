@@ -1,7 +1,7 @@
 // Targets page model: one row per configured target, joining the config
 // (GET /targets), passive reachability + forward state (GET /health) and
-// where the work is (GET /jobs). Pure — tested in targetsView.spec.ts.
-import type { ForwardStatus, HealthResponse, JobSummary, TargetConfig } from '@/types/api'
+// where the work is (GET /flow-runs). Pure — tested in targetsView.spec.ts.
+import type { ForwardStatus, HealthResponse, FlowRunSummary, TargetConfig } from '@/types/api'
 
 export type Connection = 'up' | 'reconnecting' | 'closed' | 'reachable' | 'unreachable' | 'unknown'
 
@@ -46,7 +46,7 @@ function connectionOf(t: TargetConfig, health?: HealthResponse | null): Pick<Tar
 export function targetRows(
   targets: TargetConfig[],
   health: HealthResponse | null | undefined,
-  jobs: JobSummary[],
+  jobs: FlowRunSummary[],
   defaultTarget: string,
 ): TargetRow[] {
   return targets.map(t => {

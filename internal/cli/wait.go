@@ -37,42 +37,41 @@ const (
 )
 
 var waitCmd = &cobra.Command{
-	Use:   "wait <ex… | tk… | ex…/cell>...",
-	Short: "Block until a version reaches a condition, one fails, or all finish",
+	Use:   "wait <fr-… | tk-…>...",
+	Short: "Block until a run reaches a condition, one fails, or all finish",
 	Long: `Block until what you name reaches a point, then print why in one line.
 
-Returns when any --until condition holds, a watched version turns failed or
-killed, every watched version has finished, or --max passes. Without --until
-it also returns at any status change. An experiment (ex…) watches its
-current versions; versions added by --into while waiting join the watch.
+Returns when any --until condition holds, a watched run turns failed or
+killed, every watched run has finished, or --max passes. Without --until it
+also returns at any status change. A flow run (fr-…) watches all its runs.
 
-A condition is [version.]field op value:
-  step>=119                 any watched version reaches step 119
-  tk63b36ff5.step>=119      that version (an id prefix is enough)
-  a1-base.status==success   the cell named a1-base
-Fields: step (the step the version last reported), status. Ops: >= > <= < == !=
-(status takes == and != only).
+A condition is [run.]field op value:
+  step>=119                 any watched run reaches training step 119
+  tk-63b36ff5.step>=119     that run (an id prefix is enough)
+  votes.status==success     the one run of flow step votes
+Fields: step (the training step the run last reported), status. Ops: >= > <=
+< == != (status takes == and != only).
 
 It prints the main reason (failed > until > finished > changed > timeout) and
-every version behind any reason in that round. A named version must match
-exactly one watched version. Errors reaching the service are retried until
+every run behind any reason in that round. A named run must match exactly one
+watched run. Errors reaching the service are retried until
 --max. It exits 1 if the service stays unreachable to the end.
 A running wait continues after its SSH session disconnects. To keep
 the result after disconnecting, redirect its output to a file.
 
 It reads the local runq service, so more waiters add no SSH to the cluster.`,
-	Example: `  runq wait jb7817                           # next status change, a failure, or all done (max 30m)
-  runq wait jb7817 --until 'step>=119' --max 8h --json
-  runq wait tk63b36ff5 tk693acc28 --until 'tk63b36ff5.step>=119' --until 'tk693acc28.step>=10'`,
+	Example: `  runq wait fr-7817                          # next status change, a failure, or all done (max 30m)
+  runq wait fr-7817 --until 'step>=119' --max 8h --json
+  runq wait tk-63b3 tk-693a --until 'tk-63b3.step>=119' --until 'tk-693a.step>=10'`,
 	Args: cobra.MinimumNArgs(1),
 	RunE: runWaitCmd,
 }
 
 func init() {
-	waitCmd.Flags().StringArray("until", nil, "return when this holds (repeatable; any one is enough), e.g. 'step>=119', 'tk63b3.status==success'")
+	waitCmd.Flags().StringArray("until", nil, "return when this holds (repeatable; any one is enough), e.g. 'step>=119', 'tk-63b3.status==success'")
 	waitCmd.Flags().Duration("max", waitDefault, "give up after this long")
-	addJSONFlags(waitCmd, "output JSON: outcome, the versions behind it, counts by status")
-	waitCmd.GroupID = groupCore
+	addJSONFlags(waitCmd, "output JSON: outcome, the runs behind it, counts by status")
+	waitCmd.GroupID = groupAdvanced
 	rootCmd.AddCommand(waitCmd)
 }
 
@@ -80,7 +79,7 @@ func init() {
 
 type waitCond struct {
 	Expr   string
-	Target string // "" = any watched version; "tk…" = id prefix; else a cell (run name)
+	Target string // "" = any watched run; "tk-…" = id prefix; else a flow step
 	Field  string // "step" | "status"
 	Op     string
 	Num    float64
@@ -95,7 +94,7 @@ var taskStatuses = map[string]bool{"pending": true, "submitting": true, "submitt
 func parseCond(expr string) (waitCond, error) {
 	m := condRe.FindStringSubmatch(strings.TrimSpace(expr))
 	if m == nil {
-		return waitCond{}, fmt.Errorf("--until %q: want [version.]field op value, e.g. 'step>=119' or 'tk63b3.status==success' (fields: step, status)", expr)
+		return waitCond{}, fmt.Errorf("--until %q: want [run.]field op value, e.g. 'step>=119' or 'tk-63b3.status==success' (fields: step, status)", expr)
 	}
 	c := waitCond{Expr: strings.TrimSpace(expr), Target: m[1], Field: m[2], Op: m[3]}
 	if c.Op == "=" {
@@ -124,10 +123,10 @@ func (c waitCond) targets(t backend.TaskView) bool {
 	switch {
 	case c.Target == "":
 		return true
-	case strings.HasPrefix(c.Target, "tk"):
+	case strings.HasPrefix(c.Target, "tk-"):
 		return strings.HasPrefix(t.ID, c.Target)
 	}
-	return t.RunName == c.Target
+	return t.Step == c.Target
 }
 
 func (c waitCond) holds(t backend.TaskView) bool {
@@ -158,26 +157,26 @@ func (c waitCond) holds(t backend.TaskView) bool {
 // waitResult is how a wait ended.
 type waitResult struct {
 	// Outcome is the one main reason, by priority: "failed" (a watched
-	// version turned failed/killed), "until" (a condition holds),
-	// "finished" (all watched versions are done, or the versions an --until
+	// run turned failed/killed), "until" (a condition holds),
+	// "finished" (all watched runs are done, or the runs an --until
 	// names all ended without it), "changed" (a status changed; only
-	// without --until), "timeout". Tasks lists every version behind any of
+	// without --until), "timeout". Tasks lists every run behind any of
 	// them in that round, so a failure next to a met condition is not lost.
 	Outcome     string         `json:"outcome"`
 	Matched     []string       `json:"matched,omitempty"` // the --until conditions that hold
 	WaitedSec   int64          `json:"waited_seconds"`
-	LastRefresh *int64         `json:"last_refresh"`    // unix; the service's last scheduler poll, null = unknown
-	Tasks       []waitTaskJSON `json:"tasks,omitempty"` // the versions behind the outcome
-	Counts      map[string]int `json:"counts"`          // watched versions by status
+	LastRefresh *int64         `json:"last_refresh"`   // unix; the service's last scheduler poll, null = unknown
+	Runs        []waitRunJSON  `json:"runs,omitempty"` // the runs behind the outcome
+	Counts      map[string]int `json:"counts"`         // watched runs by status
 	max         time.Duration
-	all         []waitTaskJSON
+	all         []waitRunJSON
 }
 
-type waitTaskJSON struct {
-	ID      string `json:"id"`
-	RunName string `json:"run_name,omitempty"`
-	Status  string `json:"status"`
-	Step    *int   `json:"step,omitempty"`
+type waitRunJSON struct {
+	ID          string `json:"id"`
+	Step        string `json:"step,omitempty"` // the flow step it belongs to
+	Status      string `json:"status"`
+	CurrentStep *int   `json:"current_step,omitempty"` // the training step it reported
 }
 
 // waiter polls fetch until an outcome or the budget runs out. now/after
@@ -286,8 +285,8 @@ func (w waiter) wait(ctx context.Context, start time.Time, fetch func(context.Co
 	}
 }
 
-// checkTargets: a version an --until names must be exactly one watched
-// version, as everywhere else in runq an ambiguous prefix is an error.
+// checkTargets: a run an --until names must be exactly one watched
+// run, as everywhere else in runq an ambiguous prefix is an error.
 func (w waiter) checkTargets(first []backend.TaskView) error {
 	for _, c := range w.conds {
 		if c.Target == "" {
@@ -301,19 +300,18 @@ func (w waiter) checkTargets(first []backend.TaskView) error {
 		}
 		switch len(ids) {
 		case 0:
-			return fmt.Errorf("--until %q: no watched version matches %q (use a tk… id prefix or a cell name)", c.Expr, c.Target)
+			return fmt.Errorf("--until %q: no watched run matches %q (use a tk-… id prefix or a step name)", c.Expr, c.Target)
 		case 1:
 		default:
-			return fmt.Errorf("--until %q: %q matches %d watched versions (%s); use a longer prefix", c.Expr, c.Target, len(ids), strings.Join(ids, ", "))
+			return fmt.Errorf("--until %q: %q matches %d watched runs (%s); name one by its id", c.Expr, c.Target, len(ids), strings.Join(ids, ", "))
 		}
 	}
 	return nil
 }
 
-// checkStillWatched: a version an --until names can leave the watched set
-// mid-wait when a newer version of its cell replaces it. Its condition
-// then has nothing left to judge; saying so beats a "finished" that
-// counts zero versions as all of them.
+// checkStillWatched: a run an --until names can leave the flow run mid-wait
+// when someone cleans it. Its condition then has nothing left to judge;
+// saying so beats a "finished" that counts zero runs as all of them.
 func (w waiter) checkStillWatched(cur []backend.TaskView) error {
 	for _, c := range w.conds {
 		if c.Target == "" {
@@ -327,7 +325,7 @@ func (w waiter) checkStillWatched(cur []backend.TaskView) error {
 			}
 		}
 		if !found {
-			return fmt.Errorf("--until %q: %q is no longer watched (a newer version of its cell replaced it); wait on the new version or the experiment", c.Expr, c.Target)
+			return fmt.Errorf("--until %q: %q is no longer there (cleaned)", c.Expr, c.Target)
 		}
 	}
 	return nil
@@ -339,16 +337,16 @@ func (w waiter) result(outcome string, start time.Time, cur, hit []backend.TaskV
 		WaitedSec: int64(at.Sub(start).Round(time.Second) / time.Second), LastRefresh: refreshOf(cur)}
 	for _, t := range cur {
 		res.Counts[t.Status]++
-		res.all = append(res.all, waitTaskJSON{ID: t.ID, RunName: t.RunName, Status: t.Status, Step: t.CurrentStep})
+		res.all = append(res.all, waitRunJSON{ID: t.ID, Step: t.Step, Status: t.Status, CurrentStep: t.CurrentStep})
 	}
 	for _, t := range hit {
-		res.Tasks = append(res.Tasks, waitTaskJSON{ID: t.ID, RunName: t.RunName, Status: t.Status, Step: t.CurrentStep})
+		res.Runs = append(res.Runs, waitRunJSON{ID: t.ID, Step: t.Step, Status: t.Status, CurrentStep: t.CurrentStep})
 	}
 	return res
 }
 
 // judge decides whether cur ends the wait, against the statuses seen at
-// the start (a version that had already failed then is not news). It
+// the start (a run that had already failed then is not news). It
 // collects every reason of the round, then names the main one.
 func (w waiter) judge(initial map[string]string, cur []backend.TaskView) (string, []backend.TaskView, []string) {
 	var failed, met []backend.TaskView
@@ -380,7 +378,7 @@ func (w waiter) judge(initial map[string]string, cur []backend.TaskView) (string
 	case len(matched) > 0:
 		return "until", hit, matched
 	}
-	// Every condition can no longer come true: the versions it names have
+	// Every condition can no longer come true: the runs it names have
 	// all finished without it. Waiting on would only run into --max.
 	if len(w.conds) > 0 {
 		settled := true
@@ -419,7 +417,7 @@ func (w waiter) judge(initial map[string]string, cur []backend.TaskView) (string
 	return "", nil, nil
 }
 
-// progress is what a timeout shows: the versions the conditions name, so
+// progress is what a timeout shows: the runs the conditions name, so
 // the agent sees how far they got.
 func (w waiter) progress(cur []backend.TaskView) []backend.TaskView {
 	var out []backend.TaskView
@@ -454,7 +452,7 @@ func statusByID(ts []backend.TaskView) map[string]string {
 }
 
 // refreshOf is the honest freshness of a set: the oldest poll among
-// unfinished versions (finished ones are no longer polled), else among all;
+// unfinished runs (finished ones are no longer polled), else among all;
 // nil when none carries one.
 func refreshOf(ts []backend.TaskView) *int64 {
 	var live, all []*int64
@@ -505,8 +503,8 @@ func runWaitCmd(cmd *cobra.Command, args []string) error {
 	}
 	jsonOut, _ := cmd.Flags().GetBool("json")
 	for _, ref := range args {
-		if !isExperimentRef(ref) && !isVersionRef(ref) {
-			return fmt.Errorf("runq wait takes experiments (ex…) and versions (tk…, ex…/cell), got %q", ref)
+		if k := kindOf(ref); k != refFlowRun && k != refRun {
+			return wrongRef("wait", "flow runs (fr-…) and runs (tk-…)", ref)
 		}
 	}
 	return withBackend(cmd, func(be backend.Backend) error {
@@ -515,15 +513,13 @@ func runWaitCmd(cmd *cobra.Command, args []string) error {
 		fetch := func(ctx context.Context) ([]backend.TaskView, error) {
 			var out []backend.TaskView
 			for _, ref := range args {
-				if isExperimentRef(ref) {
-					d, err := be.GetJob(ctx, ref)
+				if kindOf(ref) == refFlowRun {
+					d, err := be.GetFlowRun(ctx, ref)
 					if err != nil {
 						return nil, classifyWaitErr(err)
 					}
 					for _, t := range d.Tasks {
-						if t.SupersededBy == "" { // history no longer counts
-							out = appendTask(out, t)
-						}
+						out = appendTask(out, t)
 					}
 					continue
 				}
@@ -542,7 +538,7 @@ func runWaitCmd(cmd *cobra.Command, args []string) error {
 		}
 		if jsonOut {
 			if wantDetail(cmd) {
-				res.Tasks = res.all // --detail: every watched version, not just the ones behind the outcome
+				res.Runs = res.all // --detail: every watched run, not just the ones behind the outcome
 			}
 			printJSON(res)
 			return nil
@@ -570,14 +566,14 @@ func classifyWaitErr(err error) error {
 // ── output ──
 
 func (r *waitResult) print(w io.Writer) {
-	for _, t := range r.Tasks {
+	for _, t := range r.Runs {
 		line := utils.IDColor(t.ID)
-		if t.RunName != "" {
-			line += " " + t.RunName
+		if t.Step != "" {
+			line += " " + t.Step
 		}
 		line += " " + utils.StatusColor(t.Status)
-		if t.Step != nil {
-			line += fmt.Sprintf(" step %d", *t.Step)
+		if t.CurrentStep != nil {
+			line += fmt.Sprintf(" step %d", *t.CurrentStep)
 		}
 		fmt.Fprintln(w, line)
 	}
@@ -585,7 +581,7 @@ func (r *waitResult) print(w io.Writer) {
 }
 
 // line is the one-line summary: why the wait ended, how long it took,
-// what the watched versions are doing, and how fresh that is.
+// what the watched runs are doing, and how fresh that is.
 func (r *waitResult) line() string {
 	waited := shortDuration(time.Duration(r.WaitedSec) * time.Second)
 	var head string
@@ -594,18 +590,18 @@ func (r *waitResult) line() string {
 		head = fmt.Sprintf("%s after %s", strings.Join(r.Matched, ", "), waited)
 	case "failed":
 		n := 0
-		for _, t := range r.Tasks {
+		for _, t := range r.Runs {
 			if t.Status == "failed" || t.Status == "killed" {
 				n++
 			}
 		}
-		head = fmt.Sprintf("%d version(s) failed after %s", n, waited)
+		head = fmt.Sprintf("%d run(s) failed after %s", n, waited)
 		if len(r.Matched) > 0 {
 			head += "; also " + strings.Join(r.Matched, ", ")
 		}
 	case "finished":
 		head = fmt.Sprintf("finished after %s", waited)
-		if len(r.Tasks) > 0 {
+		if len(r.Runs) > 0 {
 			head = fmt.Sprintf("finished without reaching the condition after %s", waited)
 		}
 	case "changed":
@@ -653,38 +649,4 @@ func formatRefresh(t, now time.Time) string {
 		return t.Format("15:04:05")
 	}
 	return t.Format("2006-01-02 15:04:05")
-}
-
-// ── the retired global --wait ──
-
-// The old global --wait[=max] on ps/show stays parseable but hidden, so
-// old habits get a one-line fix instead of "unknown flag".
-const waitReplacement = "use `runq wait <ex…|tk…> [--until 'step>=N'] [--max 30m]`"
-
-func checkWaitRetired(cmd *cobra.Command, _ []string) error {
-	if f := cmd.Root().PersistentFlags().Lookup("wait"); f != nil && f.Changed {
-		return fmt.Errorf("`--wait` was removed — %s", waitReplacement)
-	}
-	return nil
-}
-
-// joinWaitValue lets `--wait 10m` mean `--wait=10m`: with an optional
-// value pflag would otherwise read 10m as a positional argument and fail
-// on the argument count before the retirement message.
-func joinWaitValue(args []string) []string {
-	out := make([]string, 0, len(args))
-	for i := 0; i < len(args); i++ {
-		if args[i] == "--" {
-			return append(out, args[i:]...)
-		}
-		if args[i] == "--wait" && i+1 < len(args) {
-			if _, err := time.ParseDuration(args[i+1]); err == nil {
-				out = append(out, "--wait="+args[i+1])
-				i++
-				continue
-			}
-		}
-		out = append(out, args[i])
-	}
-	return out
 }

@@ -23,81 +23,90 @@ export interface TaskCountGroup {
   unknown?: number
 }
 
-export interface JobSummary {
+/** One step of a flow run, folded: its runs' counts, or a join (no runs). */
+export interface StepView {
+  name: string
+  kind: 'run' | 'join'
+  experiment_id?: string
+  /** the table it fills (into:) */
+  table?: string
+  /** step names */
+  upstream?: string[]
+  /** member run ids */
+  runs?: string[]
+  counts: TaskCountGroup
+  /** runs an earlier flow run started */
+  reused?: number
+  /** pending runs that wait for an upstream run (part of counts.pending) */
+  waiting?: number
+  /** cell numbers (#n) its runs fill, ascending */
+  cells?: number[]
+  /** runs that share each cell (absent: one run per cell) */
+  shards?: number
+  /** scheduler jobs its runs ride in, when several share one */
+  jobs?: number
+  running_since?: number
+}
+
+/** A flow run (fr-…): one submission of a flow. */
+export interface FlowRunSummary {
   /** runq cannot vouch for the live state: the target is unreachable, its
    *  last sync attempt failed, or nothing was read for two sync periods.
    *  Reads minutes old are normal and not stale. */
   stale?: boolean
-  target_source?: string
-  archived: boolean
   id: string
   project: string
-  /** renamable display name (`runq rename`); the id never changes */
-  name: string
-  /** section within the project; "unsorted" when none */
-  section?: string
-  /** the draft it was submitted from (absent for older jobs) */
-  draft_id?: string
-  /** job.yaml description — the long sentence behind the short name */
-  description?: string
-  /** labels that cut across sections (kind of run, benchmark) */
-  tags?: string[]
-  /**
-   * pending | running | paused while live; done | failed | partial | killed
-   * once terminal (mirrors store.TerminalJobStatus — see statusGrammar for
-   * the visual mapping)
-   */
+  /** the flow's name; seq is this run's number within it */
+  flow: string
+  seq: number
+  /** the flow's section; "unsorted" when none */
+  section: string
+  /** pending | running | paused while live; done | failed | partial |
+   *  killed once terminal */
   status: string
-  /** compute target this job runs on (multi-target model) */
   target: string
-  created_at: number
-  tasks: TaskCountGroup
-  /** last reconcile from external sources — poll-model backends only */
-  refreshed_at?: number
-  /** when it last reached a terminal status (absent while live) */
-  finished_at?: number
-  /** the newest submission (unix s); an --into append moves it past created_at */
-  last_submitted_at?: number
-}
-
-/** Job-level resource overrides (mirrors job.Overrides). */
-export interface JobOverrides {
-  gpus_per_task?: number
-  max_retry?: number
-  timeout?: string
-  env?: Record<string, string>
-}
-
-/**
- * Mirrors job.JobConfig — the ONE config shape for both directions:
- * read (JobDetail.config, re-run as template) and write (plan / preview /
- * submit bodies). The old RawJobConfig/JobConfigPayload split modeled the
- * same Go struct twice and drifted (missing description/overrides).
- * NOTE: over JSON the backend only accepts `{values: [...]}` parameter
- * specs (no UnmarshalJSON for bare arrays — that's YAML-only sugar).
- */
-export interface RawJobConfig {
-  command?: string
-  target?: string
-  target_source?: string
-  preflight?: Record<string, unknown>
-  effective_config?: Record<string, unknown>
-  project: string
-  description?: string
-  /** display name */
-  name?: string
-  /** pre-rc6 key for name */
   note?: string
-  fixed_params?: Record<string, any>
-  sweep: Array<{ method: string; parameters: Record<string, { values: any[] }> }>
-  /** named rows (alternative to sweep): `run` + params, flat */
-  tasks?: Array<Record<string, any>>
-  /** reference run name (default: the first row) */
-  baseline?: string
-  overrides?: JobOverrides
+  parent_flow_run?: string
+  archived: boolean
+  created_at: number
+  runs: TaskCountGroup
+  /** runs it started / earlier runs it reused */
+  new: number
+  reused: number
+  /** the folded graph, when the list was asked for it */
+  steps?: StepView[]
+  refreshed_at?: number
+  finished_at?: number
 }
 
-/** Read alias: raw config as submitted. */
+export interface EdgeView {
+  run: string
+  upstream: string
+  /** read: reads its directory; wait: only waits for it */
+  kind: 'read' | 'wait'
+}
+
+/** A flow run as its graph page shows it. */
+export interface FlowRunDetail {
+  capabilities?: Capabilities
+  flow_run: FlowRunSummary
+  steps: StepView[]
+  runs: RunView[]
+  edges: EdgeView[]
+  /** runs read from outside this flow run */
+  upstreams?: RunView[]
+  wandb?: WandbInfo
+  data_dir?: string
+}
+
+/** What a run read or waited on, fixed at submit. */
+export interface InputView {
+  kind: 'read' | 'wait' | 'path'
+  upstream?: string
+  task_dir?: string
+  path?: string
+  source: 'ref' | 'detected'
+}
 
 export interface TimeEvidence {
   at: number
@@ -107,7 +116,10 @@ export interface TimeEvidence {
   estimated?: boolean
 }
 
-export interface TaskView {
+export interface FlowRunRef { id: string; flow: string; seq: number }
+
+/** A run (tk-…): one execution. */
+export interface RunView {
   kill_requested?: boolean
   target?: string
   capabilities?: Capabilities
@@ -115,16 +127,26 @@ export interface TaskView {
   stale?: boolean
 
   id: string
-  /** the cell this task is a version of (cells: name, or derived from the baseline) */
-  run_name?: string
-  /** submission: 1 = the experiment's first submit, then each --into */
-  batch_seq?: number
-  /** this version's number within its cell (1 = the cell's first) */
+  project?: string
+  /** the flow run it was born in */
+  flow_run_id?: string
+  step?: string
+  experiment_id?: string
+  cell_id?: string
+  /** the cell's number (#n); absent out of every table */
+  cell?: number
+  /** the cell's vN */
   version?: number
-  /** set on every version but the cell's selected one (names it): history */
-  superseded_by?: string
-  /** what this version changed against its cell's previous one (job detail) */
-  changes?: VersionChange[]
+  shard_index?: number
+  shard_count?: number
+  /** the runs packed into one scheduler job share it (absent: its own) */
+  sched_job?: number
+  /** in the flow run being shown: new, or reused from an earlier one */
+  role?: 'new' | 'reused'
+  /** still going, and these other flow runs need it too */
+  shared_with?: FlowRunRef[]
+  /** pending, and an upstream run has not succeeded yet */
+  waiting?: boolean
   /** where each param went in its submission (task detail): script |
    *  scheduler | both */
   param_use?: Record<string, string>
@@ -141,10 +163,7 @@ export interface TaskView {
   time_estimated?: boolean
   queue_estimated?: boolean
   times?: Record<string, TimeEvidence>
-  time_history?: Record<string, Record<string, TimeEvidence>>
   exit_code?: number
-  retry_count: number
-  max_retry: number
   gpus?: string
   wandb_run_id?: string
   /** Links the task reported via SDK runq.link(name, url); "wandb" → its run page. */
@@ -153,6 +172,8 @@ export interface TaskView {
   last_output_at?: number
   /** HPC-specific; empty in daemon mode. Check caps.state_model == 'poll'. */
   external_id?: string
+  /** scheduler job name: what qstat / squeue print */
+  sched_name?: string
   status_source?: string
   /** RQ-74: verbatim pre-run failure evidence (submit rejection stderr + exit code + rendered command). */
   failure_detail?: string
@@ -172,19 +193,12 @@ export interface TaskView {
   wandb_dir?: string
 }
 
-/** One metric sample (mirrors backend.MetricPoint). */
-export interface MetricPoint {
+/** One curve of a run, whole (GET /runs/{id}/curves). */
+export interface RunCurve {
   key: string
-  /** null: the SDK recorded a NaN/Inf (JSON has no NaN) */
-  value: number | null
-  step?: number
-  ts: number
-}
-
-/** GET /tasks/{id}/metrics without ?key= — live tail-window read. */
-export interface TaskMetricsResponse {
-  points: MetricPoint[]
-  refreshed_at: number
+  step: number[]
+  /** null: the SDK recorded a NaN/Inf, drawn as a gap */
+  value: (number | null)[]
 }
 
 /**
@@ -217,63 +231,6 @@ export interface WandbInfo {
   entity?: string
   project?: string
   base_url: string
-}
-
-export interface JobDetail {
-  capabilities?: Capabilities
-  job: JobSummary
-  tasks: TaskView[]
-  metric_keys: string[]
-  wandb?: WandbInfo
-  /** raw config as submitted — powers "re-run as template" */
-  config?: RawJobConfig
-  /** Job workspace dir — the Data tab's fs/list root. Absolute path on
-   *  job.target's filesystem (pair with that target when browsing);
-   *  absent when the job recorded no task dirs → show the empty state. */
-  data_dir?: string
-  /** submissions into the job: seq 1, then each `runq submit dr… --into` */
-  batches?: JobBatch[]
-  /** cell → the version the researcher pinned; other cells show latest */
-  pinned?: Record<string, string>
-  /** params only the scheduler reads (walltime, reservation …): not compared */
-  scheduler_params?: string[]
-  /** the cells (each its shown version) as the one plan table */
-  plan?: PlanModel
-}
-
-/** One thing a version changed against its cell's previous version. */
-export interface VersionChange {
-  key: string
-  /** absent for the command (compare the submissions' templates) */
-  from?: string
-  to?: string
-}
-
-export interface JobBatch {
-  seq: number
-  submitted_at: number
-  name: string
-  description?: string
-  command: string
-  target: string
-  task_count: number
-  draft_id?: string
-  /** ran another command than the submission before (as shell words) */
-  command_changed?: boolean
-  /** why this submission was made (job.yaml note:) */
-  note?: string
-  /** its resource overrides (job.yaml overrides:) */
-  overrides?: { gpus_per_task?: number; timeout?: string; env?: Record<string, string> }
-}
-
-export interface CompareRow {
-  task_id: string
-  status?: string
-  params: Record<string, any>
-  best: number
-  /** false when the task has no metric value (distinguish 0 from absent) */
-  has_value: boolean
-  rank: number
 }
 
 export interface GPUSlot {
@@ -401,18 +358,8 @@ export interface HealthResponse {
   forwards?: Record<string, ForwardStatus>
 }
 
-/** POST /jobs/plan — merged dry-run + resolve-note (single wizard call). */
-export interface ActionResponse {
-  ok: boolean
-}
-
 export interface MessageResponse {
   message: string
-}
-
-export interface JobSubmitResponse {
-  job_id: string
-  total_tasks?: number
 }
 
 export interface FSEntry {
@@ -443,7 +390,7 @@ export interface TaskActivity {
   points: ActivityPoint[]
 }
 
-export interface JobActivityResponse {
+export interface FlowRunActivity {
   tasks: TaskActivity[]
   job_start?: number
   job_end?: number
@@ -487,6 +434,8 @@ export interface JobResultsResponse {
     /** x candidates in first-appearance order; first = primary (sort key). */
     x_axes: string[]
     metrics: string[]
+    /** metric → the unit its estimates declare ("pct") */
+    units?: Record<string, string>
   }
   cols: {
     ts: number[]
@@ -496,21 +445,7 @@ export interface JobResultsResponse {
   }
 }
 
-/** Wire shape (spec §5.4): deliberately no byte offset — jumps go through
- *  log paging / pyramid raw ranges, not grep results. */
-export interface SearchMatch {
-  task_id: string
-  line_no: number
-  text: string
-}
-
-export interface JobLogSearchResponse {
-  matches: SearchMatch[]
-  next_offset: number
-  truncated: boolean
-}
-
-// ── rc6: sections and drafts ──
+// ── Sections, tables and drafts ──
 
 export interface SectionRule {
   id: number
@@ -524,73 +459,127 @@ export interface Section {
   id?: string
   name: string
   builtin: boolean
-  jobs: number
+  flows: number
   rules?: SectionRule[]
 }
 
-/** One planned row of a draft: run name, full params, code-change note. */
-export interface PlanRow {
-  run: string
-  params: Record<string, any>
-  needs_code?: string[]
+/** A table (ex-…). Lists carry no cells or flow runs. */
+export interface ExperimentView {
+  id: string
+  project: string
+  flow: string
+  section: string
+  name: string
+  description?: string
+  tags?: string[]
+  archived: boolean
+  /** "#n" */
+  baseline_cell?: string
+  /** the flow run it shows; absent = the latest */
+  selected_flow_run?: string
+  cell_count: number
+  cells: CellView[]
+  /** the flow runs that wrote into it, newest first */
+  flow_runs: FlowRunSummary[]
 }
 
-/** A plan laid out by the backend (job.PlanModel) — the same table
- *  `runq draft` / `runq show` print: a column per param that varies, a cell
- *  equal to the baseline's blank (same), scheduler-only params apart. */
-export interface PlanModel {
-  columns: string[]
-  fixed: [string, string][]
-  scheduler: [string, string][]
-  /** scheduler params whose value differs between cells (each row's in `sched`) */
-  scheduler_varies?: string[]
-  /** which of the `scheduler` params are infra (reach the code, change only how a cell runs); the rest are external */
-  infra?: string[]
-  baseline_index: number
-  rows: { run: string; baseline: boolean; needs_code: string[]; cells: { text: string; same: boolean; missing: boolean }[]; sched?: Record<string, string> }[]
+/** A cell: a combination of params; no name, shown as #n. */
+export interface CellView {
+  id: string
+  ordinal: number
+  params: Record<string, unknown>
+  /** run ids the table shows (one per shard) */
+  shown?: string[]
+  versions?: VersionView[]
+}
+
+export interface VersionView {
+  version: number
+  flow_run_id: string
+  runs: string[]
+  status: string
+  template: string
+  command_changed?: boolean
+}
+
+/** One step of a draft's plan. */
+export interface PlanStep {
+  name: string
+  kind: 'run' | 'join'
+  into?: string
+  baseline?: string
+  command?: string
+  upstream?: string[]
+  runs?: string[]
+}
+
+export interface PlanEdge {
+  key?: string
+  run_id?: string
+  read: boolean
+}
+
+/** One planned run: one cell of a step. */
+export interface PlannedRun {
+  key: string
+  step: string
+  into?: string
+  params: Record<string, unknown>
+  cell_params: Record<string, unknown>
+  inherited?: string[]
+  command: string
+  upstreams?: PlanEdge[]
+  shards: number
+  decision?: 'new' | 'reuse'
+  reused?: string[]
+  /** a new run split into shards: per shard the run that stands, "" = again */
+  kept?: string[]
+  /** why it runs anew, as flow.Decide words it */
+  note?: string
+}
+
+export interface FlowPlan {
+  flow: string
+  description?: string
+  steps: PlanStep[]
+  runs: PlannedRun[]
+}
+
+export interface PlannedCell {
+  ordinal: number
+  version: number
+  /** the cell's latest version's status; absent = a new cell */
+  last_status?: string
 }
 
 export interface DraftView {
   id: string
-  project: string
-  name: string
-  description?: string
-  /** why this submission is made (job.yaml note:) */
-  note?: string
-  section?: string
-  target: string
-  /** set: the draft appends to this job */
-  into?: string
-  /** succeeded cells this append runs again */
-  rerun?: string[]
-  rows: number
-  needs_code: number
   rev: number
-  edited: boolean
-  status: 'open' | 'submitted'
-  job_id?: string
+  project: string
+  flow: string
+  section: string
+  target: string
   source_path?: string
+  parent_flow_run?: string
+  new: number
+  reused: number
+  /** step → shards per run / runs per scheduler job (absent = 1) */
+  shards?: Record<string, number>
+  pack?: Record<string, number>
   created_at: number
-  updated_at: number
-  /** when an open draft is discarded (unix s); 0 = kept until discarded */
   expires_at: number
 }
 
 export interface DraftResult {
   draft: DraftView
-  table: string
-  /** the same table as a model */
-  plan: PlanModel
-  rows: PlanRow[]
-  baseline: string
-  /** full rendered preview: after create/edit, and on GET ?preview=1 */
+  plan: FlowPlan
+  /** the flow file's text */
+  source: string
+  /** plan key → its table cell */
+  cells?: Record<string, PlannedCell>
+  /** the target side: data location, run.sh, submit command */
   preview?: string
   warnings?: string[]
-  /** the editable YAML of this same rev (`runq show dr… --yaml`) */
-  yaml: string
-  /** a draft with into: what each row would do (cells align with rows) */
-  append?: AppendSummary
-  /** deterministic preflight checks run on this draft */
   preflight?: PreflightCheck[]
 }
 
@@ -600,22 +589,55 @@ export interface PreflightCheck {
   detail: string
 }
 
-export type CellClass = 'new' | 'new_version' | 'skipped' | 'rerun'
-
-export interface AppendSummary {
-  into: string
-  batch: number
-  new: number
-  new_version: number
-  skipped: number
-  rerun: number
-  cells: Array<{ run: string; class: CellClass; task_id?: string; status?: string; command_changed?: boolean }>
-}
-
 export interface DraftSubmitResult {
-  job_id: string
-  total_tasks: number
+  flow_run_id: string
+  new_runs: number
+  reused: number
   draft_id: string
   already_submitted?: boolean
-  append?: AppendSummary
+}
+
+/** GET /search: what a person has at hand (an id, a scheduler job number, a
+ *  qstat name, a flow or table name) → where it lives. */
+export interface SearchResult {
+  runs: RunHit[]
+  flow_runs: FlowRunHit[]
+  tables: TableHit[]
+}
+export interface RunHit {
+  id: string
+  flow_run_id: string
+  project: string
+  section: string
+  flow: string
+  step?: string
+  experiment_id?: string
+  table?: string
+  cell?: number
+  status: string
+  target: string
+  external_id?: string
+  sched_name?: string
+  created_at: number
+}
+export interface FlowRunHit {
+  id: string
+  project: string
+  section: string
+  flow: string
+  seq: number
+  status: string
+  archived?: boolean
+  created_at: number
+}
+export interface TableHit {
+  id: string
+  project: string
+  section: string
+  flow: string
+  name: string
+  archived?: boolean
+  /** the cells (#n) whose params matched, and the first one's that did */
+  cells?: number[]
+  match?: string
 }

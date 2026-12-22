@@ -17,20 +17,17 @@ func seedRecordJob(t *testing.T) (*Store, context.Context) {
 	}
 	t.Cleanup(func() { st.Close() })
 	ctx := context.Background()
-	if _, err := st.DB().ExecContext(ctx, `INSERT INTO projects(name, config_json) VALUES('p','{}')`); err != nil {
+	if _, err := st.DB().ExecContext(ctx, `INSERT INTO projects (name, id, config_json) VALUES ('p', 'pj-p', '{}')`); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	job := JobRow{ID: "j", ProjectName: "p", ConfigJSON: "{}", Status: "running", TotalTasks: 1, CreatedAt: now}
-	task := TaskRow{ID: "t1", JobID: "j", ProjectName: "p", Command: "c", ParamsJSON: "{}", Status: "running", EnqueuedAt: now}
-	if err := st.InsertJobWithTasks(ctx, &job, []TaskRow{task}); err != nil {
-		t.Fatal(err)
-	}
+	task := Run{ID: "t1", ProjectName: "p", Command: "c", ParamsJSON: "{}", Status: "running", EnqueuedAt: now}
+	seedTable(t, st, "j", task)
 	return st, ctx
 }
 
 func rec(ts int64, axes, metrics string) ResultRecordRow {
-	return ResultRecordRow{Section: "val", TaskID: "t1", JobID: "j", TS: ts, AxesJSON: axes, MetricsJSON: metrics}
+	return ResultRecordRow{Section: "val", RunID: "t1", ExperimentID: "j", TS: ts, AxesJSON: axes, MetricsJSON: metrics}
 }
 
 // A periodic `if step % 20 == 0: runq.record(...)` keeps one row per

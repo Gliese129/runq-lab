@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"github.com/gliese129/runq-lab/internal/store"
-	"path"
 	"strings"
 	"time"
 
@@ -53,7 +52,21 @@ func (l *Launcher) Launch(ctx context.Context, t *scheduler.Task) error {
 	// Pre-submit file operations are pure FS work: their failures are
 	// transport-class (SSH down, workspace unreachable) — TRANSIENT, the
 	// launch never happened.
-	cmdFile := path.Join(t.TaskDir, submitCmdFileName)
+	// A run with upstreams submits with their job ids filled in, waits in
+	// runq's queue, or fails because one of them did (deps.go).
+	// Runs packed with this one go out in the same command, as the pack's
+	// leader (pack.go).
+	u, err := l.b.launchUnit(ctx, t)
+	if err != nil {
+		return fmt.Errorf("%w: %v", scheduler.ErrLaunchTransient, err)
+	}
+	cmdFile, err := l.b.launchCommand(ctx, u)
+	if err != nil {
+		if !errors.Is(err, scheduler.ErrLaunchTransient) && !errors.Is(err, scheduler.ErrLaunchWaiting) {
+			opLog("SUBMIT BLOCKED task=%s job=%s reason=%v", t.ID, t.JobID, err)
+		}
+		return err
+	}
 	cmdBytes, err := l.b.FS.ReadFile(cmdFile)
 	if err != nil {
 		return fmt.Errorf("%w: read %s: %v", scheduler.ErrLaunchTransient, cmdFile, err)
@@ -61,7 +74,7 @@ func (l *Launcher) Launch(ctx context.Context, t *scheduler.Task) error {
 
 	// The task ID is the durable, idempotent submission handle. A transport
 	// recovery may confirm this execution, but never reset its evidence.
-	handle := submitHandle(t.ID)
+	handle := submitHandle(u.id)
 
 	// The submit command has side effects, so it gets its own budget rather
 	// than the default for reads: a slow scheduler is fine, a killed submission
@@ -69,7 +82,7 @@ func (l *Launcher) Launch(ctx context.Context, t *scheduler.Task) error {
 	// (receipt.go) that settles that outcome if the session is lost anyway.
 	ctx, cancel := context.WithTimeout(ctx, submitBudget)
 	defer cancel()
-	out, exitCode, rerr := l.b.shellRunClassified(ctx, receiptScript(t.TaskDir, cmdFile, handle))
+	out, exitCode, rerr := l.b.shellRunClassified(ctx, receiptScript(u.dir, cmdFile, handle))
 	if rerr != nil {
 		// Two transport classes, split on FACTS not heuristics (RQ-74):
 		//   - the command never started (session/dial failure) → TRANSIENT,
@@ -82,7 +95,7 @@ func (l *Launcher) Launch(ctx context.Context, t *scheduler.Task) error {
 			opLog("SUBMIT INTERRUPTED task=%s job=%s err=%v\npartial output: %s", t.ID, t.JobID, rerr, out)
 			return fmt.Errorf(
 				"%w: submit command interrupted mid-flight — a cluster job may exist: %v\n%s%s\npartial output:\n%s",
-				scheduler.ErrLaunchUntracked, rerr, launchReceiptMarker, receiptBase(t.TaskDir), strings.TrimSpace(out))
+				scheduler.ErrLaunchUntracked, rerr, launchReceiptMarker, receiptBase(u.dir), strings.TrimSpace(out))
 		}
 		opLog("SUBMIT TRANSPORT task=%s job=%s err=%v", t.ID, t.JobID, rerr)
 		return fmt.Errorf("%w: %v", scheduler.ErrLaunchTransient, rerr)
@@ -110,19 +123,26 @@ func (l *Launcher) Launch(ctx context.Context, t *scheduler.Task) error {
 
 	// failure_detail: nil clears a transient "will retry" note from earlier
 	// ticks (RQ-74) — the handoff has now succeeded, the wait is over.
-	row, gerr := l.b.Store.GetTask(ctx, t.ID)
-	if gerr != nil || row == nil {
-		return fmt.Errorf("%w: cannot load accepted attempt: %v", scheduler.ErrLaunchUntracked, gerr)
+	var updates []store.RunStatusUpdate
+	for _, id := range u.runs {
+		row, gerr := l.b.Store.GetRun(ctx, id)
+		if gerr != nil || row == nil {
+			return fmt.Errorf("%w: cannot load accepted attempt: %v", scheduler.ErrLaunchUntracked, gerr)
+		}
+		if isTerminal(row.Status) {
+			continue
+		}
+		fields := store.ControllerTime(*row, "submitted_at", time.Now())
+		fields["external_id"] = extID
+		fields["failure_detail"] = nil
+		store.FenceRunStatusUpdate(fields, *row)
+		updates = append(updates, store.RunStatusUpdate{ID: id, Status: "pending", Fields: fields})
 	}
-	fields := store.ControllerTime(*row, "submitted_at", time.Now())
-	fields["external_id"] = extID
-	fields["failure_detail"] = nil
-	store.FenceTaskStatusUpdate(fields, *row)
-	if uerr := l.b.Store.UpdateTaskStatus(ctx, t.ID, "pending", fields); uerr != nil {
+	if uerr := l.b.Store.UpdateRunStatuses(ctx, updates); uerr != nil {
 		return fmt.Errorf(
 			"%w: record external id %s for %s: %v", scheduler.ErrLaunchUntracked, extID, t.ID, uerr)
 	}
-	opLog("SUBMIT OK task=%s job=%s ext=%s", t.ID, t.JobID, extID)
+	opLog("SUBMIT OK task=%s job=%s ext=%s runs=%d", u.id, t.JobID, extID, len(u.runs))
 	return nil
 }
 

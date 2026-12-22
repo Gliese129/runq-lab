@@ -187,6 +187,10 @@ func TestOutcomeOfReplacedConnectionIsNotPublished(t *testing.T) {
 	})
 }
 
+// reconnectBudget lets the new connection come up (a real ssh handshake, on a
+// busy machine) before the operation on it runs out of time.
+const reconnectBudget = 2 * time.Second
+
 // An operation that began before a reconnect and then ran on the new connection
 // speaks for it, including when it fails.
 func TestOutcomeOnReconnectedTransportIsPublished(t *testing.T) {
@@ -198,7 +202,7 @@ func TestOutcomeOnReconnectedTransportIsPublished(t *testing.T) {
 		fs.SetContactObserver(log.observe)
 
 		fs.conn.CloseTransport()
-		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), reconnectBudget)
 		defer cancel()
 		if _, _, _, err := fs.Exec(ctx, testHangCommand); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("Exec: %v", err)
@@ -210,7 +214,7 @@ func TestOutcomeOnReconnectedTransportIsPublished(t *testing.T) {
 
 		fs.conn.CloseTransport()
 		f.mode.Store(faultFile)
-		fileCtx, cancelFile := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		fileCtx, cancelFile := context.WithTimeout(context.Background(), reconnectBudget)
 		defer cancelFile()
 		if _, err := fs.WithContext(fileCtx).Home(); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("Home: %v", err)

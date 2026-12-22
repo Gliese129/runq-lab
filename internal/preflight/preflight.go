@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gliese129/runq-lab/internal/job"
+	"github.com/gliese129/runq-lab/internal/flow"
 	"github.com/gliese129/runq-lab/internal/project"
 	"github.com/gliese129/runq-lab/internal/rfs"
 	"github.com/gliese129/runq-lab/internal/utils"
@@ -117,15 +117,11 @@ func DefaultPreflight() Preflight {
 	return Preflight{Timeout: 20 * time.Second}
 }
 
-// Run checks a project against its first task's rendered command (all
-// tasks share script and env; only arg values differ). The error is a
-// render failure only — findings are warnings in the report.
-func (p Preflight) Run(ctx context.Context, proj *project.Config, taskParams []job.TaskParams) (Report, error) {
-	sampleCmd, err := renderSampleCommand(proj, taskParams, p.ExcludeParams)
-	if err != nil {
-		return Report{}, err
-	}
-	refs, hfIssues := expandContractHF(proj.Preflight.HFRepos(), taskParams)
+// Run checks a project against a sample rendered command (one run's: the
+// script and env are what preflight looks at, arg values hardly matter)
+// and the params of every run (preflight.hf entries expand against them).
+func (p Preflight) Run(ctx context.Context, proj *project.Config, sampleCmd string, params []flow.Params) (Report, error) {
+	refs, hfIssues := expandContractHF(proj.Preflight.HFRepos(), params)
 	return p.check(ctx, proj, sampleCmd, refs, hfIssues), nil
 }
 
@@ -516,15 +512,6 @@ func pythonInterpreterIn(text string) (string, bool) {
 func lastLine(s string) string {
 	lines := strings.Split(strings.TrimSpace(s), "\n")
 	return strings.TrimSpace(lines[len(lines)-1])
-}
-
-// renderSampleCommand renders the first task's command — the same
-// command the plan submits (flag params with store_true semantics).
-func renderSampleCommand(proj *project.Config, taskParams []job.TaskParams, exclude map[string]bool) (string, error) {
-	if len(taskParams) == 0 {
-		return "", nil
-	}
-	return job.CommandRules{Exclude: exclude, Flags: proj.FlagParams()}.Render(proj.CmdTemplate, taskParams[0])
 }
 
 // Format renders results one line each (✓ passed, ! warning, - skipped),

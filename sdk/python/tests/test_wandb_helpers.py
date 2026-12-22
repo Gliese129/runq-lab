@@ -47,16 +47,17 @@ def test_wandb_like_cfg_manual_mode(clean_env, tmp_path, monkeypatch):
 
 
 def test_wandb_like_cfg_task_mode_shape(clean_env, tmp_path, monkeypatch):
-    """Task mode: project / job_id / task_id present → all fields populated."""
+    """Inside a run: the project, the flow as the group, the run id as the name
+    when nothing better is known."""
     monkeypatch.setenv("RUNQ_TASK_ID", "t1")
-    monkeypatch.setenv("RUNQ_JOB_ID", "j-abc")
+    monkeypatch.setenv("RUNQ_JOB_NAME", "kl")
     monkeypatch.setenv("RUNQ_PROJECT_NAME", "myproj")
     monkeypatch.setenv("RUNQ_TASK_DIR", str(tmp_path))
     ctx = runq.context()
     cfg = ctx.wandb_like_cfg
     assert cfg["project"] == "myproj"
-    assert cfg["name"] == "j-abc/t1"
-    assert cfg["group"] == "j-abc"
+    assert cfg["name"] == "t1"
+    assert cfg["group"] == "kl"
 
 
 def test_wandb_like_cfg_includes_params(clean_env, tmp_path, monkeypatch):
@@ -232,24 +233,22 @@ def test_link_has_no_in_place_fallback(clean_env, tmp_path, monkeypatch, capsys)
     assert "failed to write" in capsys.readouterr().err
 
 
-def test_wandb_like_cfg_uses_run_and_job_names(clean_env, tmp_path, monkeypatch):
-    """rc6: the row's run name is the W&B run name; the job name its group."""
-    monkeypatch.setenv("RUNQ_TASK_ID", "t1")
-    monkeypatch.setenv("RUNQ_JOB_ID", "j-abc")
+def test_wandb_run_is_named_by_what_tells_it_apart(clean_env, tmp_path, monkeypatch):
+    monkeypatch.setenv("RUNQ_TASK_ID", "tk-1")
     monkeypatch.setenv("RUNQ_TASK_DIR", str(tmp_path))
-    monkeypatch.setenv("RUNQ_SWEEP_KEYS", "lr")
-    monkeypatch.setenv("RUNQ_RUN_NAME", "R1 lr")
-    monkeypatch.setenv("RUNQ_JOB_NAME", "A1 第一批消融")
+    monkeypatch.setenv("RUNQ_SWEEP_KEYS", "kl,seed")
+    monkeypatch.setenv("RUNQ_RUN_NAME", "kl=0.1 seed=2")
+    monkeypatch.setenv("RUNQ_JOB_NAME", "第一批消融")
+    monkeypatch.setenv("RUNQ_VERSION", "1")
     cfg = runq.context().wandb_like_cfg
-    assert cfg["name"] == "R1 lr"
-    assert cfg["group"] == "A1 第一批消融"
+    assert (cfg["name"], cfg["group"], cfg["id"]) == ("kl=0.1 seed=2", "第一批消融", "tk-1")
+    assert cfg["tags"] == ["kl", "seed"]
 
 
-def test_wandb_name_numbers_later_versions(clean_env, tmp_path, monkeypatch):
-    monkeypatch.setenv("RUNQ_TASK_ID", "t2")
+def test_wandb_name_tells_a_cells_versions_apart(clean_env, tmp_path, monkeypatch):
+    monkeypatch.setenv("RUNQ_TASK_ID", "tk-2")
     monkeypatch.setenv("RUNQ_TASK_DIR", str(tmp_path))
-    monkeypatch.setenv("RUNQ_JOB_ID", "ex1")
-    monkeypatch.setenv("RUNQ_CELL", "base")
+    monkeypatch.setenv("RUNQ_RUN_NAME", "kl=0.1")
     monkeypatch.setenv("RUNQ_VERSION", "3")
     cfg = runq.context().wandb_like_cfg
-    assert cfg["name"] == "base #3" and cfg["id"] == "t2"
+    assert cfg["name"] == "kl=0.1 v3" and cfg["id"] == "tk-2"

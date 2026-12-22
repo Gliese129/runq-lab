@@ -9,27 +9,27 @@
       </div>
       <ViewActions :export-text="exportText" :filename="result.name" />
     </div>
-    <ViewTable :result="result" />
+    <ViewTable :result="result" :layout-id="`${tableId}/${result.name}`" />
     <div v-if="result.charts?.length" class="dv-charts" :class="{ small: result.charts.length > 1 }">
-      <ChartCard v-for="(c, i) in result.charts" :key="i" :result="result" :spec="c" :project="project" view="" :index="i" :jobs="[jobId]" />
+      <ChartCard v-for="(c, i) in result.charts" :key="i" :result="result" :spec="c" :project="project" view="" :index="i" :jobs="[tableId]" />
     </div>
   </section>
 </template>
 
 <script setup lang="ts">
 import type { ViewResult } from '@/types/views'
-import { jobsApi } from '@/apis/jobs'
+import { tablesApi } from '@/apis/tables'
 import ViewTable from './ViewTable.vue'
 import ViewActions from './ViewActions.vue'
 import ChartCard from './charts/ChartCard.vue'
 import { provideViewHover } from './viewHover'
 
-/** One default view of an experiment (a section): its table and charts
+/** One default view of a table (a result section): its table and charts
  *  share one hover, so a value lights up in both. */
-const props = defineProps<{ result: ViewResult; project: string; jobId: string }>()
+const props = defineProps<{ result: ViewResult; project: string; tableId: string }>()
 provideViewHover()
 
-const exportText = (format: 'latex' | 'markdown' | 'csv') => jobsApi.defaultViewText(props.jobId, props.result.name, format)
+const exportText = (format: 'latex' | 'markdown' | 'csv') => tablesApi.defaultViewText(props.tableId, props.result.name, format)
 </script>
 
 <style scoped>

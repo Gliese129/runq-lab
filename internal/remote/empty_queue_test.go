@@ -48,8 +48,8 @@ func newDrainedJob(t *testing.T, finished int, settle []string) (*drainedJob, *B
 				t.Fatal(err)
 			}
 		}
-		if err := st.InsertTask(context.Background(), &store.TaskRow{
-			ID: id, JobID: jobID, ProjectName: "p", Command: "c", ParamsJSON: "{}",
+		if err := st.InsertRun(context.Background(), &store.Run{
+			ID: id, FlowRunID: jobID, ProjectName: "p", Command: "c", ParamsJSON: "{}",
 			Status: status, StatusSource: source, ExternalID: ext, TaskDir: dir, EnqueuedAt: at,
 		}); err != nil {
 			t.Fatal(err)
@@ -82,7 +82,7 @@ func newDrainedJob(t *testing.T, finished int, settle []string) (*drainedJob, *B
 
 func (d *drainedJob) status(t *testing.T, id string) string {
 	t.Helper()
-	row, err := d.st.GetTask(context.Background(), id)
+	row, err := d.st.GetRun(context.Background(), id)
 	if err != nil || row == nil {
 		t.Fatalf("task %s: %+v %v", id, row, err)
 	}
@@ -117,8 +117,8 @@ func TestTimingRepairIsRationedAndNotRepeated(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.st.InsertTask(context.Background(), &store.TaskRow{
-		ID: "open", JobID: d.jobID, ProjectName: "p", Command: "c", ParamsJSON: "{}",
+	if err := d.st.InsertRun(context.Background(), &store.Run{
+		ID: "open", FlowRunID: d.jobID, ProjectName: "p", Command: "c", ParamsJSON: "{}",
 		Status: "running", StatusSource: SourceWrapper, TaskDir: dir, EnqueuedAt: time.Now(),
 	}); err != nil {
 		t.Fatal(err)
@@ -155,7 +155,7 @@ func TestTimingRepairIsRationedAndNotRepeated(t *testing.T) {
 }
 
 func TestOrderForReconcilePutsOpenVerdictsFirst(t *testing.T) {
-	tasks := []store.TaskRow{
+	tasks := []store.Run{
 		{ID: "final-a", Status: "success", StatusSource: SourceWrapper},
 		{ID: "guess", Status: "failed", StatusSource: SourceInferred},
 		{ID: "final-b", Status: "killed", StatusSource: SourceRunq},
@@ -180,8 +180,8 @@ func TestKillDoesNotWaitForWholePass(t *testing.T) {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := d.st.InsertTask(context.Background(), &store.TaskRow{
-			ID: id, JobID: d.jobID, ProjectName: "p", Command: "c", ParamsJSON: "{}",
+		if err := d.st.InsertRun(context.Background(), &store.Run{
+			ID: id, FlowRunID: d.jobID, ProjectName: "p", Command: "c", ParamsJSON: "{}",
 			Status: "running", StatusSource: SourceScheduler, ExternalID: fmt.Sprintf("7%d", i), TaskDir: dir, EnqueuedAt: time.Now(),
 		}); err != nil {
 			t.Fatal(err)

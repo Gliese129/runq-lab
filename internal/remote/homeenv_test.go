@@ -21,7 +21,7 @@ func TestRunScriptHomeAndEnvSetup(t *testing.T) {
 	script := b.buildRunScript(submitplan.PlannedTask{
 		TaskID: "tk1", TaskDir: "/ws/jb1/tk1", LogPath: "/ws/jb1/tk1.log",
 		WorkingDir: "/home/u/proj", Command: "bash scripts/run.sh",
-	}, submitplan.Plan{JobID: "jb1", Project: "p"})
+	}, submitplan.Plan{FlowRunID: "jb1", Project: "p"})
 
 	// nil FS → local resolution: HOME is this process's own.
 	home, err := os.UserHomeDir()
@@ -49,7 +49,7 @@ func TestRunScriptHomeAndEnvSetup(t *testing.T) {
 	script2 := b.buildRunScript(submitplan.PlannedTask{
 		TaskID: "tk2", TaskDir: "/ws/jb1/tk2", LogPath: "/ws/jb1/tk2.log",
 		WorkingDir: "/home/u/proj", Command: "true",
-	}, submitplan.Plan{JobID: "jb1", Project: "p"})
+	}, submitplan.Plan{FlowRunID: "jb1", Project: "p"})
 	if !strings.Contains(script2, homeLine) {
 		t.Errorf("cached HOME lost on second build:\n%s", script2)
 	}

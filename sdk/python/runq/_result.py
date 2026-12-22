@@ -1,7 +1,7 @@
 """runq.result — result rows, written to results.jsonl.
 
-The same writer serves ``runq.experiment()`` versions: ``version.result(...)``
-writes ``<task_dir>/results.<producer>.jsonl`` with identical validation and
+The same writer serves runs read by ``runq.experiment()`` and
+``runq.read_run()``: ``v.result(...)`` writes ``<task_dir>/results.<producer>.jsonl`` with identical validation and
 schema freezing (see :class:`_ResultsWriter`).
 
 ``result(values, section=, **axes)`` is the counterpart of ``runq.log``:

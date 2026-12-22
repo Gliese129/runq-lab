@@ -38,10 +38,11 @@ type resultRec struct {
 	ts       int64
 	axes     map[string]any // float64 | string | bool | (non-scalar → nulled)
 	metrics  map[string]any
-	keys     []string // metrics' keys as written (before flattenEst)
-	identity string   // internal TYPED grouping key (see identityKey)
-	label    string   // display projection → schema.groups[].key
-	order    int      // ingest order within the query (ties stay stable)
+	keys     []string          // metrics' keys as written (before flattenEst)
+	units    map[string]string // metric → unit, of the estimates with a value
+	identity string            // internal TYPED grouping key (see identityKey)
+	label    string            // display projection → schema.groups[].key
+	order    int               // ingest order within the query (ties stay stable)
 }
 
 // axisType classifies one JSON value: "num" / "str" / "bool", "" = non-scalar.
@@ -97,19 +98,19 @@ func jobResultsFromDB(ctx context.Context, st *store.Store, jobID string) (*JobR
 		// Ingest validated object-ness; a parse failure here means store
 		// corruption — skip the row rather than 500 the whole response.
 		if err := json.Unmarshal([]byte(row.AxesJSON), &axes); err != nil {
-			logger.Warnf("results %s: task %s: corrupt axes_json (row skipped): %v", jobID, row.TaskID, err)
+			logger.Warnf("results %s: task %s: corrupt axes_json (row skipped): %v", jobID, row.RunID, err)
 			continue
 		}
 		if err := json.Unmarshal([]byte(row.MetricsJSON), &metrics); err != nil {
-			logger.Warnf("results %s: task %s: corrupt metrics_json (row skipped): %v", jobID, row.TaskID, err)
+			logger.Warnf("results %s: task %s: corrupt metrics_json (row skipped): %v", jobID, row.RunID, err)
 			continue
 		}
 		axes["section"] = row.Section
-		taskID, producer := store.SplitSourceID(row.TaskID)
+		taskID, producer := store.SplitSourceID(row.RunID)
 		if producer != "" { // a script's results for this task (runq.job())
 			axes["producer"] = producer
 		}
-		rec := &resultRec{taskID: taskID, ts: row.TS, axes: axes, metrics: flattenEst(metrics), keys: store.ObjectKeys(row.MetricsJSON), order: i}
+		rec := &resultRec{taskID: taskID, ts: row.TS, axes: axes, metrics: flattenEst(metrics), units: estUnits(metrics), keys: store.ObjectKeys(row.MetricsJSON), order: i}
 		rec.identity, rec.label = identityKey(axes["model"], taskID)
 		if !strings.HasPrefix(rec.identity, "task:") {
 			rec.identity = "task:" + taskID + "\x00" + rec.identity
@@ -374,7 +375,43 @@ func jobResultsFromDB(ctx context.Context, st *store.Store, jobID string) (*JobR
 
 	out.Schema.XAxes = xAxes
 	out.Schema.Metrics = metricKeys
+	out.Schema.Units = agreedUnits(recs)
 	return out, nil
+}
+
+// estUnits is the unit each metric is in: what its estimate declares, ""
+// for a plain number. A metric without a value has no say.
+func estUnits(metrics map[string]any) map[string]string {
+	out := map[string]string{}
+	for k, v := range metrics {
+		if est, ok := v.(map[string]any); ok {
+			if _, has := est["value"].(float64); has {
+				out[k], _ = est["unit"].(string)
+			}
+		} else if _, ok := v.(float64); ok {
+			out[k] = ""
+		}
+	}
+	return out
+}
+
+// agreedUnits keeps the units every record of a metric agrees on.
+func agreedUnits(recs []*resultRec) map[string]string {
+	units, mixed := map[string]string{}, map[string]bool{}
+	for _, rec := range recs {
+		for k, u := range rec.units {
+			if was, seen := units[k]; seen && was != u {
+				mixed[k] = true
+			}
+			units[k] = u
+		}
+	}
+	for k, u := range units {
+		if u == "" || mixed[k] {
+			delete(units, k)
+		}
+	}
+	return units
 }
 
 // flattenEst spreads a runq.stats estimate into numbers this response can

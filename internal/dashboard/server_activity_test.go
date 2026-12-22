@@ -18,7 +18,7 @@ type activityStubBackend struct {
 	resp  *backend.JobActivity
 }
 
-func (b *activityStubBackend) JobActivity(_ context.Context, jobID string) (*backend.JobActivity, error) {
+func (b *activityStubBackend) FlowRunActivity(_ context.Context, jobID string) (*backend.JobActivity, error) {
 	b.jobID = jobID
 	return b.resp, nil
 }
@@ -44,7 +44,7 @@ func TestHandleJobActivity(t *testing.T) {
 	srv := NewServer(be, &config.GlobalConfig{})
 
 	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/jobs/j1/activity", nil))
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/flow-runs/j1/activity", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
 	}

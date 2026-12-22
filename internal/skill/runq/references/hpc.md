@@ -1,7 +1,7 @@
 # runq on HPC clusters (SGE/UGE, Slurm, PBS)
 
-runq does not replace the scheduler: it expands the sweep, writes one
-workspace + `run.sh` per version, renders your `submit_template`, and runs it on
+runq does not replace the scheduler: it expands the flow, writes one
+directory + `run.sh` per run, renders your `submit_template`, and runs it on
 the login node over SSH. All scheduler dialect lives in `~/.runq/config.yaml`.
 
 ## Targets
@@ -19,9 +19,9 @@ runq target show [tsubame]       # current definition (alias: target ls)
   opens `$EDITOR`), then `runq target check <name>`.
 - `config.yaml` is hot-reloaded by the service. Only if `target connect`
   reports the lane missing, run `runq serve restart`.
-- `max_inflight` (per target) caps how many of its versions are in flight; extra
-  versions wait in runq's queue, not the cluster's.
-- Submit target is `-t > job.target > project.target`. Session target scopes queries only.
+- `max_inflight` (per target) caps how many scheduler jobs are in flight; further
+  runs wait in runq's queue, not the cluster's.
+- Submit target is `-t` > the flow's `target:` > the project's `target:`.
 
 ### SSH facts
 - runq uses the system OpenSSH executable for connections, commands and SFTP.
@@ -55,9 +55,8 @@ runq target show [tsubame]       # current definition (alias: target ls)
 Placeholders: `{{name}}`, `{{task_dir}}`, `{{run_sh}}`, `{{ext_id}}`,
 `{{param.<x>}}` (external-scope params). `runq target check` lists issues.
 
-Per-version scheduler knobs are params with `scope: external` (older spelling
-`scheduler`), consumed only by `submit_template` and never passed to your
-command. Params your command reads that only change how it runs (data
+Per-run scheduler knobs are params with `scope: external`, consumed only by
+`submit_template` and never passed to your command. Params your command reads that only change how it runs (data
 parallelism, GPU count) are `scope: infra`:
 
 ```yaml
@@ -68,14 +67,17 @@ params:
   - { name: server_dp, type: int, scope: infra }
 ```
 ```yaml
-# job.yaml — every param referenced outside [[...]] needs a value here (defaults are not injected)
-fixed_params: { node_kind: node_q, model: qwen3-8b }
-sweep:
-  - method: list
-    parameters: { benchmark: [mmlu, gsm8k], h_rt: ["4:00:00", "2:00:00"] }
+# flow.yaml — every param referenced outside [[...]] needs a value (defaults are not injected)
+params: { group: tga-lab, node_kind: node_q, h_rt: "4:00:00" }
+steps:
+  eval:
+    params: { h_rt: "1:00:00" }                    # this step asks for less
+    sweep:
+      - { benchmark: [mmlu] }
+      - { benchmark: [gsm8k], h_rt: ["2:00:00"] }  # and this row for more
 ```
 
-`environment:` in project.yaml is exported into every version **and** prefixed to
+`environment:` in project.yaml is exported into every run **and** prefixed to
 the submit command, so `$TSUBAME_GROUP`-style references in templates resolve.
 Secrets belong in `<working_dir>/.env`, not `environment:`.
 
@@ -83,14 +85,15 @@ Secrets belong in `<working_dir>/.env`, not `environment:`.
 
 A reservation works best as a param on the same target — code, sync and target
 stay unchanged. The TSUBAME preset carries `[[-ar {{param.ar_id}}]]`; for other
-targets, add that segment to `submit_template`. Then set it per experiment:
+targets, add that segment to `submit_template`. Then set it in the flow:
 
 ```yaml
-fixed_params: { ar_id: "9245", node_kind: node_f, h_rt: "4:00:00" }  # shape: qrstat -ar <id>
+params: { ar_id: "9245", node_kind: node_f, h_rt: "4:00:00" }  # shape: qrstat -ar <id>
 ```
 
 Leave `ar_id` out (or `""`) and `-ar` is not passed. Confirm `-ar '9245'` in the
-submit line of the `runq draft` preview, and placement with `qstat -j <ext_id>`.
+submit line of `runq show dr-… --preview`, and placement with `qstat -j <ext_id>`.
+A reservation is an external param, so moving a flow into one reuses what is done.
 
 `[[...]]` segments are kept or dropped as a whole:
 - `[[-ar {{param.ar_id}}]]` — kept when the param is set and not empty. One
@@ -99,6 +102,21 @@ submit line of the `runq draft` preview, and placement with `qstat -j <ext_id>`.
   dashes (`no-requeue`), kept when truthy (`true/1/yes/y/on`).
 - Segment params are scheduler params (never in `{{args}}`); one also used
   outside a segment stays required.
+- `[[-hold_jid {{deps}}]]` — the upstream job ids of a run that waits for
+  other runs, joined with the target's `deps_separator` (`,` by default; `:`
+  for Slurm `[[--dependency=afterok:{{deps}} --kill-on-invalid-dep=yes]]` and
+  PBS `[[-W depend=afterok:{{deps}}]]`). The presets carry it. With it, a
+  whole graph goes to the cluster at once and keeps moving while runq's
+  machine is off; each downstream run.sh checks its upstreams' status.json
+  and stops with "上游失败：tk-…" unless they succeeded. Without it (or for an
+  upstream on another target) runq submits the downstream run after its
+  upstreams succeed, and the run shows "等 runq：…" meanwhile.
+- Packed runs (`--pack step=N`) share one scheduler job and one `max_inflight`
+  slot and go one after another. Set the time limit (`h_rt`, walltime) for all N
+  together; `{{timeout}}` is their sum. Each run keeps its own directory, log
+  and result, and one failing does not stop the next. Runs the job never got to
+  fail with "调度器作业在轮到它之前就结束了". Tested with a stand-in scheduler only so
+  far: start with a small pack on a real cluster.
 
 ## Project home and cross-target sync
 
@@ -116,20 +134,18 @@ are never synced. A project without `targets` is pinned to its `target`.
 
 ## How state is learned
 
-- Each version's `run.sh` writes `status.json` at start, exit, and on scheduler
+- Each run's `run.sh` writes `status.json` at start, exit, and on scheduler
   kill (signal trap). Reading it is a file read, not a scheduler query.
-- `status_template` probes only cover versions that died silently; probes are
-  rate-limited. `runq ps <job_id> --fresh` forces one.
+- `status_template` probes only cover runs that died silently; probes are
+  rate-limited. `runq ps fr-… --fresh` forces one.
 - Every submit/kill is logged with the fully rendered command and raw
   scheduler output in `~/.runq/logs/runq.log`.
-- Each version runs from `working_dir`; stdout/stderr go to the version log
+- Each run starts in `working_dir`; stdout/stderr go to the run's log
   (`runq logs`). `-o/-e` in `submit_template` only catch scheduler noise.
 
-## CPU scoring beside an experiment
+## CPU scoring
 
-Run the scoring script yourself on a node that can read the experiment workspace (the
-login node for light work; a CPU allocation from iqrsh, in your own tmux, for
-heavy work). It reads the experiment with `runq.experiment("<job_dir>")` and records results
-per version; runq ingests them from the task directories, so the script needs no
-connection to runq. runq does not start, watch or stop it. See the views
-reference for the record contract.
+A scoring step asks for a CPU node through its own external params (`node_kind`,
+`h_rt`) and waits for the runs it reads by itself. For a quick look, run the script
+yourself on a node that can read the run directories (`runq show tk-… --detail` →
+`task_dir`); light work fits the login node, heavy work an interactive CPU allocation.

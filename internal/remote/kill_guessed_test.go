@@ -40,7 +40,7 @@ func TestKillCancelsAGuessedFailure(t *testing.T) {
 			if len(ran) != 1 || ran[0] != "qdel '55'" {
 				t.Fatalf("cancel commands = %q", ran)
 			}
-			got, _ := st.GetTask(context.Background(), taskID)
+			got, _ := st.GetRun(context.Background(), taskID)
 			if got.Status != c.want {
 				t.Fatalf("status = %s, want %s", got.Status, c.want)
 			}

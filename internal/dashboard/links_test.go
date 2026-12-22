@@ -30,23 +30,26 @@ func TestBaseURL(t *testing.T) {
 // Paths must match web/dashboard/src/plugins/router.ts.
 func TestPageURLs(t *testing.T) {
 	base := "http://127.0.0.1:8077/"
-	if got, want := JobURL(base, "grpo", "jb1a2b3c4d"), "http://127.0.0.1:8077/#/projects/grpo/jb1a2b3c4d"; got != want {
-		t.Errorf("JobURL = %q, want %q", got, want)
+	if got, want := FlowRunURL(base, "grpo", "fr-1a2b3c4d"), "http://127.0.0.1:8077/#/projects/grpo/fr-1a2b3c4d"; got != want {
+		t.Errorf("FlowRunURL = %q, want %q", got, want)
 	}
-	if got, want := TaskURL(base, "my proj", "jb1", "tk2"), "http://127.0.0.1:8077/#/projects/my%20proj/jb1/tk2"; got != want {
-		t.Errorf("TaskURL = %q, want %q", got, want)
+	if got, want := RunURL(base, "my proj", "fr-1", "tk-2"), "http://127.0.0.1:8077/#/projects/my%20proj/fr-1/tk-2"; got != want {
+		t.Errorf("RunURL = %q, want %q", got, want)
+	}
+	if got, want := ExperimentURL(base, "grpo", "ex-1a2b3c4d"), "http://127.0.0.1:8077/#/projects/grpo/ex-1a2b3c4d"; got != want {
+		t.Errorf("ExperimentURL = %q, want %q", got, want)
 	}
 	if got, want := ViewURL(base, "grpo", "paper"), "http://127.0.0.1:8077/#/projects/grpo/views/paper"; got != want {
 		t.Errorf("ViewURL = %q, want %q", got, want)
 	}
-	if got, want := DraftURL(base, "dr8f2k1c00"), "http://127.0.0.1:8077/#/drafts/dr8f2k1c00"; got != want {
+	if got, want := DraftURL(base, "dr-8f2b1c00"), "http://127.0.0.1:8077/#/drafts/dr-8f2b1c00"; got != want {
 		t.Errorf("DraftURL = %q, want %q", got, want)
 	}
-	if got := JobURL("", "grpo", "jb1"); got != "" {
-		t.Errorf("JobURL without base = %q, want empty", got)
+	if got := FlowRunURL("", "grpo", "fr-1"); got != "" {
+		t.Errorf("FlowRunURL without base = %q, want empty", got)
 	}
-	if got := TaskURL(base, "", "jb1", "tk2"); got != "" {
-		t.Errorf("TaskURL without project = %q, want empty", got)
+	if got := RunURL(base, "", "fr-1", "tk-2"); got != "" {
+		t.Errorf("RunURL without project = %q, want empty", got)
 	}
 }
 

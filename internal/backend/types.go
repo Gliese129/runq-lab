@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/gliese129/runq-lab/internal/diskspace"
-	"github.com/gliese129/runq-lab/internal/job"
 	"github.com/gliese129/runq-lab/internal/store"
 	"time"
 
@@ -27,49 +26,45 @@ type PreviewResult struct {
 	TargetSource string           `json:"target_source"`
 	SyncPending  bool             `json:"sync_pending,omitempty"`
 	Plan         *submitplan.Plan `json:"plan,omitempty"`
-	// Append is what an append (--into) would do with each row.
-	Append *job.AppendSummary `json:"append,omitempty"`
 
 	Preview   string           `json:"preview"`
 	Preflight preflight.Report `json:"preflight"`
 }
 
-type JobSummary struct {
-	// Stale: something is wrong with how runq reads this live job's state —
-	// its target is unreachable, the last sync attempt failed, or nothing
-	// was read for two sync periods. Reads a few minutes old are the normal
-	// rhythm and are not stale. Settled jobs are never stale.
+// FlowRunSummary is one flow run (fr-…) as lists show it.
+type FlowRunSummary struct {
+	// Stale: something is wrong with how runq reads this live flow run —
+	// its target is unreachable, the last sync failed, or nothing was read
+	// for two sync periods. Settled flow runs are never stale.
 	Stale   bool   `json:"stale"`
 	ID      string `json:"id"`
 	Project string `json:"project"`
-	Name    string `json:"name"`
-	// Section is the job's section within its project ("unsorted" when none).
+	// Flow is the flow's name; Seq its #n within the flow.
+	Flow string `json:"flow"`
+	Seq  int    `json:"seq"`
+	// Section is the flow's section ("unsorted" when none).
 	Section string `json:"section"`
-	// DraftID is the draft the job was submitted from ("" = before drafts).
-	DraftID string `json:"draft_id,omitempty"`
-	// Description is the job.yaml sentence behind the short note.
-	Description string `json:"description,omitempty"`
-	// Tags cut across sections (kind of run, benchmark).
-	Tags []string `json:"tags,omitempty"`
 	// Status: pending / running / paused while live; done / failed /
-	// partial / killed once terminal (see store.TerminalJobStatus).
-	Status       string         `json:"status"`
-	Target       string         `json:"target"`
-	TargetSource string         `json:"target_source,omitempty"`
-	Archived     bool           `json:"archived"`
-	CreatedAt    int64          `json:"created_at"`
-	Tasks        TaskCountGroup `json:"tasks"`
-	// RefreshedAt: last reconcile from external sources (poll-model backends
-	// only). Omitted in daemon mode — push state is always current.
+	// partial / killed once terminal.
+	Status    string         `json:"status"`
+	Target    string         `json:"target"`
+	Note      string         `json:"note,omitempty"`
+	ParentFR  string         `json:"parent_flow_run,omitempty"`
+	Archived  bool           `json:"archived"`
+	CreatedAt int64          `json:"created_at"`
+	Tasks     TaskCountGroup `json:"runs"`
+	// New and Reused split the members: started by this flow run, or an
+	// earlier run it reused.
+	New    int `json:"new"`
+	Reused int `json:"reused"`
+	// Steps is the folded graph; lists carry it only when asked (see
+	// StepsFor), details carry it apart.
+	Steps []StepView `json:"steps,omitempty"`
+	// RefreshedAt: last reconcile from the target (poll-model lanes only).
 	RefreshedAt *int64 `json:"refreshed_at,omitempty"`
-	// FinishedAt: when it last reached a terminal status (unix s; absent
-	// while live).
+	// FinishedAt: when it last reached a terminal status (absent while live).
 	FinishedAt *int64 `json:"finished_at,omitempty"`
-	// LastSubmittedAt: the newest submission (unix s); an --into append
-	// moves it past created_at.
-	LastSubmittedAt int64 `json:"last_submitted_at,omitempty"`
-	// URL is the job's dashboard page. Filled by the CLI from the service's
-	// advertised dashboard URL; omitted when no UI is served.
+	// URL is its dashboard page, filled by the CLI.
 	URL string `json:"url,omitempty"`
 }
 
@@ -92,54 +87,99 @@ type WandbInfo struct {
 	BaseURL string `json:"base_url"`
 }
 
-type JobDetail struct {
-	Capabilities *Capabilities   `json:"capabilities,omitempty"`
-	Job          JobSummary      `json:"job"`
-	Tasks        []TaskView      `json:"tasks"`
-	MetricKeys   []string        `json:"metric_keys"`
-	Wandb        *WandbInfo      `json:"wandb,omitempty"`
-	Config       json.RawMessage `json:"config,omitempty"` // raw JobConfig (re-run as template)
-	// Batches are the job's submissions: seq 1 first, then each --into.
-	Batches []JobBatchView `json:"batches,omitempty"`
-	// Pinned maps a cell to the version the researcher chose; cells not
-	// listed show their latest version, whatever its status.
-	Pinned map[string]string `json:"pinned,omitempty"`
-	// SchedulerParams are the params only the scheduler reads (walltime,
-	// reservation …): they may differ between a cell's versions and are not
-	// part of what the experiment compares.
-	SchedulerParams []string `json:"scheduler_params,omitempty"`
-	// Plan lays out the cells (each its shown version) as the one plan
-	// table: `runq show` prints it, the Cells tab draws it.
-	Plan *job.PlanModel `json:"plan,omitempty"`
-	// DataDir is the job's workspace directory (RQ2-1 §F: the Data tab's
-	// fs/list root). ABSOLUTE path with TARGET semantics — it only means
-	// something on the filesystem of job.target; pair it with that target
-	// when browsing. Derived from the recorded task dirs (submit-time
-	// fact, not re-derived config); archive never moves directories, so
-	// it stays valid for archived jobs. Omitted when no task recorded a
-	// dir (pre-L2C jobs, zero-task jobs) — the Data tab shows its empty
-	// state, never an error.
+// FlowRunDetail is one flow run as its graph page shows it: the steps
+// folded (with counts), every member run, and the edges between runs.
+type FlowRunDetail struct {
+	Capabilities *Capabilities  `json:"capabilities,omitempty"`
+	FlowRun      FlowRunSummary `json:"flow_run"`
+	Steps        []StepView     `json:"steps"`
+	Tasks        []TaskView     `json:"runs"`
+	Edges        []EdgeView     `json:"edges"`
+	// Upstreams are the runs its runs read that are not its members
+	// ({{@tk-…}} refs to earlier runs).
+	Upstreams  []TaskView      `json:"upstreams,omitempty"`
+	MetricKeys []string        `json:"metric_keys,omitempty"`
+	Wandb      *WandbInfo      `json:"wandb,omitempty"`
+	Spec       json.RawMessage `json:"spec,omitempty"` // the flow file as submitted and its expansion
+	// DataDir is the flow run's directory on its target (where its new
+	// runs live). Omitted when no run recorded a directory.
 	DataDir string `json:"data_dir,omitempty"`
+}
+
+// StepView is one step of a flow run, folded: a run step with its runs'
+// counts, or a join (no runs) with the steps it waits on.
+type StepView struct {
+	Name         string         `json:"name"`
+	Kind         string         `json:"kind"` // run | join
+	ExperimentID string         `json:"experiment_id,omitempty"`
+	Table        string         `json:"table,omitempty"`
+	Upstream     []string       `json:"upstream,omitempty"` // step names
+	Runs         []string       `json:"runs,omitempty"`     // member run ids
+	Counts       TaskCountGroup `json:"counts"`
+	// Reused counts the runs an earlier flow run started.
+	Reused int `json:"reused,omitempty"`
+	// Waiting counts its pending runs that wait for an upstream run to
+	// succeed (the rest of Counts.Pending waits for the scheduler only).
+	Waiting int `json:"waiting,omitempty"`
+	// Cells are the numbers (#n) of the cells its runs fill, ascending.
+	Cells []int `json:"cells,omitempty"`
+	// Shards is how many runs share each cell (0 = one run per cell).
+	Shards int `json:"shards,omitempty"`
+	// Jobs is how many scheduler jobs its runs ride in, when several share
+	// one (0 = each run has its own).
+	Jobs int `json:"jobs,omitempty"`
+	// RunningSince is when the longest-running of its live runs started.
+	RunningSince *int64 `json:"running_since,omitempty"`
+}
+
+// EdgeView is one run → upstream edge (kind read: it reads the upstream's
+// directory; wait: it only waits).
+type EdgeView struct {
+	Run      string `json:"run"`
+	Upstream string `json:"upstream"`
+	Kind     string `json:"kind"`
+}
+
+// FlowRunRef names a flow run: its id, its flow and its number in the flow.
+type FlowRunRef struct {
+	ID   string `json:"id"`
+	Flow string `json:"flow"`
+	Seq  int    `json:"seq"`
 }
 
 type TaskView struct {
 	Target       string        `json:"target"`
 	Capabilities *Capabilities `json:"capabilities,omitempty"`
 	RefreshedAt  *int64        `json:"refreshed_at,omitempty"`
-	Stale        bool          `json:"stale"` // see JobSummary
+	Stale        bool          `json:"stale"` // see FlowRunSummary
 
-	ID       string `json:"id"`
-	RunName  string `json:"run_name,omitempty"`
-	JobID    string `json:"job_id,omitempty"`
-	BatchSeq int    `json:"batch_seq,omitempty"`
-	// Version numbers the task within its cell (run name): 1 = the cell's
-	// first. SupersededBy is set on every version but the cell's selected
-	// one and names it: such a version is history and no longer counts.
+	ID string `json:"id"`
+	// FlowRunID is the flow run it was born in; Step the step that made it.
+	FlowRunID string `json:"flow_run_id,omitempty"`
+	Step      string `json:"step,omitempty"`
+	// ExperimentID (named Table) and Cell (shown as #n) place it in a
+	// table; Version is the cell's vN (shards share it). Empty out of every
+	// table.
+	ExperimentID string `json:"experiment_id,omitempty"`
+	Table        string `json:"table,omitempty"`
+	Cell         int    `json:"cell,omitempty"`
+	CellID       string `json:"cell_id,omitempty"`
 	Version      int    `json:"version,omitempty"`
-	SupersededBy string `json:"superseded_by,omitempty"`
-	// Changes: what this version changed against its cell's previous one
-	// (job detail only).
-	Changes []VersionChange `json:"changes,omitempty"`
+	ShardIndex   int    `json:"shard_index,omitempty"`
+	ShardCount   int    `json:"shard_count,omitempty"`
+	// SchedJob groups the runs packed into one scheduler job (0 = its own).
+	SchedJob int64 `json:"sched_job,omitempty"`
+	// Role in the flow run being shown: new or reused (flow run detail only).
+	Role string `json:"role,omitempty"`
+	// SharedWith are the other flow runs that need this live run: cancelling
+	// the flow run being shown leaves it going unless asked otherwise (flow
+	// run detail only).
+	SharedWith []FlowRunRef `json:"shared_with,omitempty"`
+	// Waiting: pending, and an upstream run has not succeeded yet (flow run
+	// detail only).
+	Waiting bool `json:"waiting,omitempty"`
+	// Inputs: what it read and waited on (run detail only).
+	Inputs []InputView `json:"inputs,omitempty"`
 	// ParamUse says where each param went in this version's submission
 	// (task detail only): "script" (its command, {{args}} or ctx.params),
 	// "infra" (its command, but declared to change only how it runs),
@@ -173,6 +213,8 @@ type TaskView struct {
 	// Capabilities.StateModel == "poll" before rendering.
 	ExternalID   string `json:"external_id,omitempty"`
 	StatusSource string `json:"status_source,omitempty"`
+	// SchedName is its scheduler job name: what qstat / squeue print.
+	SchedName string `json:"sched_name,omitempty"`
 	// RQ-74: verbatim failure evidence for pre-run failures (submit
 	// rejection stderr + exit code + rendered command; local spawn errors).
 	// Present on both lanes; empty once a task reached the run phase.
@@ -184,7 +226,7 @@ type TaskView struct {
 	// LogPath is the filesystem path to the task's log file. Omitted from
 	// JSON list responses; populated by GetTask for log-streaming endpoints.
 	LogPath string `json:"log_path,omitempty"`
-	// URL is the task's dashboard page. Filled by the CLI (see JobSummary.URL).
+	// URL is the task's dashboard page. Filled by the CLI (see FlowRunSummary.URL).
 	URL string `json:"url,omitempty"`
 	// RQ2-1 §G: execution facts for the task page's Execution KV —
 	// detail-only (populated by GetTask, never in list responses; row-level
@@ -199,24 +241,13 @@ type TaskView struct {
 	WandbDir      string `json:"wandb_dir,omitempty"`
 }
 
-// JobBatchView is one submission into a job.
-type JobBatchView struct {
-	Seq         int    `json:"seq"`
-	SubmittedAt int64  `json:"submitted_at"`
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
-	Command     string `json:"command"`
-	Target      string `json:"target"`
-	TaskCount   int    `json:"task_count"`
-	DraftID     string `json:"draft_id,omitempty"`
-	// CommandChanged: this submission ran another command than the one
-	// before it (compared as shell words; false when either is unknown).
-	CommandChanged bool `json:"command_changed,omitempty"`
-	// Note is the submission's reason (job.yaml note:); Overrides its
-	// resource overrides — with Command and Target, what a version of a
-	// cell changed against the cell's previous one.
-	Note      string         `json:"note,omitempty"`
-	Overrides *job.Overrides `json:"overrides,omitempty"`
+// InputView is one thing a run read or waited on, fixed at submit.
+type InputView struct {
+	Kind     string `json:"kind"` // read | wait | path
+	Upstream string `json:"upstream,omitempty"`
+	TaskDir  string `json:"task_dir,omitempty"` // the upstream's directory
+	Path     string `json:"path,omitempty"`
+	Source   string `json:"source"` // ref | detected
 }
 
 type MetricPoint struct {
@@ -499,6 +530,9 @@ type ResultSchema struct {
 	// map carries no order.
 	XAxes   []string `json:"x_axes"`
 	Metrics []string `json:"metrics"`
+	// Units is the unit a metric's estimates declare ("pct"); a metric
+	// whose records disagree has none.
+	Units map[string]string `json:"units,omitempty"`
 }
 
 // ResultRange is one contiguous [Offset, Offset+Count) slice of the record
@@ -685,4 +719,104 @@ type FSEntry struct {
 	Path  string `json:"path"`
 	IsDir bool   `json:"is_dir"`
 	Size  int64  `json:"size"`
+}
+
+// ExperimentView is a table (ex-…): the static ablation table — one row per
+// cell with its params — and the flow runs that wrote into it (the data
+// source selector).
+type ExperimentView struct {
+	ID          string   `json:"id"`
+	Project     string   `json:"project"`
+	Flow        string   `json:"flow"`
+	Section     string   `json:"section"`
+	Name        string   `json:"name"`
+	Description string   `json:"description,omitempty"`
+	Tags        []string `json:"tags,omitempty"`
+	Archived    bool     `json:"archived"`
+	// BaselineCell is the cell rows are described against ("#n").
+	BaselineCell string `json:"baseline_cell,omitempty"`
+	// SelectedFlowRun is the flow run the table shows ("" = each cell's
+	// latest version).
+	SelectedFlowRun string `json:"selected_flow_run,omitempty"`
+	// CellCount is how many cells it has (lists carry no cells).
+	CellCount int        `json:"cell_count"`
+	Cells     []CellView `json:"cells"`
+	// FlowRuns wrote into this table, newest first: number and date are
+	// what the selector shows.
+	FlowRuns []FlowRunSummary `json:"flow_runs"`
+}
+
+// CellView is one cell: its number, its params, and the version the table
+// shows (the shown runs, one per shard) plus every version.
+type CellView struct {
+	ID       string         `json:"id"`
+	Ordinal  int            `json:"ordinal"` // shown as #n
+	Params   map[string]any `json:"params"`
+	Shown    []string       `json:"shown,omitempty"` // run ids
+	Versions []VersionView  `json:"versions,omitempty"`
+}
+
+// VersionView is one execution of a cell (vN): its runs, its status, and
+// the command template it ran (versions whose template differs from the
+// one before are marked).
+type VersionView struct {
+	Version        int      `json:"version"`
+	FlowRunID      string   `json:"flow_run_id"`
+	Runs           []string `json:"runs"`
+	Status         string   `json:"status"`
+	Template       string   `json:"template"`
+	CommandChanged bool     `json:"command_changed,omitempty"`
+}
+
+// SearchResult is what GET /search found: runs by run id, scheduler job id
+// or scheduler job name (what qstat prints); flow runs and tables by name
+// or id; tables also by a param of their cells.
+type SearchResult struct {
+	Runs     []RunHit     `json:"runs"`
+	FlowRuns []FlowRunHit `json:"flow_runs"`
+	Tables   []TableHit   `json:"tables"`
+}
+
+// RunHit is one run found.
+type RunHit struct {
+	ID           string `json:"id"`
+	FlowRunID    string `json:"flow_run_id"`
+	Project      string `json:"project"`
+	Section      string `json:"section"`
+	Flow         string `json:"flow"`
+	Step         string `json:"step,omitempty"`
+	ExperimentID string `json:"experiment_id,omitempty"`
+	Table        string `json:"table,omitempty"`
+	Cell         int    `json:"cell,omitempty"`
+	Status       string `json:"status"`
+	Target       string `json:"target"`
+	ExternalID   string `json:"external_id,omitempty"`
+	SchedName    string `json:"sched_name,omitempty"`
+	CreatedAt    int64  `json:"created_at"`
+}
+
+// FlowRunHit is one flow run found (a flow found by name gives its latest).
+type FlowRunHit struct {
+	ID        string `json:"id"`
+	Project   string `json:"project"`
+	Section   string `json:"section"`
+	Flow      string `json:"flow"`
+	Seq       int    `json:"seq"`
+	Status    string `json:"status"`
+	Archived  bool   `json:"archived,omitempty"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+// TableHit is one table found.
+type TableHit struct {
+	ID      string `json:"id"`
+	Project string `json:"project"`
+	Section string `json:"section"`
+	Flow    string `json:"flow"`
+	Name    string `json:"name"`
+	// Archived tables are found after the others.
+	Archived bool `json:"archived,omitempty"`
+	// Cells (#n) and Match ("kl=0.05") say which cells' params matched.
+	Cells []int  `json:"cells,omitempty"`
+	Match string `json:"match,omitempty"`
 }

@@ -157,6 +157,16 @@ func (r *Registry) Resolve(ctx context.Context, ref string) (string, error) {
 	if len(known) == 0 {
 		return "", fmt.Errorf("project %q not found (no projects registered; run: runq project project.yaml)", ref)
 	}
+	if len(known) > 5 {
+		var names []string
+		for _, e := range all {
+			names = append(names, e.name)
+		}
+		if like := utils.Closest(ref, names, 5); len(like) > 0 {
+			return "", fmt.Errorf("project %q not found; close to it: %s", ref, strings.Join(like, ", "))
+		}
+		return "", fmt.Errorf("project %q not found among %d (runq project ls)", ref, len(known))
+	}
 	return "", fmt.Errorf("project %q not found; known: %s", ref, strings.Join(known, ", "))
 }
 
@@ -290,8 +300,9 @@ func (r *Registry) Rename(ctx context.Context, ref, newName string) error {
 
 	for _, q := range []struct{ sql, what string }{
 		{`UPDATE projects SET name = ?, config_json = ?, updated_at = CURRENT_TIMESTAMP WHERE name = ?`, "projects"},
-		{`UPDATE jobs SET project_name = ? WHERE project_name = ?`, "jobs"},
-		{`UPDATE tasks SET project_name = ? WHERE project_name = ?`, "tasks"},
+		{`UPDATE flow_runs SET project_name = ? WHERE project_name = ?`, "flow_runs"},
+		{`UPDATE runs SET project_name = ? WHERE project_name = ?`, "runs"},
+		{`UPDATE experiments SET project_name = ? WHERE project_name = ?`, "experiments"},
 		{`UPDATE views SET project_name = ? WHERE project_name = ?`, "views"},
 		{`UPDATE view_source_cache SET project_name = ? WHERE project_name = ?`, "view_source_cache"},
 	} {
@@ -310,7 +321,7 @@ func (r *Registry) Rename(ctx context.Context, ref, newName string) error {
 	return nil
 }
 
-var idShapedName = regexp.MustCompile(`^pj[0-9a-f]{8}$`)
+var idShapedName = regexp.MustCompile(`^pj-?[0-9a-f]{8}$`)
 
 // ValidateName rejects project names that cannot be a label: empty, path
 // separators, or shaped like a project id (which would shadow id lookup).
@@ -358,13 +369,13 @@ func (r *Registry) Archive(ctx context.Context, ref string) error {
 	// (paused counts: it is resumable, hence forgettable).
 	var active int
 	err = r.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM jobs WHERE project_name = ? AND status IN `+store.ActiveStatusesSQL(),
+		`SELECT COUNT(*) FROM flow_runs WHERE project_name = ? AND status IN `+store.ActiveStatusesSQL(),
 		name).Scan(&active)
 	if err != nil {
 		return err
 	}
 	if active > 0 {
-		return fmt.Errorf("project %q has %d active job(s) — kill them (or let them finish) before archiving", name, active)
+		return fmt.Errorf("project %q has %d active flow run(s) — kill them (or let them finish) before archiving", name, active)
 	}
 	res, err := r.db.ExecContext(ctx, `UPDATE projects SET archived_at = ? WHERE name = ?`, time.Now().Unix(), name)
 	if err != nil {

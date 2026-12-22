@@ -13,23 +13,7 @@ import (
 // always reuse the same IDs.
 func seedJobAndTask(t *testing.T, s *Store, taskID, jobID string) {
 	t.Helper()
-	ctx := context.Background()
-	if _, err := s.DB().Exec(`INSERT INTO projects (name, config_json) VALUES ('proj', '{}')`); err != nil {
-		t.Fatalf("insert project: %v", err)
-	}
-	if err := s.InsertJob(ctx, &JobRow{
-		ID: jobID, ProjectName: "proj", ConfigJSON: "{}",
-		Status: "pending", TotalTasks: 1, CreatedAt: time.Now(),
-	}); err != nil {
-		t.Fatalf("insert job: %v", err)
-	}
-	if err := s.InsertTask(ctx, &TaskRow{
-		ID: taskID, JobID: jobID, ProjectName: "proj",
-		Command: "echo hi", ParamsJSON: "{}", GPUsNeeded: 1,
-		Status: "pending", EnqueuedAt: time.Now(),
-	}); err != nil {
-		t.Fatalf("insert task: %v", err)
-	}
+	seedTable(t, s, jobID, Run{ID: taskID, Command: "echo hi", ParamsJSON: "{}", GPUsNeeded: 1, Status: "pending"})
 }
 
 // ── tests ─────────────────────────────────────────────────────────────────
@@ -44,14 +28,14 @@ func TestMergeMetricSummaries(t *testing.T) {
 
 	// First delta pass.
 	if err := s.MergeMetricSummaries(context.Background(), []MetricSummaryRow{
-		{TaskID: "t1", JobID: "j1", Key: "loss", Min: 0.4, Max: 0.9, Last: 0.5, LastTS: 100, Count: 10},
-		{TaskID: "t1", JobID: "j1", Key: "lr", Min: 1e-4, Max: 1e-4, Last: 1e-4, LastTS: 100, Count: 10},
+		{RunID: "t1", ExperimentID: "j1", Key: "loss", Min: 0.4, Max: 0.9, Last: 0.5, LastTS: 100, Count: 10},
+		{RunID: "t1", ExperimentID: "j1", Key: "lr", Min: 1e-4, Max: 1e-4, Last: 1e-4, LastTS: 100, Count: 10},
 	}); err != nil {
 		t.Fatalf("merge 1: %v", err)
 	}
 	// Second delta: lower min, later last — must compose losslessly.
 	if err := s.MergeMetricSummaries(context.Background(), []MetricSummaryRow{
-		{TaskID: "t1", JobID: "j1", Key: "loss", Min: 0.2, Max: 0.3, Last: 0.2, LastTS: 200, Count: 5},
+		{RunID: "t1", ExperimentID: "j1", Key: "loss", Min: 0.2, Max: 0.3, Last: 0.2, LastTS: 200, Count: 5},
 	}); err != nil {
 		t.Fatalf("merge 2: %v", err)
 	}
@@ -67,7 +51,7 @@ func TestMergeMetricSummaries(t *testing.T) {
 
 	// Out-of-order delta (older last_ts) must NOT clobber last.
 	if err := s.MergeMetricSummaries(context.Background(), []MetricSummaryRow{
-		{TaskID: "t1", JobID: "j1", Key: "loss", Min: 0.25, Max: 0.25, Last: 0.25, LastTS: 150, Count: 1},
+		{RunID: "t1", ExperimentID: "j1", Key: "loss", Min: 0.25, Max: 0.25, Last: 0.25, LastTS: 150, Count: 1},
 	}); err != nil {
 		t.Fatalf("merge 3: %v", err)
 	}
@@ -91,8 +75,8 @@ func TestMetricKeysDiscovery(t *testing.T) {
 	seedJobAndTask(t, s, "t1", "j1")
 
 	if err := s.MergeMetricSummaries(context.Background(), []MetricSummaryRow{
-		{TaskID: "t1", JobID: "j1", Key: "loss", Min: 1, Max: 1, Last: 1, LastTS: 1, Count: 1},
-		{TaskID: "t1", JobID: "j1", Key: "acc", Min: 1, Max: 1, Last: 1, LastTS: 1, Count: 1},
+		{RunID: "t1", ExperimentID: "j1", Key: "loss", Min: 1, Max: 1, Last: 1, LastTS: 1, Count: 1},
+		{RunID: "t1", ExperimentID: "j1", Key: "acc", Min: 1, Max: 1, Last: 1, LastTS: 1, Count: 1},
 	}); err != nil {
 		t.Fatalf("merge: %v", err)
 	}
@@ -136,11 +120,11 @@ func TestTerminalTaskPreservesFrozenIngest(t *testing.T) {
 	seedJobAndTask(t, s, "t1", "j1")
 	ctx := context.Background()
 
-	if err := s.UpdateTaskStatus(ctx, "t1", "failed", map[string]any{"status_source": "wrapper"}); err != nil {
+	if err := s.UpdateRunStatus(ctx, "t1", "failed", map[string]any{"status_source": "wrapper"}); err != nil {
 		t.Fatalf("mark task terminal: %v", err)
 	}
 	if err := s.MergeMetricSummaries(ctx, []MetricSummaryRow{{
-		TaskID: "t1", JobID: "j1", Key: "loss", Min: 1, Max: 1,
+		RunID: "t1", ExperimentID: "j1", Key: "loss", Min: 1, Max: 1,
 		Last: 1, LastTS: 10, Count: 1,
 	}}); err != nil {
 		t.Fatalf("seed summary: %v", err)
@@ -149,7 +133,7 @@ func TestTerminalTaskPreservesFrozenIngest(t *testing.T) {
 		t.Fatalf("seed metric mark: %v", err)
 	}
 	if err := s.ApplyResultsIngestDelta(ctx, "t1", false, []ResultRecordRow{{
-		TaskID: "t1", JobID: "j1", TS: 10, AxesJSON: `{}`, MetricsJSON: `{"score":1}`,
+		RunID: "t1", ExperimentID: "j1", TS: 10, AxesJSON: `{}`, MetricsJSON: `{"score":1}`,
 	}}, 3, FileIngestMark{Size: 80, Offset: 80, Final: true}); err != nil {
 		t.Fatalf("seed results: %v", err)
 	}
@@ -183,7 +167,7 @@ func TestMetricsCascadeDelete(t *testing.T) {
 	seedJobAndTask(t, s, "t1", "j1")
 
 	if err := s.MergeMetricSummaries(context.Background(), []MetricSummaryRow{
-		{TaskID: "t1", JobID: "j1", Key: "loss", Min: 1, Max: 1, Last: 1, LastTS: 1, Count: 1},
+		{RunID: "t1", ExperimentID: "j1", Key: "loss", Min: 1, Max: 1, Last: 1, LastTS: 1, Count: 1},
 	}); err != nil {
 		t.Fatalf("merge summary: %v", err)
 	}
@@ -191,7 +175,7 @@ func TestMetricsCascadeDelete(t *testing.T) {
 		t.Fatalf("set mark: %v", err)
 	}
 
-	if err := s.DeleteTask(context.Background(), "t1"); err != nil {
+	if err := s.DeleteRun(context.Background(), "t1"); err != nil {
 		t.Fatalf("DeleteTask: %v", err)
 	}
 
@@ -207,7 +191,7 @@ func TestTaskDirColumnExists(t *testing.T) {
 	s, _ := Open(":memory:")
 	defer s.Close()
 
-	rows, err := s.DB().Query(`PRAGMA table_info(tasks)`)
+	rows, err := s.DB().Query(`PRAGMA table_info(runs)`)
 	if err != nil {
 		t.Fatalf("pragma: %v", err)
 	}
@@ -228,7 +212,7 @@ func TestTaskDirColumnExists(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Error("tasks.task_dir column missing")
+		t.Error("runs.task_dir column missing")
 	}
 }
 
@@ -236,19 +220,13 @@ func TestTaskDirRoundTrip(t *testing.T) {
 	s, _ := Open(":memory:")
 	defer s.Close()
 
-	if _, err := s.DB().Exec(`INSERT INTO projects (name, config_json) VALUES ('p', '{}')`); err != nil {
+	if _, err := s.DB().Exec(`INSERT INTO projects (name, id, config_json) VALUES ('p', 'pj-p', '{}')`); err != nil {
 		t.Fatalf("insert project: %v", err)
 	}
 	ctx := context.Background()
-	if err := s.InsertJob(ctx, &JobRow{
-		ID: "j1", ProjectName: "p", ConfigJSON: "{}",
-		Status: "pending", TotalTasks: 1, CreatedAt: time.Now(),
-	}); err != nil {
-		t.Fatalf("insert job: %v", err)
-	}
 	want := "/work/.runq/abc"
-	if err := s.InsertTask(ctx, &TaskRow{
-		ID: "t1", JobID: "j1", ProjectName: "p",
+	if err := s.InsertRun(ctx, &Run{
+		ID: "t1", FlowRunID: "j1", ProjectName: "p",
 		Command: "echo hi", ParamsJSON: "{}", GPUsNeeded: 1,
 		Status: "pending", EnqueuedAt: time.Now(),
 		TaskDir: want,
@@ -256,7 +234,7 @@ func TestTaskDirRoundTrip(t *testing.T) {
 		t.Fatalf("insert task: %v", err)
 	}
 
-	got, err := s.GetTask(ctx, "t1")
+	got, err := s.GetRun(ctx, "t1")
 	if err != nil {
 		t.Fatalf("GetTask: %v", err)
 	}

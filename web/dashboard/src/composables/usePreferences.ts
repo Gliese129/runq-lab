@@ -15,28 +15,6 @@ function save(key: string, value: unknown) {
   localStorage.setItem(PREFIX + key, JSON.stringify(value))
 }
 
-// --- Metrics shown beside the cells, per job (a list; older entries hold
-// one key as a plain string) ---
-
-const preferredMetrics = ref<Record<string, string | string[]>>(load('preferred-metrics', {}))
-
-watch(preferredMetrics, (v) => save('preferred-metrics', v), { deep: true })
-
-function getPreferredMetrics(jobId: string): string[] {
-  const v = preferredMetrics.value[jobId]
-  return Array.isArray(v) ? v : v ? [v] : []
-}
-
-function setPreferredMetrics(jobId: string, keys: string[]) {
-  if (keys.length) preferredMetrics.value[jobId] = keys
-  else delete preferredMetrics.value[jobId]
-  // Keep map small — only last 50 jobs
-  const entries = Object.entries(preferredMetrics.value)
-  if (entries.length > 50) {
-    preferredMetrics.value = Object.fromEntries(entries.slice(-50))
-  }
-}
-
 // --- Task status filter preference ---
 
 const lastStatusFilter = ref(load('status-filter', ''))
@@ -73,35 +51,90 @@ function getJobVisibleCols(jobId: string): string[] | null {
   return jobVisibleCols.value[jobId] || null
 }
 
-// --- Results table: row label template per PROJECT (the same sweep axes
-// recur across a project's jobs, so the template follows the project) ---
+// --- Results tables: the header stays in view ---
 
-const resultLabelTemplates = ref<Record<string, string>>(load('result-labels', {}))
+const stickyHead = ref(load('sticky-head', true))
 
-watch(resultLabelTemplates, (v) => save('result-labels', v), { deep: true })
+watch(stickyHead, (v) => save('sticky-head', v))
 
-function setResultLabelTemplate(project: string, tpl: string) {
-  resultLabelTemplates.value[project] = tpl
-  const entries = Object.entries(resultLabelTemplates.value)
-  if (entries.length > 50) {
-    resultLabelTemplates.value = Object.fromEntries(entries.slice(-50))
-  }
+// --- View tables: what is shown on the values (the screen only) ---
+
+const showError = ref(load('table-error', true))
+watch(showError, (v) => save('table-error', v))
+
+const showBest = ref(load('table-best', true))
+watch(showBest, (v) => save('table-best', v))
+
+const showHeat = ref(load('table-heat', false))
+watch(showHeat, (v) => save('table-heat', v))
+
+// --- Charts: one column wide or two, per chart ---
+
+const chartWide = ref<Record<string, boolean>>(load('chart-wide', {}))
+watch(chartWide, (v) => save('chart-wide', v))
+
+function setChartWide(id: string, wide: boolean) {
+  const { [id]: _, ...rest } = chartWide.value
+  chartWide.value = Object.fromEntries([...Object.entries(rest), [id, wide] as const].slice(-200))
+}
+/** undefined = never chosen */
+const getChartWide = (id: string): boolean | undefined => chartWide.value[id]
+
+// --- Run curves: the metrics drawn, per PROJECT (its runs log the same
+// names), and whether each gets its own chart ---
+
+const curvePicks = ref<Record<string, string[]>>(load('curve-picks', {}))
+
+watch(curvePicks, (v) => save('curve-picks', v))
+
+function setCurvePicks(project: string, names: string[]) {
+  const { [project]: _, ...rest } = curvePicks.value
+  curvePicks.value = Object.fromEntries([...Object.entries(rest), [project, names]].slice(-50))
 }
 
-function getResultLabelTemplate(project: string): string {
-  return resultLabelTemplates.value[project] || ''
+/** null = never chosen here; [] = chosen to draw nothing. */
+function getCurvePicks(project: string): string[] | null {
+  return curvePicks.value[project] ?? null
+}
+
+const curvesApart = ref(load('curves-apart', false))
+
+watch(curvesApart, (v) => save('curves-apart', v))
+
+// --- Results tables: grouping order and column widths, per table ---
+
+export interface TableLayout { order?: string[]; widths?: Record<string, number> }
+
+const tableLayouts = ref<Record<string, TableLayout>>(load('table-layouts', {}))
+
+watch(tableLayouts, (v) => save('table-layouts', v))
+
+const NO_LAYOUT: TableLayout = {}
+const getTableLayout = (id: string): TableLayout => tableLayouts.value[id] ?? NO_LAYOUT
+
+function setTableLayout(id: string, layout: TableLayout) {
+  const { [id]: _, ...rest } = tableLayouts.value
+  const kept = layout.order || layout.widths ? [[id, layout] as const] : []
+  tableLayouts.value = Object.fromEntries([...Object.entries(rest), ...kept].slice(-100))
 }
 
 export function usePreferences() {
   return {
-    getPreferredMetrics,
-    setPreferredMetrics,
     lastStatusFilter,
     compareSortDesc,
     showHiddenFiles,
     setJobVisibleCols,
     getJobVisibleCols,
-    setResultLabelTemplate,
-    getResultLabelTemplate,
+    stickyHead,
+    setCurvePicks,
+    getCurvePicks,
+    curvesApart,
+    showError,
+    showBest,
+    showHeat,
+    setChartWide,
+    getChartWide,
+    getTableLayout,
+    setTableLayout,
   }
 }

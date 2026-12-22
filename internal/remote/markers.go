@@ -56,7 +56,7 @@ func (b *Backend) ScanDoneMarkers(ctx context.Context) error {
 			continue
 		}
 		id := e.Name()
-		tk, gerr := b.Store.GetTask(ctx, id)
+		tk, gerr := b.Store.GetRun(ctx, id)
 		if gerr != nil {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("look up completion marker owner %s: %w", id, gerr)
@@ -133,6 +133,7 @@ func (b *Backend) ScanDoneMarkers(ctx context.Context) error {
 		} else {
 			fields["finished_at"] = nowUnix()
 		}
+		wrapperFailureDetail(fields, d, sf)
 		if perr := b.persistDecision(ctx, *tk, d, fields); perr != nil {
 			if firstErr == nil {
 				firstErr = perr
@@ -140,7 +141,7 @@ func (b *Backend) ScanDoneMarkers(ctx context.Context) error {
 			continue
 		}
 		cleanup = append(cleanup, path.Join(dir, id))
-		jobs[tk.JobID] = struct{}{}
+		jobs[tk.FlowRunID] = struct{}{}
 	}
 
 	// Job aggregates: FinishTask already refreshes when a Finisher is wired,
@@ -166,12 +167,59 @@ func (b *Backend) ScanDoneMarkers(ctx context.Context) error {
 	return firstErr
 }
 
+// ScanStarted notices queued runs that began: a run's log appears next to its
+// directory when the scheduler starts it. One ReadDir per directory with
+// queued runs; only a flow run where a log appeared has its status files read.
+// The scheduler is never asked.
+func (b *Backend) ScanStarted(ctx context.Context) error {
+	rows, err := b.Store.ListRuns(ctx, store.RunFilter{Status: "pending", Target: b.Cfg.Name, Scope: b.Scope})
+	if err != nil {
+		return err
+	}
+	queued := map[string][]store.Run{} // log directory → its queued runs
+	for _, r := range rows {
+		if r.LogPath != "" && r.ExternalID != "" {
+			dir := path.Dir(r.LogPath)
+			queued[dir] = append(queued[dir], r)
+		}
+	}
+	began := map[string]bool{} // flow run id
+	var errs []error
+	for dir, runs := range queued {
+		entries, err := rfs.WithContext(b.FS, ctx).ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("look for started runs: %w", err))
+			continue
+		}
+		there := make(map[string]bool, len(entries))
+		for _, e := range entries {
+			there[e.Name()] = true
+		}
+		for _, r := range runs {
+			if there[path.Base(r.LogPath)] {
+				began[r.FlowRunID] = true
+			}
+		}
+	}
+	b.passMu.Lock()
+	defer b.passMu.Unlock()
+	for id := range began {
+		if err := b.reconcile(ctx, id, false); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // HasInFlight reports whether this lane owns work that may already exist
 // outside runq-lab. Generation scope is load-bearing here: an empty active
 // lane must not stay awake merely because a retiring lane owns the target's
 // remaining work, and vice versa.
 func (b *Backend) HasInFlight(ctx context.Context) (bool, error) {
-	tasks, err := b.Store.ListTasks(ctx, store.TaskFilter{Target: b.Cfg.Name, Scope: b.Scope})
+	tasks, err := b.Store.ListRuns(ctx, store.RunFilter{Target: b.Cfg.Name, Scope: b.Scope})
 	if err != nil {
 		return false, err
 	}

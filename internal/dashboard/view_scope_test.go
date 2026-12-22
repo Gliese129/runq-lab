@@ -72,25 +72,32 @@ func scopeFixture(t *testing.T) (*Server, *scopeHistorian, *store.Store) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	if _, err := st.DB().Exec(`INSERT INTO projects(name,config_json) VALUES('p','{}')`); err != nil {
+	if _, err := st.DB().Exec(`INSERT INTO projects (name, id, config_json) VALUES ('p', 'pj-p', '{}')`); err != nil {
 		t.Fatal(err)
 	}
 	insert := func(id, job, cell, params string) {
-		if err := st.InsertTask(ctx, &store.TaskRow{ID: id, JobID: job, ProjectName: "p", RunName: cell, Command: "x", ParamsJSON: params, Status: "success", EnqueuedAt: time.Now()}); err != nil {
+		if err := st.InsertRun(ctx, &store.Run{ID: id, FlowRunID: job, ProjectName: "p", Command: "x", ParamsJSON: params, Status: "success", EnqueuedAt: time.Now()}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for _, id := range []string{"exa", "exb"} {
-		if err := st.InsertJob(ctx, &store.JobRow{ID: id, ProjectName: "p", ConfigJSON: "{}", Status: "done", CreatedAt: time.Now()}); err != nil {
+		if err := st.ImportFlowRun(ctx, store.FlowRun{ID: id, ProjectName: "p", Flow: "flow-" + id, Status: "done", CreatedAt: time.Now()}, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
 	insert("tkold", "exa", "exa", `{"lr":0.1}`)
 	insert("tkexa", "exa", "exa", `{"lr":0.1}`)
 	insert("tkexb", "exb", "exb", `{"lr":0.2}`)
+	// exa and exb are tables (each of its own flow); tkold is v1 and tkexa
+	// v2 of exa's one cell, so the table shows tkexa.
 	for _, q := range []string{
-		`UPDATE tasks SET superseded_by='tkexa' WHERE id='tkold'`,
-		`INSERT INTO file_ingest(task_id,file) VALUES('tkexa','results.judge')`,
+		`INSERT INTO experiments (id, flow_id, project_name, name, created_at) SELECT 'exa', flow_id, 'p', 'exa', 1 FROM flow_runs WHERE id = 'exa'`,
+		`INSERT INTO experiments (id, flow_id, project_name, name, created_at) SELECT 'exb', flow_id, 'p', 'exb', 2 FROM flow_runs WHERE id = 'exb'`,
+		`INSERT INTO cells (id, experiment_id, ordinal, params_json, params_key, last_version) VALUES ('ce-a', 'exa', 1, '{"lr":0.1}', 'a', 2), ('ce-b', 'exb', 1, '{"lr":0.2}', 'b', 1)`,
+		`UPDATE runs SET cell_id = 'ce-a', experiment_id = 'exa', version = 1 WHERE id = 'tkold'`,
+		`UPDATE runs SET cell_id = 'ce-a', experiment_id = 'exa', version = 2 WHERE id = 'tkexa'`,
+		`UPDATE runs SET cell_id = 'ce-b', experiment_id = 'exb', version = 1 WHERE id = 'tkexb'`,
+		`INSERT INTO file_ingest(run_id,file) VALUES('tkexa','results.judge')`,
 	} {
 		if _, err := st.DB().Exec(q); err != nil {
 			t.Fatal(err)
@@ -164,10 +171,6 @@ func TestViewCurvesFollowFilter(t *testing.T) {
 
 func TestViewCurvesFollowCellFilterAndJobOverride(t *testing.T) {
 	s, _, st := scopeFixture(t)
-	saveScopeView(t, st, curvesSpec(map[string][]any{"cell": {"exb"}}))
-	if got := curveTasks(t, serveView(t, s, "/api/v1/projects/p/views/v/charts/0/series")); !same(got, []string{"tkexb"}) {
-		t.Fatalf("curves of filter cell=exb drew %v", got)
-	}
 	saveScopeView(t, st, curvesSpec(nil))
 	if got := curveTasks(t, serveView(t, s, "/api/v1/projects/p/views/v/charts/0/series?job=exa")); !same(got, []string{"tkexa"}) {
 		t.Fatalf("curves of ?job=exa drew %v", got)

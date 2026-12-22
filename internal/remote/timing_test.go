@@ -9,8 +9,63 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
+
+// fastSidecar makes the activity sidecar tick every second and write its pid,
+// so a test can watch it without waiting out the real interval.
+func fastSidecar(t *testing.T, script, pidFile string) string {
+	t.Helper()
+	const tick, started = "while sleep 60", "_RUNQ_ACTIVITY_PID=$!\n"
+	if strings.Count(script, tick) != 1 || strings.Count(script, started) != 1 {
+		t.Fatal("activity sidecar changed shape; update this helper")
+	}
+	script = strings.Replace(script, tick, "while sleep 1", 1)
+	return strings.Replace(script, started, started+"echo $! > '"+pidFile+"'\n", 1)
+}
+
+// A wrapper that dies without its EXIT trap (kill -9, or exec into the
+// command) cannot stop the sidecar, so the sidecar has to notice by itself.
+// While an exec'd command still runs, sampling goes on.
+func TestActivitySidecarEndsWithItsWrapper(t *testing.T) {
+	for _, tc := range []struct {
+		name, command string
+		samples       bool
+	}{
+		{"exec", "exec sleep 3", true},
+		{"SIGKILL", "kill -KILL $$", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			pidFile := filepath.Join(dir, "sidecar.pid")
+			b := &Backend{Cfg: &config.TargetConfig{}}
+			script := b.buildRunScript(submitplan.PlannedTask{TaskID: "t", TaskDir: dir, LogPath: filepath.Join(dir, "task.log"), WorkingDir: dir, Command: tc.command}, submitplan.Plan{FlowRunID: "j"})
+			_ = exec.Command("sh", "-c", fastSidecar(t, script, pidFile)).Run()
+			if _, err := os.Stat(filepath.Join(dir, "activity.tsv")); tc.samples && err != nil {
+				t.Errorf("sidecar stopped sampling while the exec'd command ran: %v", err)
+			}
+			raw, err := os.ReadFile(pidFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+			if err != nil || pid <= 1 {
+				t.Fatalf("bad sidecar pid %q", raw)
+			}
+			for deadline := time.Now().Add(10 * time.Second); syscall.Kill(pid, 0) == nil; time.Sleep(50 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					_ = syscall.Kill(pid, syscall.SIGKILL)
+					t.Fatal("activity sidecar outlived its wrapper")
+				}
+			}
+		})
+	}
+}
 
 func TestWrapperTimeSurvivesShortRunSetupFailureAndTERM(t *testing.T) {
 	for _, tc := range []struct {
@@ -25,7 +80,7 @@ func TestWrapperTimeSurvivesShortRunSetupFailureAndTERM(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			b := &Backend{Cfg: &config.TargetConfig{EnvSetup: tc.setup}}
-			script := b.buildRunScript(submitplan.PlannedTask{TaskID: "t", TaskDir: dir, LogPath: filepath.Join(dir, "task.log"), WorkingDir: dir, Command: tc.command}, submitplan.Plan{JobID: "j"})
+			script := b.buildRunScript(submitplan.PlannedTask{TaskID: "t", TaskDir: dir, LogPath: filepath.Join(dir, "task.log"), WorkingDir: dir, Command: tc.command}, submitplan.Plan{FlowRunID: "j"})
 			_ = exec.Command("sh", "-c", script).Run()
 			raw, err := os.ReadFile(filepath.Join(dir, statusFileName))
 			if err != nil {
@@ -70,7 +125,7 @@ func TestLateTimeRepairsHardTerminalWithoutReopening(t *testing.T) {
 	if err = b.EnsureFresh(context.Background(), jobID, 0); err != nil {
 		t.Fatal(err)
 	}
-	row, _ := st.GetTask(context.Background(), taskID)
+	row, _ := st.GetRun(context.Background(), taskID)
 	if row.Status != "success" || store.CurrentTaskTimes(*row)["execution_started_at"].At != 110 {
 		t.Fatalf("late evidence lost or terminal reopened: %+v", row)
 	}
@@ -78,7 +133,7 @@ func TestLateTimeRepairsHardTerminalWithoutReopening(t *testing.T) {
 	if err = b.EnsureFresh(context.Background(), jobID, 0); err != nil {
 		t.Fatal(err)
 	}
-	row, _ = st.GetTask(context.Background(), taskID)
+	row, _ = st.GetRun(context.Background(), taskID)
 	if row.TimingJSON != before {
 		t.Fatal("repeat read changed receipt time")
 	}

@@ -15,7 +15,6 @@ import (
 
 	"github.com/gliese129/runq-lab/internal/backend"
 	"github.com/gliese129/runq-lab/internal/config"
-	"github.com/gliese129/runq-lab/internal/job"
 	"github.com/gliese129/runq-lab/internal/store"
 )
 
@@ -247,7 +246,7 @@ func TestReconcileLastTargetToUnconfigured(t *testing.T) {
 	if len(d.lastTargets) != 0 {
 		t.Fatalf("observed targets = %+v, want empty", d.lastTargets)
 	}
-	if _, err := d.multiBe.PreviewSubmit(context.Background(), job.JobConfig{}); !errors.Is(err, backend.ErrNoTargetConfigured) {
+	if _, err := d.multiBe.CreateDraft(context.Background(), backend.DraftRequest{Source: "project: p\nname: f\nsteps:\n  s: {command: x}\n"}); !errors.Is(err, backend.ErrNoTargetConfigured) {
 		t.Fatalf("unconfigured DryRun error = %v", err)
 	}
 }
@@ -506,12 +505,12 @@ targets:
 func seedLaneTask(t *testing.T, st *store.Store, id, target, gen, status, extID string) {
 	t.Helper()
 	jobID := "j-" + id
-	_ = st.InsertJob(context.Background(), &store.JobRow{
-		ID: jobID, ProjectName: "p", Status: "pending", TotalTasks: 1,
+	_ = st.ImportFlowRun(context.Background(), store.FlowRun{
+		ID: jobID, ProjectName: "p", Status: "pending", TotalRuns: 1,
 		CreatedAt: time.Now(), Target: target,
-	})
-	if err := st.InsertTask(context.Background(), &store.TaskRow{
-		ID: id, JobID: jobID, ProjectName: "p", Command: "true",
+	}, nil)
+	if err := st.InsertRun(context.Background(), &store.Run{
+		ID: id, FlowRunID: jobID, ProjectName: "p", Command: "true",
 		ParamsJSON: "{}", GPUsNeeded: 1, Status: status,
 		EnqueuedAt: time.Now(), Target: target,
 		TargetGeneration: gen, ExternalID: extID,
@@ -559,11 +558,11 @@ targets:
 
 	// Round 5 (snapshot isolation): NOTHING is restamped or migrated —
 	// both rows stay with the old generation, which keeps running them.
-	row, _ := d.Store.GetTask(context.Background(), "t-pend")
+	row, _ := d.Store.GetRun(context.Background(), "t-pend")
 	if row.TargetGeneration != oldA.gen {
 		t.Fatalf("pending row left its generation: %q", row.TargetGeneration)
 	}
-	row, _ = d.Store.GetTask(context.Background(), "t-run")
+	row, _ = d.Store.GetRun(context.Background(), "t-run")
 	if row.TargetGeneration != oldA.gen {
 		t.Fatalf("in-flight row was restamped: %q", row.TargetGeneration)
 	}
@@ -576,10 +575,10 @@ targets:
 
 	// Both tasks reach terminal under the old lane → the sweep closes it
 	// after TWO consecutive zero readings (round 5 #4 confirmation).
-	if err := d.Store.UpdateTaskStatus(context.Background(), "t-run", "success", nil); err != nil {
+	if err := d.Store.UpdateRunStatus(context.Background(), "t-run", "success", nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Store.UpdateTaskStatus(context.Background(), "t-pend", "success", nil); err != nil {
+	if err := d.Store.UpdateRunStatus(context.Background(), "t-pend", "success", nil); err != nil {
 		t.Fatal(err)
 	}
 	d.SweepRetiringLanes() // first zero: confirmation only
@@ -728,11 +727,11 @@ func TestReconcileRemoveStopsPendingAndRetires(t *testing.T) {
 
 	// Round 5: NOTHING is killed — the removed target's lane keeps its
 	// pending row and runs it under the submission-time snapshot.
-	row, _ := d.Store.GetTask(context.Background(), "t-bpend")
+	row, _ := d.Store.GetRun(context.Background(), "t-bpend")
 	if row.Status != "pending" || row.TargetGeneration != oldB.gen {
 		t.Fatalf("pending row of removed target was touched: %+v", row)
 	}
-	row, _ = d.Store.GetTask(context.Background(), "t-brun")
+	row, _ = d.Store.GetRun(context.Background(), "t-brun")
 	if row.Status != "running" {
 		t.Fatalf("in-flight row of removed target was touched: %q", row.Status)
 	}

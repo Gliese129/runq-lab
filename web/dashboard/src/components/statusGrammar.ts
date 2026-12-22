@@ -5,7 +5,7 @@
 // heatmap). No view may hard-code a status color.
 //
 // Two enums exist BY DESIGN (different abstraction levels):
-//   task: pending | submitting | running | success | failed | killed | unknown
+//   task: (a run) pending | submitting | running | success | failed | killed | unknown
 //         (+ cancelling — a frontend-only transitional state, never persisted;
 //         unknown = outcome-lost submission awaiting reconcile, RQ-74)
 //   job:  pending | running | paused | done | failed | partial | killed
@@ -129,4 +129,9 @@ export function blockStyle(kind: StatusKind, status: string, opts: { old?: boole
     ? { border: `${s.blockOutline}px solid ${s.css}` }
     : { background: s.css }
   return opts.old ? { ...base, opacity: OLD_OPACITY } : base
+}
+
+/** The shape channel as text, for counts and graph nodes: "1 ✓ · 1 ●". */
+export const STATUS_GLYPH: Record<string, string> = {
+  success: '✓', failed: '✕', running: '●', submitting: '●', unknown: '?', killed: '■', cancelling: '■', pending: '○',
 }

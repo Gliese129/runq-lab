@@ -4,7 +4,7 @@
   <div v-if="entries.length" class="stale-strip">
     <div v-for="[target, at] in entries" :key="target" class="line">
       <span aria-hidden="true">◷</span>
-      <span class="text">{{ t('fresh.target_stopped', { target, time: relativeTime(at) }) }}</span>
+      <span class="text">{{ `${target} · ${staleText(t, at, relativeTime)}` }}</span>
       <router-link :to="{ name: 'targets' }">{{ t('fresh.go_targets') }}</router-link>
     </div>
   </div>
@@ -14,6 +14,7 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { relativeTime } from '@/utils/relativeTime'
+import { staleText } from '@/utils/freshness'
 
 const props = defineProps<{ targets: Map<string, number> }>()
 const { t } = useI18n()

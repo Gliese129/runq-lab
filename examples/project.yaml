@@ -1,59 +1,57 @@
 # runq project configuration — one codebase and stable execution defaults
 #
 # Register (and after each edit):  runq project project.yaml
-# After editing:  runq submit job.yaml --project-file project.yaml   (upserts)
 #
-# One project per code base. Experiments differ by job.yaml (which may set
-# its own command / target), never by a new project.
-# Config priority: CLI flag > job.yaml override > this file > built-in default.
+# One project per code base and Python environment. Studies differ by flow
+# file, never by a new project.
+# Priority: a step > the flow file > this file > built-in default.
 
 project_name: resnet50
 target: local
 working_dir: /home/user/projects/resnet50    # must exist at submit time
-command: python test_train.py     # swept values reach the code via ctx.params
-# Optional command placeholders (only if the script wants flags):
-#   {{args}}        → --key=value for every param not otherwise consumed
-#   {{lr}} etc.     → one param's value, anywhere (even inside quoted strings)
-#   {{project}} {{task_id}} → identity of the current project / task
+command: python test_train.py {{args}}       # for steps that set no command:
+#   {{args}}     → --key=value for every param the command does not name
+#   {{lr}} etc.  → one param's value, anywhere (even inside quoted strings)
 # You can mix: python train.py --lr {{lr}} {{args}}
-# Parameters without command placeholders remain in params.json for ctx.params.
+# Every param is in ctx.params as well, named in the command or not.
 
-# Environment variables injected into every task. In HPC mode they are ALSO
+# Environment variables exported into every run. In HPC mode they are ALSO
 # prefixed onto the submit command, so $MY_GROUP-style references in
 # submit_template resolve from here. NEVER put secrets here (not even
-# placeholders) — put them in working_dir/.env, which is sourced at task
-# start and never stored by runq.
+# placeholders) — put them in working_dir/.env, which is sourced at each
+# run's start and never stored by runq.
 environment:
   WANDB_PROJECT: resnet-experiments
 
-# Optional submission constraints: nonempty choices are always enforced.
+# Optional: what each param is. choices are enforced at the draft.
 # scope: external = only the scheduler reads it (kept out of {{args}});
-# scope: infra = reaches the code but only changes how a cell runs.
-# Defaults belong in code.
+# scope: infra    = reaches the code but only changes how a cell runs.
+# Neither makes another cell. Default values belong in code.
 params:
   - { name: lr, type: float}
   - { name: batch_size, type: int}
   - { name: optimizer, type: str, choices: [adam, sgd] }
+  - { name: num_workers, type: int, scope: infra }
   - { name: h_rt, type: str, scope: external }
 
-# Defaults (overridable per-job in job.yaml → overrides).
+# Defaults (a flow or a step sets its own with gpus: and timeout:).
 # gpus_per_task is THE way to ask for GPUs; never hardcode GPU indices
 # (local runqd sets CUDA_VISIBLE_DEVICES; on HPC the scheduler decides).
 defaults:
   gpus_per_task: 1
 
 # Optional: runs ONCE per submit, before anything is persisted (e.g. model
-# pre-download on an HPC login node). May reference FIXED params only;
-# failure aborts the submit cleanly.
+# pre-download on an HPC login node). May use the flow's shared params;
+# failure aborts the submit.
 # setup_command: hf download {{base_model}}
 
-# Optional: template for the per-task scheduler job name (HPC), exposed to
-# submit_template as {{name}}. Always sanitized (scheduler-safe charset,
-# never digit-first). Default: rq-{{task_id}}.
-# job_name: "{{project}}-{{task_id}}"
+# Optional: the scheduler job name, {{name}} in submit_template. Takes params
+# and {{project}} {{step}} {{run_id}} {{flow_run_id}}; always made safe for
+# the scheduler. Default: rq-{{run_id}}.
+# job_name: "{{step}}-{{run_id}}"
 
 # Optional wandb integration. When present, runq writes
-# <task_dir>/wandb_config.json and the SDK folds it into ctx.wandb_like_cfg:
+# <run dir>/wandb_config.json and the SDK folds it into ctx.wandb_like_cfg:
 #   run = wandb.init(**ctx.wandb_like_cfg); runq.link("wandb", run)
 # Omit the block to disable; SDK metrics still land in metrics.jsonl.
 # wandb:

@@ -114,22 +114,22 @@ func upsertLatest(ctx context.Context, tx *sql.Tx, r ResultRecordRow) error {
 	ak, mk := recordKeys(identityAxes), recordKeys(metrics)
 	aJSON, _ := json.Marshal(ak)
 	mJSON, _ := json.Marshal(mk)
-	if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO record_schema(source_id,job_id,section,axes_json,metrics_json) VALUES(?,?,?,?,?)`, r.TaskID, r.JobID, section, string(aJSON), string(mJSON)); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO record_schema(source_id,experiment_id,section,axes_json,metrics_json) VALUES(?,?,?,?,?)`, r.RunID, r.ExperimentID, section, string(aJSON), string(mJSON)); err != nil {
 		return err
 	}
 	var frozenA, frozenM string
-	if err = tx.QueryRowContext(ctx, `SELECT axes_json,metrics_json FROM record_schema WHERE source_id=? AND section=?`, r.TaskID, section).Scan(&frozenA, &frozenM); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT axes_json,metrics_json FROM record_schema WHERE source_id=? AND section=?`, r.RunID, section).Scan(&frozenA, &frozenM); err != nil {
 		return err
 	}
 	var fa, fm []string
 	_ = json.Unmarshal([]byte(frozenA), &fa)
 	_ = json.Unmarshal([]byte(frozenM), &fm)
 	if !reflect.DeepEqual(fa, ak) || !reflect.DeepEqual(fm, mk) {
-		if err = addSchemaWarning(ctx, tx, r.TaskID, section, "section keys changed; missing keys are null and extra keys ignored"); err != nil {
+		if err = addSchemaWarning(ctx, tx, r.RunID, section, "section keys changed; missing keys are null and extra keys ignored"); err != nil {
 			return err
 		}
 	}
-	if err = checkKinds(ctx, tx, r.TaskID, section, metrics); err != nil {
+	if err = checkKinds(ctx, tx, r.RunID, section, metrics); err != nil {
 		return err
 	}
 	id := map[string]any{}
@@ -163,10 +163,10 @@ func upsertLatest(ctx context.Context, tx *sql.Tx, r ResultRecordRow) error {
 	if index == "" {
 		index = "[]"
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO record_latest(task_id,job_id,section,key_json,step,ts,axes_json,metrics_json,index_json) VALUES(?,?,?,?,?,?,?,?,?)
- ON CONFLICT(task_id,section,key_json) DO UPDATE SET step=excluded.step,ts=excluded.ts,axes_json=excluded.axes_json,metrics_json=excluded.metrics_json,index_json=excluded.index_json
+	_, err = tx.ExecContext(ctx, `INSERT INTO record_latest(run_id,experiment_id,section,key_json,step,ts,axes_json,metrics_json,index_json) VALUES(?,?,?,?,?,?,?,?,?)
+ ON CONFLICT(run_id,section,key_json) DO UPDATE SET step=excluded.step,ts=excluded.ts,axes_json=excluded.axes_json,metrics_json=excluded.metrics_json,index_json=excluded.index_json
  WHERE (excluded.step IS NOT NULL AND record_latest.step IS NOT NULL AND excluded.step>record_latest.step)
- OR ((excluded.step IS NULL OR record_latest.step IS NULL OR excluded.step=record_latest.step) AND excluded.ts>=record_latest.ts)`, r.TaskID, r.JobID, section, string(key), step, r.TS, string(aJSON), string(mJSON), index)
+ OR ((excluded.step IS NULL OR record_latest.step IS NULL OR excluded.step=record_latest.step) AND excluded.ts>=record_latest.ts)`, r.RunID, r.ExperimentID, section, string(key), step, r.TS, string(aJSON), string(mJSON), index)
 	return err
 }
 
@@ -260,8 +260,8 @@ func addSchemaWarning(ctx context.Context, tx *sql.Tx, sourceID, section, warnin
 // RecordWarnings lists a job's record-schema warnings from its selected
 // versions (a replaced version's warnings no longer apply).
 func (s *Store) RecordWarnings(ctx context.Context, jobID string) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT source_id,section,warning FROM record_schema WHERE job_id=? AND warning!=''
- AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.job_id=record_schema.job_id AND t.superseded_by IS NOT NULL
+	rows, err := s.db.QueryContext(ctx, `SELECT source_id,section,warning FROM record_schema WHERE experiment_id=? AND warning!=''
+ AND NOT EXISTS (SELECT 1 FROM runs t WHERE t.experiment_id=record_schema.experiment_id AND t.id NOT IN (SELECT run_id FROM shown_runs)
   AND (record_schema.source_id=t.id OR record_schema.source_id LIKE t.id || '@%'))`, jobID)
 	if err != nil {
 		return nil, err

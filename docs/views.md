@@ -1,4 +1,4 @@
-# Views and scoring scripts
+# Views
 
 A view turns recorded facts into reusable progress reports and paper tables.
 Write its YAML once, then read `runq view <name>` at each check.
@@ -32,13 +32,10 @@ the rows, with nothing guessed from names:
 | no index axis | a metric / value list | none |
 | two or more index axes | a plain table, axes as row keys | none |
 
-Several cells add one row key, `cell` (the cell's name), so rows group by
-metric, then cell. The cells' params are not row keys in a default view: the
-name is the cell's identity, the params are attributes the Cells tab and
-`runq show` list, and scheduler-only params (walltime, reservation …) never
-tell cells apart. To get a column per param, save the spec and write
-`rows: [param.<name>, …]`. Only an experiment from before cells had names
-falls back to its varying params (scheduler-only ones left out). Each value prints with its own `show` (± std, ± stderr, [CI95], n),
+Several cells add one row key, `cell` (`#1`, `#2`, …), so rows group by
+metric, then cell. To see the params instead, save the spec and write
+`rows: [param.<name>, …]`; in tables moved from the older model the cell's former name
+is `param.cell`. Each value prints with its own `show` (± std, ± stderr, [CI95], n),
 `unit` (pct: ×100 with %, the decimal point moved in the digits) and `better`
 (the best cell per metric and column in bold). The value prints in full
 decimal and its error with two significant digits: `43.05% ± 2.3%`,
@@ -52,10 +49,10 @@ the table) or CSV (every number in full, the error's parts in columns of their
 own).
 
 A default view reads one writer's rows: its spec says `producer: ""` (the
-versions' own `runq.result`) or `producer: <script>`; a saved view without
+runs' own `runq.result`) or `producer: <script>`; a saved view without
 `producer` reads every writer, the latest row per key winning.
 
-`runq view --experiment <ex…> --spec` prints these views as view YAML (one
+`runq view --experiment ex-… --spec` prints these views as view YAML (one
 document per section, `metric_rows: true` for the metric-row layout). Save one,
 edit it — `format: pct2` on a column fixes the decimals — and `runq view <file>` saves and
 renders it like any view.
@@ -68,11 +65,11 @@ use null for unknown values. Missing keys become null; extra keys warn and are
 ignored. A newer snapshot never borrows missing fields from an older snapshot.
 
 The controller retains one record per source/section/axis identity. Within a
-source, greater step wins, then timestamp and file order. Across versions/experiments,
-timestamp wins, then source ID. A newly submitted version can start at step zero.
+source, greater step wins, then timestamp and file order. Across runs and tables,
+timestamp wins, then source ID. A new run can start at step zero.
 Snapshots are never implicitly summed. Include shard/seed/condition axes when
 those represent different cells. No 10,000-record cap applies; full history stays
-on the version's filesystem. More than 50,000 identities produces a source warning.
+on the run's filesystem. More than 50,000 identities produces a source warning.
 
 ## Progress table
 
@@ -102,22 +99,21 @@ legend: Accuracy uses scored samples only.
 ```bash
 runq view eval.yaml
 runq view eval-progress --project example
-runq view eval-progress --experiment ex123 --json
+runq view eval-progress --experiment ex-9d2796ad --json
 runq view ls --project example --json
 runq view rm eval-progress --project example
 ```
 
 A file invocation saves before rendering. `--project` overrides a missing project;
-otherwise use project.yaml or an unambiguous saved name. Experiments default to the latest
-unarchived project experiment; repeat `--job` to render for other experiments. In the dashboard
-a view is rendered per experiment on that experiment's Results tab, and the project view page
-compares experiments you add by hand (only the columns every one of them has are shown),
-so most views need no `jobs:` at all. An explicit list, `jobs: [ex123, jb456]`,
-fixes the comparison set; the pattern form `jobs: {note: 'eval-*', last: 3}` still
-works for the CLI but depends on how notes are written, so prefer ids.
-Every selected experiment must belong to the same project.
+otherwise use project.yaml or an unambiguous saved name.
 
-Rows must contain every section identity axis; `param.seed` can add version metadata.
+Which tables a view reads: the ones in `jobs: [ex-9d2796ad, ex-64ae7bba]`. A view filed under a
+section (`runq section move <section> --view <name>`) reads every table of that section, new
+ones included, plus those in `jobs:`. Without either it reads the project's latest table;
+`--experiment ex-…` (repeatable) picks others for one render. In the dashboard a view also
+renders on each table's Results tab. All tables must belong to the same project.
+
+Rows must contain every section identity axis; `param.seed` adds a param of the run.
 `expect` must cover exactly those row dimensions and expands their Cartesian
 product. Missing cells stay visible as `no data yet`, without a DONE label.
 Filters contain typed value lists, e.g. `filter: {split: [test]}`.
@@ -136,9 +132,9 @@ Numbers print in full unless a format says otherwise — a seed of 12345678 stay
 scientific notation, ask for it: `key_formats: { param.lr: sci0 }` (tables, the
 LaTeX/Markdown exports and chart labels; CSV keeps raw values).
 
-`extra: [{name: Generated, job: ex123, value: 'metric:generated:sum', format: int}]`
+`extra: [{name: Generated, job: ex-9d2796ad, value: 'metric:generated:sum', format: int}]`
 uses each source's latest metric, then the explicit sum. Without `:sum`/`:min`/
-`:max`/`:mean`, the newest timestamp wins. Experiment status is available as `status`.
+`:max`/`:mean`, the newest timestamp wins. The table's status is available as `status`.
 
 ## Paper tables and charts
 
@@ -149,7 +145,8 @@ highlight: {best: bold, second: underline}
 baseline: {method: base}
 ```
 
-Include seed in the original identity and `rows`. Deduplication happens before
+Include seed in the original identity and `rows` (a cell's param is `param.seed`, in
+`over`, `axis` and `baseline` as well). Deduplication happens before
 seed aggregation, then pivot/rank/baseline. Stats: mean_std, mean_sem, mean_ci95,
 mean, median. Numeric cells carry mean/std/n plus SEM or Student-t CI where
 requested; one seed has no uncertainty estimate. Columns set `better: higher`
@@ -172,18 +169,18 @@ Chart templates: compare (x/y/color), sweep (x/y), heatmap (x/y/value), progress
 (done/total), tradeoff (x/y/color), curves (metric). Table charts use row/column
 names. Curves color/facet use `param.<name>`; `aggregate` requests group statistics.
 Curves only aggregate identical full step sequences; differing sequences return
-per-version recorded points with `aligned: false`, without interpolation. Bounded
+per-run recorded points with `aligned: false`, without interpolation. Bounded
 series and animation frames use a target-side prefix/tail pyramid of exact record
 positions; averages are never substituted for progress snapshots.
-Curves and animation frames read the table's scope: the same experiments (the
-`job` override included), each cell's selected version, the `filter` (on
+Curves and animation frames read the view's scope: the same tables (the
+`job` override included), the run each cell shows, the `filter` (on
 `param.<name>` and `cell`; result-axis filters apply per frame row) and, for
 frames, the `producer`. In the dashboard, curves refresh with the table while a
-version runs.
+run is going.
 
 ### In the dashboard
 
-Each view has a page (project page → Views, or the experiment page's Views tab):
+Each view has a page (listed under its section on the project page):
 the table in booktabs style with Copy LaTeX / Copy Markdown / CSV, and every
 chart on a white "paper" at single- or double-column width (3.3in / 6.9in).
 Charts export as SVG, 300 dpi PNG or vector PDF, and — except `curves` — as a
@@ -226,58 +223,28 @@ A script runs on the project's default target, in working_dir with its configure
 environment. It must emit one JSON value to stdout, at most 2 MiB. Timeout,
 nonzero exit or invalid JSON marks the source error, retaining the last successful
 value/time and stderr's last 20 lines. Scripts run only when a reader requests
-an expired source; `--refresh` forces a refresh. Put expensive scoring in a task
-or a scoring script (below) instead of a view script. Custom data appears under
+an expired source; `--refresh` forces a refresh. Put expensive scoring in a step
+of the flow (below) instead of a view script. Custom data appears under
 `data.<name>.{state,updated_at,value,error}`. Record values are rendered rows;
 report values are series; script values are the returned JSON.
 
-## Scoring scripts with runq.experiment()
+## Scoring
 
-A scoring script (an LLM judge, an offline evaluator) is an ordinary Python
-script you or your agent run wherever the job directory is readable — for an
-HPC target the login node or a CPU allocation, inside your own tmux. runq does
-not start, watch or stop it. It reads the experiment and writes results per cell:
+Scoring (an LLM judge, an offline evaluator) is a step that reads the runs it scores and
+writes `runq.result`. Its rows fill its own table, with the scored runs' params as columns,
+and a run that has been scored is not scored again:
 
-```python
-import runq
-from runq import stats
-
-exp = runq.experiment("/gs/work/kl/ex7817")      # the experiment directory: holds job.json
-for cell in exp.cells:
-    v = cell.selected                            # the version the cell shows
-    if v.status != "success":
-        continue
-    correct = score(v.output_dir / "preds.jsonl")   # bool (problems, samples)
-    v.result({"acc": stats.pass_at_k(correct, unit=stats.PCT)}, section="math")
+```yaml
+  score:
+    into: PolyMath high
+    sweep: {run: "@generate[*]"}
+    command: python score.py {{run}}/outputs/preds.jsonl
 ```
 
-`job.json` (in `<job_dir>`, the parent of every `task_dir`) is written at submit
-and rewritten whenever runq sees the experiment change: within ~30 s for experiments that are
-unfinished or from the last 14 days; `--fresh` on any command covers older
-unarchived experiments. It lists every version, each with its number in its cell and whether the cell shows it (`version`, `selected`)
-with `id, run_name, status, params, task_dir, output_dir, checkpoint_dir,
-started_at, finished_at, last_output_at, batch_seq`, plus the experiment header,
-`observed_at` and `observation_state` as of that write. A loop that waits for
-versions re-reads it with `runq.experiment(...)`.
-
-`v.result(...)` is `runq.result` for that version (same leniency, same frozen
-section keys) and appends to `<task_dir>/results.<producer>.jsonl`. The
-producer defaults to the script's file name (`score_math.py` → `score_math`);
-pass `runq.experiment(path, producer="judge")` to choose one (letters, digits, `_ . -`).
-runq ingests each producer file like the task's own `results.jsonl`, also after
-the version finished — within 30 s while the target runs versions, within 5 min
-otherwise, at once with `--fresh` — as a separate source `<task_id>@<producer>`: views show its
-rows with `producer` in their contributors and the version's params, so
-`rows: [param.kl]` lines scorer results up with the sweep. Restarting a script
-appends; recovered sections keep their first keys. Keep your own record of
-what was already scored in the script's output directory.
-
-`runq.experiment("ex…")` resolves an id through the runq service socket (local, or a
-forwarded `RUNQ_SOCKET`); otherwise pass the path. Inside a runq task,
-`runq.experiment()` reads the task's own experiment.
-
-Results that the removed runq consumers (`cs…`) already recorded stay in views;
-their `consumers/` directories stay on disk untouched.
+To put scores into the table of the scored runs instead, or to score from a script of your
+own, write them back with `.result()` of a run read by `runq.read_run(dir)` or
+`runq.experiment("ex-…")`: see [the SDK reference](sdk_reference.md#read-other-runs). Views
+show such rows with the script's name as `producer`, and the scored run's params.
 
 ## API handoff
 
@@ -292,5 +259,3 @@ their `consumers/` directories stay on disk untouched.
 
 Render accepts repeated `job`, `refresh=true`, `format=json|text|latex|markdown|csv`,
 `wide=true`, `latex_color=true`. Invalid specs return HTTP 400 `invalid_view`.
-There is no in-place retry (no retry route, no retry fields, no `max_retry`): a
-cell runs again as a new version through `--into`.

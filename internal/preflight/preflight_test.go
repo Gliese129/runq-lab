@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gliese129/runq-lab/internal/job"
+	"github.com/gliese129/runq-lab/internal/flow"
 	"github.com/gliese129/runq-lab/internal/project"
 	"github.com/gliese129/runq-lab/internal/rfs"
 )
@@ -25,12 +25,16 @@ func write(t *testing.T, p, body string, mode os.FileMode) {
 }
 
 // run checks proj with one task and returns results by name.
-func run(t *testing.T, p Preflight, proj *project.Config, params job.TaskParams) map[string]CheckResult {
+func run(t *testing.T, p Preflight, proj *project.Config, params flow.Params) map[string]CheckResult {
 	t.Helper()
 	if params == nil {
-		params = job.TaskParams{}
+		params = flow.Params{}
 	}
-	rep, err := p.Run(context.Background(), proj, []job.TaskParams{params})
+	cmd, err := flow.Rules{External: p.ExcludeParams, Flags: proj.FlagParams()}.Render(proj.CmdTemplate, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := p.Run(context.Background(), proj, cmd, []flow.Params{params})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,16 +173,16 @@ func TestHuggingFaceCacheFilesOnly(t *testing.T) {
 	proj := &project.Config{WorkingDir: t.TempDir(), CmdTemplate: "echo {{model}}",
 		Preflight: &project.PreflightConfig{HF: []string{"org/data", "{{param.model}}"}}}
 
-	want(t, run(t, Preflight{Env: env}, proj, job.TaskParams{"model": "org/cached"}), "huggingface", "passed", "2 declared repo(s)")
+	want(t, run(t, Preflight{Env: env}, proj, flow.Params{"model": "org/cached"}), "huggingface", "passed", "2 declared repo(s)")
 
-	got := run(t, Preflight{Env: env}, proj, job.TaskParams{"model": "org/empty"})
+	got := run(t, Preflight{Env: env}, proj, flow.Params{"model": "org/empty"})
 	want(t, got, "huggingface", "warning", "org/empty is not in the HF cache ("+hub+")")
 	if c := got["huggingface"]; !slices.Equal(c.Commands, []string{"huggingface-cli download org/empty"}) {
 		t.Errorf("pre-download hint: %v", c.Commands)
 	}
 
 	proj.Preflight = nil
-	want(t, run(t, Preflight{Env: env}, proj, job.TaskParams{"model": "x"}), "huggingface", "skipped", "no preflight.hf")
+	want(t, run(t, Preflight{Env: env}, proj, flow.Params{"model": "x"}), "huggingface", "skipped", "no preflight.hf")
 }
 
 func TestShellSyntax(t *testing.T) {
@@ -251,7 +255,7 @@ func (silentFS) Exec(context.Context, string, ...string) ([]byte, []byte, int, e
 
 func TestExpandContractHF(t *testing.T) {
 	refs, problems := expandContractHF([]string{"org/a", "{{param.m}}", "{{param.none}}", "./local"},
-		[]job.TaskParams{{"m": "org/b"}, {"m": "org/a"}})
+		[]flow.Params{{"m": "org/b"}, {"m": "org/a"}})
 	var ids []string
 	for _, r := range refs {
 		ids = append(ids, r.RepoID)

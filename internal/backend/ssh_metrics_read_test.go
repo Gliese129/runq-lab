@@ -17,7 +17,7 @@ func TestSSHTaskMetricsReadIsPure(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	if _, err := st.DB().Exec(`INSERT INTO projects (name, config_json) VALUES ('p', '{}')`); err != nil {
+	if _, err := st.DB().Exec(`INSERT INTO projects (name, id, config_json) VALUES ('p', 'pj-p', '{}')`); err != nil {
 		t.Fatal(err)
 	}
 	be := newFreshnessSSHBackend(t, st, "submit {{run_sh}}")
@@ -26,14 +26,14 @@ func TestSSHTaskMetricsReadIsPure(t *testing.T) {
 		"{\"type\":\"metric\",\"key\":\"loss\",\"value\":0.5,\"step\":1,\"ts\":10}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.InsertJob(ctx, &store.JobRow{
-		ID: "j1", ProjectName: "p", ConfigJSON: "{}", Status: "running",
-		TotalTasks: 1, Target: "hpc", CreatedAt: time.Now(),
-	}); err != nil {
+	if err := st.ImportFlowRun(ctx, store.FlowRun{
+		ID: "j1", ProjectName: "p", Status: "running",
+		TotalRuns: 1, Target: "hpc", CreatedAt: time.Now(),
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.InsertTask(ctx, &store.TaskRow{
-		ID: "t1", JobID: "j1", ProjectName: "p", Command: "true", ParamsJSON: "{}",
+	if err := st.InsertRun(ctx, &store.Run{
+		ID: "t1", FlowRunID: "j1", ProjectName: "p", Command: "true", ParamsJSON: "{}",
 		Status: "running", TaskDir: taskDir, Target: "hpc",
 		TargetGeneration: be.Generation(), ExternalID: "external-1", EnqueuedAt: time.Now(),
 	}); err != nil {

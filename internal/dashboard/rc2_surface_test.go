@@ -54,7 +54,7 @@ func TestRC2LocalHistoryPagingAndRestore(t *testing.T) {
 		if i == 60 {
 			archived = nil
 		}
-		if _, err := st.DB().ExecContext(ctx, `INSERT INTO projects(name,config_json,archived_at)VALUES(?,?,?)`, name, string(raw), archived); err != nil {
+		if _, err := st.DB().ExecContext(ctx, `INSERT INTO projects(name,id,config_json,archived_at)VALUES(?,'pj-'||?,?,?)`, name, name, string(raw), archived); err != nil {
 			t.Fatal(err)
 		}
 	}

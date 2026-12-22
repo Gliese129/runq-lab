@@ -75,7 +75,7 @@ func TestReapReadErrorKeepsMarksOpen(t *testing.T) {
 			if cut > 0 {
 				wantLines = 1
 			}
-			res, err := ReapIncremental(ctx, st, Target{TaskID: "t1", JobID: "j1", Dir: dir, FS: flakyFS{rfs.NewLocalFS(), cut}}, true)
+			res, err := ReapIncremental(ctx, st, Target{TaskID: "t1", ExperimentID: "j1", Dir: dir, FS: flakyFS{rfs.NewLocalFS(), cut}}, true)
 			if !errors.Is(err, errTransport) {
 				t.Fatalf("failed read reported as %v, want the transport error", err)
 			}
@@ -99,7 +99,7 @@ func TestReapReadErrorKeepsMarksOpen(t *testing.T) {
 				t.Fatalf("results mark after failed read = %+v, want open at offset %d", rmark, wantROffset)
 			}
 
-			res, err = ReapIncremental(ctx, st, Target{TaskID: "t1", JobID: "j1", Dir: dir}, true)
+			res, err = ReapIncremental(ctx, st, Target{TaskID: "t1", ExperimentID: "j1", Dir: dir}, true)
 			if err != nil {
 				t.Fatalf("healthy retry: %v", err)
 			}
@@ -129,10 +129,10 @@ func TestReapReadErrorRetriesUnchangedFile(t *testing.T) {
 	st := openMemoryStoreAndSeed(t, "t1", "j1", dir)
 	cut := int64(len(metricLine1)) + 5
 
-	if _, err := ReapIncremental(ctx, st, Target{TaskID: "t1", JobID: "j1", Dir: dir, FS: flakyFS{rfs.NewLocalFS(), cut}}, false); !errors.Is(err, errTransport) {
+	if _, err := ReapIncremental(ctx, st, Target{TaskID: "t1", ExperimentID: "j1", Dir: dir, FS: flakyFS{rfs.NewLocalFS(), cut}}, false); !errors.Is(err, errTransport) {
 		t.Fatalf("failed read reported as %v", err)
 	}
-	res, err := ReapIncremental(ctx, st, Target{TaskID: "t1", JobID: "j1", Dir: dir}, false)
+	res, err := ReapIncremental(ctx, st, Target{TaskID: "t1", ExperimentID: "j1", Dir: dir}, false)
 	if err != nil {
 		t.Fatalf("healthy retry: %v", err)
 	}
@@ -155,7 +155,7 @@ func TestReapProducerReadErrorRetries(t *testing.T) {
 	st := openMemoryStoreAndSeed(t, "t1", "j1", dir)
 	cut := int64(len(resultLine1)) + 5
 
-	n, err := ReapProducerResults(ctx, st, Target{TaskID: "t1", JobID: "j1", Dir: dir, FS: flakyFS{rfs.NewLocalFS(), cut}}, "score", info.Size())
+	n, err := ReapProducerResults(ctx, st, Target{TaskID: "t1", ExperimentID: "j1", Dir: dir, FS: flakyFS{rfs.NewLocalFS(), cut}}, "score", info.Size())
 	if !errors.Is(err, errTransport) || n != 1 {
 		t.Fatalf("failed read = %d, %v; want 1 line and the transport error", n, err)
 	}
@@ -163,7 +163,7 @@ func TestReapProducerReadErrorRetries(t *testing.T) {
 	if mark.Size == info.Size() || mark.Offset != int64(len(resultLine1))+1 {
 		t.Fatalf("producer mark after failed read = %+v", mark)
 	}
-	n, err = ReapProducerResults(ctx, st, Target{TaskID: "t1", JobID: "j1", Dir: dir}, "score", info.Size())
+	n, err = ReapProducerResults(ctx, st, Target{TaskID: "t1", ExperimentID: "j1", Dir: dir}, "score", info.Size())
 	if err != nil || n != 1 {
 		t.Fatalf("healthy retry = %d, %v; want the 1 unread line", n, err)
 	}
@@ -198,7 +198,7 @@ func TestReapKeepsStepWhenAnotherFileFails(t *testing.T) {
 	writeTaskFile(t, dir+"/links.json", []string{`{"wandb":"https://example.invalid/run"}`})
 	st := openMemoryStoreAndSeed(t, "t1", "j1", dir)
 
-	if _, err := ReapIncremental(ctx, st, Target{TaskID: "t1", JobID: "j1", Dir: dir, FS: linksFailFS{rfs.NewLocalFS()}}, false); !errors.Is(err, errTransport) {
+	if _, err := ReapIncremental(ctx, st, Target{TaskID: "t1", ExperimentID: "j1", Dir: dir, FS: linksFailFS{rfs.NewLocalFS()}}, false); !errors.Is(err, errTransport) {
 		t.Fatalf("pass with a failing links file: got %v, want the transport error", err)
 	}
 	o, err := st.SourceObservation(ctx, "t1")
@@ -208,7 +208,7 @@ func TestReapKeepsStepWhenAnotherFileFails(t *testing.T) {
 	if o.ObservedAt != nil {
 		t.Fatalf("a failed pass is no observation receipt, got observed_at %v", *o.ObservedAt)
 	}
-	if _, err := ReapIncremental(ctx, st, Target{TaskID: "t1", JobID: "j1", Dir: dir}, false); err != nil {
+	if _, err := ReapIncremental(ctx, st, Target{TaskID: "t1", ExperimentID: "j1", Dir: dir}, false); err != nil {
 		t.Fatalf("healthy pass: %v", err)
 	}
 	o, _ = st.SourceObservation(ctx, "t1")

@@ -12,9 +12,8 @@
         <div class="flex-grow-1 min-w-0">
           <div v-if="showTitle" class="text-subtitle-1 font-weight-medium">{{ result.title || result.name }}</div>
           <div v-for="s in result.sources" :key="s.job_id" class="view-source">
-            <span>{{ s.note || s.job_id.slice(0, 8) }}</span>
-            <span>· {{ t('status.job.' + s.status) }}</span>
-            <span>· {{ s.last_data_at ? t('views.data_ago', { ago: relativeTime(s.last_data_at) }) : t('views.no_data') }}</span>
+            <span v-if="showTitle || result.sources.length > 1">{{ s.note || s.job_id.slice(0, 8) }} ·</span>
+            <span>{{ s.last_data_at ? t('views.data_ago', { ago: relativeTime(s.last_data_at) }) : t('views.no_data') }}</span>
             <span v-if="s.observation_state !== 'ok'" :title="t('views.unconfirmed_hint')">· {{ t('views.obs_' + s.observation_state) }}</span>
             <span v-for="w in s.warnings ?? []" :key="w" class="text-warning">· {{ w }}</span>
           </div>
@@ -35,7 +34,7 @@
       <div v-if="compared.dropped.length && !shown!.columns.length" class="view-error">{{ t('views.no_common_columns') }}</div>
       <template v-else>
         <slot name="custom" :result="shown!" />
-        <ViewTable v-if="!vis.hidden.value.has('table')" :result="shown!" />
+        <ViewTable v-if="!vis.hidden.value.has('table')" :result="shown!" :layout-id="`${project}/${name}`" />
         <div v-if="result.legend && !vis.hidden.value.has('table')" class="view-legend">{{ result.legend }}</div>
         <slot name="charts" :result="shown!" :hidden="hiddenCharts" />
       </template>

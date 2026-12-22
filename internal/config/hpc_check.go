@@ -63,6 +63,7 @@ func (tc *TargetConfig) CheckHPC() []HPCCheckResult {
 		render := utils.Render
 		if field == "submit_template" {
 			hpcAddParamSamples(vars, tmpl)
+			vars["deps"] = tc.DepsJoin([]string{"1234565", "1234566"})
 			render = utils.RenderSubmit
 		}
 		out, err := render(tmpl, vars)
@@ -73,6 +74,17 @@ func (tc *TargetConfig) CheckHPC() []HPCCheckResult {
 	}
 
 	results = append(results, renderCheck("submit_template", "submit_template", tc.SubmitTemplate, true))
+	switch {
+	case utils.DepsOutsideSegment(tc.SubmitTemplate):
+		results = append(results, HPCCheckResult{"dependencies", "fail",
+			"{{deps}} must sit inside an optional segment, e.g. [[-hold_jid {{deps}}]] — runs without upstreams drop it"})
+	case tc.SupportsDeps():
+		results = append(results, HPCCheckResult{"dependencies", "ok",
+			fmt.Sprintf("scheduler queues dependent runs ({{deps}} joined with %q)", tc.DepsJoin([]string{"", ""}))})
+	default:
+		results = append(results, HPCCheckResult{"dependencies", "skip",
+			"no [[... {{deps}} ...]] segment — runq submits a downstream run after its upstreams succeed (paused while runq is offline)"})
+	}
 	if len(tc.MaxInflightExemptParams) > 0 {
 		refs := HPCTemplateParamRefs(tc.SubmitTemplate)
 		for _, name := range tc.MaxInflightExemptParams {

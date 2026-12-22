@@ -16,17 +16,11 @@ func TestFailureDetailRoundTrip(t *testing.T) {
 	defer s.Close()
 	ctx := context.Background()
 
-	if _, err := s.DB().Exec(`INSERT INTO projects (name, config_json) VALUES ('proj', '{}')`); err != nil {
+	if _, err := s.DB().Exec(`INSERT INTO projects (name, id, config_json) VALUES ('proj', 'pj-proj', '{}')`); err != nil {
 		t.Fatalf("insert project: %v", err)
 	}
-	if err := s.InsertJob(ctx, &JobRow{
-		ID: "j1", ProjectName: "proj", ConfigJSON: "{}",
-		Status: "pending", TotalTasks: 1, CreatedAt: time.Now(),
-	}); err != nil {
-		t.Fatalf("insert job: %v", err)
-	}
-	if err := s.InsertTask(ctx, &TaskRow{
-		ID: "t1", JobID: "j1", ProjectName: "proj",
+	if err := s.InsertRun(ctx, &Run{
+		ID: "t1", FlowRunID: "j1", ProjectName: "proj",
 		Command: "echo hi", ParamsJSON: "{}", GPUsNeeded: 1,
 		Status: "pending", EnqueuedAt: time.Now(),
 	}); err != nil {
@@ -34,14 +28,14 @@ func TestFailureDetailRoundTrip(t *testing.T) {
 	}
 
 	detail := "submit t1 rejected (exit 255):\nqsub: Please specify a valid group name after option -g.\n\nsubmit command (/w/j1/t1/submit.cmd):\nqsub -g '' run.sh"
-	if err := s.UpdateTaskStatus(ctx, "t1", "failed", map[string]any{
+	if err := s.UpdateRunStatus(ctx, "t1", "failed", map[string]any{
 		"failure_detail": detail,
 		"status_source":  "submit",
 	}); err != nil {
 		t.Fatalf("update with failure_detail: %v", err)
 	}
 
-	got, err := s.GetTask(ctx, "t1")
+	got, err := s.GetRun(ctx, "t1")
 	if err != nil {
 		t.Fatalf("get task: %v", err)
 	}

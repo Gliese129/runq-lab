@@ -60,7 +60,7 @@
         </v-col>
         <v-col cols="6" sm="3">
           <div class="text-caption text-on-surface-variant">{{ t('targets.jobs') }}</div>
-          <router-link v-if="r.jobs" class="counts-link" :to="{ name: 'overview', query: { q: `target:${r.name}` } }">
+          <router-link v-if="r.jobs" class="counts-link" :to="{ name: 'overview' }">
             {{ t('targets.jobs_counts', { running: r.running, pending: r.pending, total: r.jobs }) }}
           </router-link>
           <template v-else>{{ t('targets.jobs_counts', { running: r.running, pending: r.pending, total: r.jobs }) }}</template>
@@ -112,7 +112,7 @@ import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { targetsApi } from '@/apis/targets'
 import { qk } from '@/queries/keys'
 import { useHealthQuery } from '@/queries/useHealthQuery'
-import { useJobsListQuery } from '@/queries/useJobQueries'
+import { useFlowRunsQuery } from '@/queries/useFlowRunQueries'
 import { useConfigStore } from '@/stores/config'
 import { useSnackbar } from '@/composables/useSnackbar'
 import { useConfirm } from '@/composables/useConfirm'
@@ -128,10 +128,10 @@ const config = useConfigStore()
 
 const targetsQuery = useQuery({ queryKey: qk.targets, queryFn: () => targetsApi.list({ silent: true }) })
 const health = useHealthQuery()
-const jobsQuery = useJobsListQuery()
+const flowRunsQuery = useFlowRunsQuery()
 
 const rows = computed(() =>
-  targetRows(targetsQuery.data.value ?? [], health.data.value, jobsQuery.data.value ?? [], config.defaultTarget),
+  targetRows(targetsQuery.data.value ?? [], health.data.value, flowRunsQuery.data.value ?? [], config.defaultTarget),
 )
 
 function dotStatus(r: TargetRow): string {
@@ -152,7 +152,7 @@ async function refresh(name: string) {
   try {
     const r = await targetsApi.refresh(name)
     if (!r.refreshed && r.reason) snack.info(t('targets.refresh_skipped', { reason: r.reason }))
-    await Promise.all([qc.invalidateQueries({ queryKey: qk.health }), qc.invalidateQueries({ queryKey: qk.jobs })])
+    await Promise.all([qc.invalidateQueries({ queryKey: qk.health }), qc.invalidateQueries({ queryKey: qk.flowRuns })])
   } catch { /* client.ts already reported it */ } finally { busy.value = '' }
 }
 async function connect(row: TargetRow) {

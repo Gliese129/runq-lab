@@ -1,0 +1,56 @@
+# A study from start to end, with every field of a flow file.
+#
+#     runq draft flow.yaml          the plan: graph, what runs and why (free)
+#     runq submit dr-…              submit it → fr-…
+#     runq draft flow.yaml          after any edit: what succeeded is reused
+#
+#   prep ─▶ train ×8 ─▶ eval ×16 ─▶ report
+
+project: resnet50
+# section: optimizer study        # an existing section; default: the project's rules
+name: optimizer                   # default: this file's name without .yaml
+description: Does SGD catch up with Adam once the batch size is right?
+# target: server-b                # default: the project's; runq draft -t wins
+
+params:                           # shared by every step; a step or a sweep overrides
+  epochs: 5
+
+steps:
+  # No into: → the run is in no table. For caches, conversions, checks.
+  prep:
+    command: python prepare.py --out $RUNQ_OUTPUT_DIR
+    gpus: 0
+
+  train:
+    into: training                # the table (gets an ex-… id at the first submit)
+    description: final training loss per recipe
+    tags: [train]
+    baseline: {optimizer: adam, lr: 0.001, batch_size: 32}   # default: the first cell
+    # One mapping = a grid, the product of its axes. A list = several grids side
+    # by side, for values that belong together (here a batch size and its workers).
+    sweep:
+      - {optimizer: [adam, sgd], lr: [0.001, 0.01], batch_size: [32], num_workers: [4]}
+      - {optimizer: [adam, sgd], lr: [0.001, 0.01], batch_size: [128], num_workers: [16]}
+    # {{@prep}} is prep's run directory, and makes train wait for it.
+    # {{args}} is --key=value for every param the command does not name.
+    command: python test_train.py --data {{@prep}}/outputs {{args}}
+    gpus: 1                       # these three override the flow's and the project's
+    timeout: 6h
+    env: {OMP_NUM_THREADS: "8"}
+
+  eval:
+    into: evaluation
+    tags: [eval]
+    sweep:
+      run: "@train[*]"            # one cell per train run; its params come along as columns
+      split: [val, test]
+    command: python evaluate.py --ckpt {{run}}/checkpoints/last.json --split {{split}}
+
+  # A join has only wait: and runs nothing. after: waits without reading.
+  # done: {wait: ["@train", "@eval"]}
+  # notify: {command: "echo finished", after: ["@done"]}
+
+  report:
+    # A filter picks runs; several become several directories, separated by spaces.
+    command: python report.py {{@eval[split=test]}}
+    gpus: 0

@@ -38,7 +38,7 @@ func IsSettled(status, source string, endedAt time.Time, now time.Time) bool {
 }
 
 // Settled reports whether the task's terminal status is settled at now.
-func (t TaskRow) Settled(now time.Time) bool {
+func (t Run) Settled(now time.Time) bool {
 	ended := t.EnqueuedAt
 	switch {
 	case t.FinishedAt != nil:
@@ -56,11 +56,11 @@ func SettledSQL(now time.Time) (string, int64) {
 		statusInSQL(settledSources)), now.Add(-SettleGrace).Unix()
 }
 
-// UnsettledJobIDs are the jobs with a terminal version not settled yet:
-// a guessed outcome that reconciliation should keep checking.
-func (s *Store) UnsettledJobIDs(ctx context.Context) (map[string]bool, error) {
+// UnsettledFlowRunIDs are the flow runs holding a terminal run not settled
+// yet: a guessed outcome that reconciliation should keep checking.
+func (s *Store) UnsettledFlowRunIDs(ctx context.Context) (map[string]bool, error) {
 	settled, cutoff := SettledSQL(time.Now())
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT job_id FROM tasks
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT m.flow_run_id FROM flow_run_members m JOIN runs ON runs.id = m.run_id
 		WHERE status IN ('success','failed','killed') AND NOT `+settled, cutoff)
 	if err != nil {
 		return nil, err

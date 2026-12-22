@@ -1,0 +1,10 @@
+# The smallest useful flow: one step, one table.
+# Preview: runq draft flow_simple.yaml   → lr(3) × batch_size(2) = 6 runs
+project: resnet50
+steps:
+  train:
+    into: lr × batch size          # the table its cells fill
+    sweep:
+      lr: [0.001, 0.01, 0.1]
+      batch_size: [32, 64]
+    # no command: → the project's command; the values reach it in ctx.params

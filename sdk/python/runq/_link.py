@@ -1,9 +1,9 @@
-"""``runq.link`` — tell runq where this task lives in other tools.
+"""``runq.link`` — tell runq where this run lives in other tools.
 
     run = wandb.init(**ctx.wandb_like_cfg)
     runq.link("wandb", run)          # or runq.link("wandb", run.url)
 
-runq shows the link on the task (``runq show <tk…>``, dashboard). The SDK
+runq shows the link on the run (``runq show tk-…``, dashboard). The SDK
 never imports wandb; any name / URL pair works (tensorboard, a report page).
 An object with a ``.url`` attribute (a W&B run) is read for its URL; a run
 without one (offline, disabled, a non-zero rank) records nothing.
@@ -17,7 +17,7 @@ kept for this process: ``runq.log`` forwards each call to its
 ``.log(dict, step=)``. ``runq.result`` is not mirrored; instead the run's
 summary gets ``summary["runq"]`` = where the results are — the dashboard
 page runq passes in ``RUNQ_RESULTS_URL`` when it serves one, else the
-version reference ``ex…/<cell>@vN`` (``runq show`` takes it).
+run's place in its table, ``ex-…/#3@v2`` (``runq show`` takes it).
 """
 from __future__ import annotations
 

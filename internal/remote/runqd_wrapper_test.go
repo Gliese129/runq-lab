@@ -32,7 +32,7 @@ func TestRunqdSubmitTemplatePropagatesTimeout(t *testing.T) {
 				GPUsNeeded: 2,
 				Timeout:    tc.timeout,
 			}
-			plan := submitplan.Plan{JobID: "job-1", Project: "project; false"}
+			plan := submitplan.Plan{FlowRunID: "job-1", Project: "project; false"}
 			runsh := "/tmp/task dir/run's.sh"
 
 			rendered, err := renderSubmitCmd(cfg.SubmitTemplate, task, plan, runsh)
@@ -72,7 +72,7 @@ func TestRunqdWrapperKeepsSDKMachineProtocolEnabled(t *testing.T) {
 		TaskID: "task-1", TaskDir: "/tmp/task-1", LogPath: "/tmp/task-1/task.log",
 		WorkingDir: "/tmp", Command: "true",
 	}
-	plan := submitplan.Plan{JobID: "job-1", Project: "project"}
+	plan := submitplan.Plan{FlowRunID: "job-1", Project: "project"}
 
 	runqdScript := (&Backend{Cfg: &config.TargetConfig{Scheduler: "runq"}}).buildRunScript(task, plan)
 	if strings.Contains(runqdScript, "RUNQ_NO_DAEMON") {

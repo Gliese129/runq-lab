@@ -17,7 +17,6 @@ import (
 
 	"github.com/gliese129/runq-lab/internal/logfile"
 
-	"github.com/gliese129/runq-lab/internal/job"
 	"github.com/gliese129/runq-lab/internal/rfs"
 	"github.com/gliese129/runq-lab/internal/scheduler"
 	"github.com/gliese129/runq-lab/internal/store"
@@ -46,14 +45,12 @@ func readTooOld(live bool, refreshedAt *int64) bool {
 
 // ---- builders: store rows → view types ----
 
-func BuildJobSummary(job store.JobRow, tasks []store.TaskRow) JobSummary {
+// countRuns tallies runs by status for a summary.
+func countRuns(runs []store.Run) TaskCountGroup {
 	counts := TaskCountGroup{}
-	for _, task := range tasks {
-		if !task.Counts() {
-			continue // history: another version of its cell is shown
-		}
+	for _, r := range runs {
 		counts.Total++
-		switch task.Status {
+		switch r.Status {
 		case "pending", "paused":
 			counts.Pending++
 		case "running", "submitting":
@@ -69,75 +66,149 @@ func BuildJobSummary(job store.JobRow, tasks []store.TaskRow) JobSummary {
 			counts.Killed++
 		}
 	}
-
-	var refreshedAt *int64
-	if job.RefreshedAt != nil {
-		ts := job.RefreshedAt.Unix()
-		refreshedAt = &ts
-	}
-
-	var finishedAt *int64
-	if job.FinishedAt != nil && store.IsTerminalJobStatus(job.Status) {
-		ts := job.FinishedAt.Unix()
-		finishedAt = &ts
-	}
-
-	var cfg struct {
-		TargetSource string `json:"target_source"`
-	}
-	_ = json.Unmarshal([]byte(job.ConfigJSON), &cfg)
-	return JobSummary{
-		TargetSource: cfg.TargetSource,
-		Stale:        readTooOld(!store.IsTerminalJobStatus(job.Status), refreshedAt),
-		ID:           job.ID,
-		Project:      job.ProjectName,
-		Name:         job.Name,
-		Section:      sectionOrUnsorted(job.Section),
-		DraftID:      job.DraftID,
-		Description:  job.Description,
-		Tags:         job.Tags,
-		Status:       job.Status,
-		Target:       job.Target,
-		Archived:     job.ArchivedAt != nil,
-		CreatedAt:    job.CreatedAt.Unix(),
-		Tasks:        counts,
-		RefreshedAt:  refreshedAt,
-		FinishedAt:   finishedAt,
-
-		LastSubmittedAt: job.LastSubmittedAt.Unix(),
-	}
+	return counts
 }
 
-// BuildJobDetail assembles the detail view. metricKeys comes from the
-// caller's store (SELECT DISTINCT over summaries) — the old file-scanning
-// key discovery is gone: it capped at 5 tasks and silently returned
-// nothing for remote task dirs.
-func BuildJobDetail(job store.JobRow, tasks []store.TaskRow, metricKeys []string, pinned map[string]string) JobDetail {
-	views := make([]TaskView, 0, len(tasks))
-	for _, task := range tasks {
-		views = append(views, buildTaskView(task, false))
+// BuildFlowRunSummary renders a flow run with its member runs.
+func BuildFlowRunSummary(fr store.FlowRun, runs []store.Run) FlowRunSummary {
+	var refreshedAt, finishedAt *int64
+	if fr.RefreshedAt != nil {
+		ts := fr.RefreshedAt.Unix()
+		refreshedAt = &ts
 	}
-	numberVersions(views, tasks)
-	fillLegacyRunNames(job.ConfigJSON, views)
-	if len(pinned) == 0 {
-		pinned = nil
+	if fr.FinishedAt != nil && store.IsTerminalFlowRunStatus(fr.Status) {
+		ts := fr.FinishedAt.Unix()
+		finishedAt = &ts
 	}
-	return JobDetail{
-		Pinned:     pinned,
-		Job:        BuildJobSummary(job, tasks),
-		Tasks:      views,
-		MetricKeys: metricKeys,
-		// Saved submission configuration and its effective snapshot.
-		Config:  json.RawMessage(job.ConfigJSON),
-		DataDir: jobDataDir(tasks),
+	// Not read yet: the wait counts from the submission, so a flow run is
+	// not called stale the moment it is submitted.
+	lastRead := fr.CreatedAt.Unix()
+	if refreshedAt != nil {
+		lastRead = *refreshedAt
 	}
+	out := FlowRunSummary{
+		Stale: readTooOld(!store.IsTerminalFlowRunStatus(fr.Status), &lastRead),
+		ID:    fr.ID, Project: fr.ProjectName, Flow: fr.Flow, Seq: fr.Seq,
+		Section: sectionOrUnsorted(fr.Section), Status: fr.Status, Target: fr.Target,
+		Note: fr.Note, ParentFR: fr.ParentFR, Archived: fr.ArchivedAt != nil,
+		CreatedAt: fr.CreatedAt.Unix(), Tasks: countRuns(runs),
+		RefreshedAt: refreshedAt, FinishedAt: finishedAt,
+	}
+	for _, r := range runs {
+		if r.FlowRunID == fr.ID {
+			out.New++
+		} else {
+			out.Reused++
+		}
+	}
+	return out
+}
+
+// flowRunSummaries renders flow runs with their members.
+func flowRunSummaries(ctx context.Context, st *store.Store, frs []store.FlowRun) ([]FlowRunSummary, error) {
+	ids := make([]string, len(frs))
+	for i, fr := range frs {
+		ids[i] = fr.ID
+	}
+	out := make([]FlowRunSummary, 0, len(frs))
+	for _, fr := range frs {
+		runs, err := st.FlowRunRuns(ctx, fr.ID)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, BuildFlowRunSummary(fr, runs))
+	}
+	return out, nil
+}
+
+// flowRunDetail is a flow run's graph from the store: steps folded with
+// their runs' counts, every member run (role new or reused), and the
+// run → upstream edges.
+func flowRunDetail(ctx context.Context, st *store.Store, flowRunID string) (*FlowRunDetail, error) {
+	fr, err := st.GetFlowRun(ctx, flowRunID)
+	if err != nil {
+		return nil, err
+	}
+	if fr == nil {
+		return nil, fmt.Errorf("flow run %q: %w", flowRunID, ErrNotFound)
+	}
+	runs, err := st.FlowRunRuns(ctx, fr.ID)
+	if err != nil {
+		return nil, err
+	}
+	edges, err := st.FlowRunEdges(ctx, fr.ID)
+	if err != nil {
+		return nil, err
+	}
+	d := &FlowRunDetail{FlowRun: BuildFlowRunSummary(*fr, runs), Spec: json.RawMessage(fr.SpecJSON)}
+	for _, r := range runs {
+		v := buildTaskView(r, false)
+		v.Role = "new"
+		if r.FlowRunID != fr.ID {
+			v.Role = "reused"
+		}
+		d.Tasks = append(d.Tasks, v)
+		if d.DataDir == "" && r.FlowRunID == fr.ID && r.TaskDir != "" {
+			d.DataDir = path.Dir(r.TaskDir)
+		}
+	}
+	attachTaskLinks(ctx, st, d.Tasks)
+	for _, e := range edges {
+		d.Edges = append(d.Edges, EdgeView{Run: e[0], Upstream: e[1], Kind: e[2]})
+	}
+	cells, err := st.CellOrdinals(ctx, tablesOf(runs))
+	if err != nil {
+		return nil, err
+	}
+	for i := range d.Tasks {
+		d.Tasks[i].Cell = cells[d.Tasks[i].CellID]
+	}
+	waiting, err := waitingRuns(ctx, st, runs, edges)
+	if err != nil {
+		return nil, err
+	}
+	for i := range d.Tasks {
+		d.Tasks[i].Waiting = waiting[d.Tasks[i].ID]
+	}
+	if err := attachShared(ctx, st, d); err != nil {
+		return nil, err
+	}
+	if d.Steps, err = foldSteps(ctx, st, *fr, runs, edges, cells, waiting); err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+// attachShared names the other flow runs each live run is needed by.
+func attachShared(ctx context.Context, st *store.Store, d *FlowRunDetail) error {
+	shared, err := st.SharedRuns(ctx, d.FlowRun.ID)
+	if err != nil {
+		return err
+	}
+	refs := map[string]FlowRunRef{}
+	for i := range d.Tasks {
+		for _, id := range shared[d.Tasks[i].ID] {
+			if _, ok := refs[id]; !ok {
+				fr, err := st.GetFlowRun(ctx, id)
+				if err != nil {
+					return err
+				}
+				if fr == nil {
+					continue
+				}
+				refs[id] = FlowRunRef{ID: fr.ID, Flow: fr.Flow, Seq: fr.Seq}
+			}
+			d.Tasks[i].SharedWith = append(d.Tasks[i].SharedWith, refs[id])
+		}
+	}
+	return nil
 }
 
 // jobDataDir resolves the job's workspace directory from recorded task
 // dirs (task_dir = <jobRoot>/<taskID>, stamped at submit) — a fact from
 // the ledger, not a re-derivation of root + note slug that could drift
 // from what submit actually did. Empty when no task carries a dir.
-func jobDataDir(tasks []store.TaskRow) string {
+func jobDataDir(tasks []store.Run) string {
 	for _, t := range tasks {
 		if t.TaskDir != "" {
 			// Both lanes join with forward slashes (workspace.TaskDir).
@@ -150,7 +221,7 @@ func jobDataDir(tasks []store.TaskRow) string {
 // applyTaskDetail adds the detail-only execution facts to a list-shaped
 // TaskView (RQ2-1 §G) — shared by every GetTask implementation so the
 // detail response is uniform across lanes.
-func applyTaskDetail(view *TaskView, task store.TaskRow) {
+func applyTaskDetail(view *TaskView, task store.Run) {
 	view.Command = task.Command
 	view.WorkingDir = task.WorkingDir
 	view.TaskDir = task.TaskDir
@@ -285,7 +356,7 @@ func tailMetricBuckets(fsys rfs.FS, taskDir, key string, fromTS, toTS int64, bud
 // injection semantics to reason about. Batched to keep command lines
 // bounded on thousand-task sweeps.
 func jobLogSearchViaExec(ctx context.Context, st *store.Store, fsys rfs.FS, jobID, query string) ([]LogMatch, error) {
-	rows, err := st.ListTasks(ctx, store.TaskFilter{JobID: jobID})
+	rows, err := st.ListRuns(ctx, store.RunFilter{FlowRunID: jobID})
 	if err != nil {
 		return nil, err
 	}
@@ -298,7 +369,7 @@ const jobLogSearchMaxMatches = 500 // mirrors logfile.MaxSearchMatches
 // Multi router. rows must all live on fsys; callers split mixed-generation
 // jobs before reaching this function so an old path is never searched on a
 // replacement host.
-func jobLogSearchRowsViaExec(ctx context.Context, fsys rfs.FS, rows []store.TaskRow, query string, maxMatches int) ([]LogMatch, error) {
+func jobLogSearchRowsViaExec(ctx context.Context, fsys rfs.FS, rows []store.Run, query string, maxMatches int) ([]LogMatch, error) {
 	if query == "" || maxMatches <= 0 {
 		return []LogMatch{}, nil
 	}
@@ -368,7 +439,7 @@ const TaskLogGrepMaxTail = 2000
 // ones). Unlike JobLogSearch the pattern is an extended regex — the caller
 // is a CLI user asking e.g. 'loss|throughput' — and it is shell-quoted, so
 // it is data to grep, never shell.
-func taskLogGrepViaExec(ctx context.Context, fsys rfs.FS, row store.TaskRow, pattern string, tail int) ([]LogMatch, error) {
+func taskLogGrepViaExec(ctx context.Context, fsys rfs.FS, row store.Run, pattern string, tail int) ([]LogMatch, error) {
 	if pattern == "" {
 		return nil, fmt.Errorf("task log grep: empty pattern")
 	}
@@ -431,19 +502,19 @@ func attachTaskLinks(ctx context.Context, st *store.Store, views []TaskView) {
 // the Multi router sit on the same store (tasks.target column), so the flat
 // table is one SQL query regardless of who serves it.
 func listTasksFromStore(ctx context.Context, st *store.Store, opts TaskListOptions) ([]TaskView, int, error) {
-	filter := store.TaskFilter{
+	filter := store.RunFilter{
 		VisibleOnly: opts.JobID == "",
-		JobID:       opts.JobID,
+		FlowRunID:   opts.JobID,
 		Status:      opts.Status,
 		Target:      opts.Target,
 		Limit:       opts.Limit,
 		Offset:      opts.Offset,
 	}
-	rows, err := st.ListTasks(ctx, filter)
+	rows, err := st.ListRuns(ctx, filter)
 	if err != nil {
 		return nil, 0, err
 	}
-	total, err := st.CountTasks(ctx, filter)
+	total, err := st.CountRuns(ctx, filter)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -455,10 +526,10 @@ func listTasksFromStore(ctx context.Context, st *store.Store, opts TaskListOptio
 	return views, total, nil
 }
 
-func BuildTaskView(task store.TaskRow) TaskView {
+func BuildTaskView(task store.Run) TaskView {
 	return buildTaskView(task, true)
 }
-func buildTaskView(task store.TaskRow, files bool) TaskView {
+func buildTaskView(task store.Run, files bool) TaskView {
 	params := decodeParams(task.ParamsJSON)
 	var artifacts taskArtifacts
 	if files {
@@ -466,10 +537,14 @@ func buildTaskView(task store.TaskRow, files bool) TaskView {
 	}
 	view := TaskView{
 		ID:            task.ID,
-		RunName:       task.RunName,
-		JobID:         task.JobID,
-		BatchSeq:      task.BatchSeq,
-		SupersededBy:  task.SupersededBy,
+		FlowRunID:     task.FlowRunID,
+		Step:          task.Step,
+		ExperimentID:  task.ExperimentID,
+		CellID:        task.CellID,
+		Version:       task.Version,
+		ShardIndex:    task.ShardIndex,
+		ShardCount:    task.ShardCount,
+		SchedJob:      task.SchedJobID,
 		Project:       task.ProjectName,
 		Target:        task.Target,
 		Status:        task.Status,
@@ -481,6 +556,7 @@ func buildTaskView(task store.TaskRow, files bool) TaskView {
 		GPUs:          task.GPUs,
 		WandbRunID:    artifacts.WandbRunID,
 		ExternalID:    task.ExternalID,
+		SchedName:     task.SchedName,
 		StatusSource:  task.StatusSource,
 		FailureDetail: task.FailureDetail,
 		NativeState:   task.NativeState,
@@ -607,10 +683,10 @@ func numericFloat(value any) (float64, bool) {
 	}
 }
 
-// TaskRowToSchedulerTask converts a store.TaskRow to a scheduler.Task.
+// TaskRowToSchedulerTask converts a store.Run to a scheduler.Task.
 // Maps all fields including status, PID, GPUs, and timestamps.
 // JSON fields (params, env) are decoded back to maps.
-func TaskRowToSchedulerTask(row *store.TaskRow) *scheduler.Task {
+func TaskRowToSchedulerTask(row *store.Run) *scheduler.Task {
 	var params map[string]any
 	if row.ParamsJSON != "" {
 		_ = json.Unmarshal([]byte(row.ParamsJSON), &params)
@@ -636,8 +712,9 @@ func TaskRowToSchedulerTask(row *store.TaskRow) *scheduler.Task {
 	}
 	return &scheduler.Task{
 		ID:            row.ID,
-		JobID:         row.JobID,
+		JobID:         row.FlowRunID,
 		ProjectName:   row.ProjectName,
+		SchedJobID:    row.SchedJobID,
 		Command:       row.Command,
 		Params:        params,
 		GPUsNeeded:    row.GPUsNeeded,
@@ -721,14 +798,14 @@ const activityBatch = 100
 // the rows daemon-side would waste exactly the transfer the decimation
 // exists to save.
 func jobActivityViaExec(ctx context.Context, st *store.Store, fsys rfs.FS, jobID string) (*JobActivity, error) {
-	job, err := st.GetJob(ctx, jobID)
+	job, err := st.GetFlowRun(ctx, jobID)
 	if err != nil {
 		return nil, err
 	}
 	if job == nil {
 		return nil, fmt.Errorf("job %q: %w", jobID, ErrNotFound)
 	}
-	rows, err := st.ListTasks(ctx, store.TaskFilter{JobID: jobID})
+	rows, err := st.ListRuns(ctx, store.RunFilter{FlowRunID: jobID})
 	if err != nil {
 		return nil, err
 	}
@@ -745,7 +822,7 @@ func jobActivityViaExec(ctx context.Context, st *store.Store, fsys rfs.FS, jobID
 // taskActivityRowsViaExec is the generation-aware primitive used by the
 // Multi router. It returns only the supplied rows and performs every remote
 // read through their already-resolved filesystem.
-func taskActivityRowsViaExec(ctx context.Context, fsys rfs.FS, rows []store.TaskRow) ([]TaskActivity, error) {
+func taskActivityRowsViaExec(ctx context.Context, fsys rfs.FS, rows []store.Run) ([]TaskActivity, error) {
 	if fsys == nil {
 		fsys = rfs.NewLocalFS()
 	}
@@ -779,7 +856,7 @@ func taskActivityRowsViaExec(ctx context.Context, fsys rfs.FS, rows []store.Task
 // task start (falling back to job creation), end = latest task finish
 // once the job is terminal, nil while it is live (the frontend draws
 // the axis to now).
-func activityWindow(job *store.JobRow, rows []store.TaskRow) (int64, *int64) {
+func activityWindow(job *store.FlowRun, rows []store.Run) (int64, *int64) {
 	var earliest, end *int64
 	for _, r := range rows {
 		if r.StartedAt != nil {
@@ -799,7 +876,7 @@ func activityWindow(job *store.JobRow, rows []store.TaskRow) (int64, *int64) {
 	if earliest != nil {
 		start = *earliest
 	}
-	if !store.IsTerminalJobStatus(job.Status) {
+	if !store.IsTerminalFlowRunStatus(job.Status) {
 		return start, nil
 	}
 	if end == nil && job.FinishedAt != nil {
@@ -873,17 +950,21 @@ func parseActivityOutput(stdout string, byPath map[string]int, tasks []TaskActiv
 	}
 }
 
-func attachStoredMetrics(ctx context.Context, st *store.Store, jobID string, views []TaskView) {
-	rows, err := st.ListMetricSummaries(ctx, jobID, "")
+func attachStoredMetrics(ctx context.Context, st *store.Store, views []TaskView) {
+	ids := make([]string, len(views))
+	for i := range views {
+		ids[i] = views[i].ID
+	}
+	rows, err := st.MetricSummariesForRuns(ctx, ids)
 	if err != nil {
 		return
 	}
 	byTask := map[string]map[string]float64{}
 	for _, row := range rows {
-		if byTask[row.TaskID] == nil {
-			byTask[row.TaskID] = map[string]float64{}
+		if byTask[row.RunID] == nil {
+			byTask[row.RunID] = map[string]float64{}
 		}
-		byTask[row.TaskID][row.Key] = row.Last
+		byTask[row.RunID][row.Key] = row.Last
 	}
 	for i := range views {
 		if metrics, ok := byTask[views[i].ID]; ok {
@@ -897,43 +978,4 @@ func sectionOrUnsorted(name string) string {
 		return store.SectionUnsorted
 	}
 	return name
-}
-
-// fillLegacyRunNames gives pre-rc6 tasks the run names their stored config
-// plans (the same names `runq export` writes), so every view agrees.
-func fillLegacyRunNames(configJSON string, views []TaskView) {
-	missing := false
-	for _, v := range views {
-		if v.RunName == "" {
-			missing = true
-			break
-		}
-	}
-	if !missing {
-		return
-	}
-	var cfg job.JobConfig
-	_ = json.Unmarshal([]byte(configJSON), &cfg)
-	params := make([]job.TaskParams, len(views))
-	for i, v := range views {
-		params[i] = job.TaskParams(v.Params)
-	}
-	names := job.LegacyRunNames(&cfg, params)
-	for i := range views {
-		if views[i].RunName == "" {
-			views[i].RunName = names[i]
-		}
-	}
-}
-
-// numberVersions sets each view's version number within its cell; views and
-// tasks are parallel.
-func numberVersions(views []TaskView, tasks []store.TaskRow) {
-	n := make(map[string]int, len(tasks))
-	for _, t := range tasks {
-		n[t.ID] = t.Version
-	}
-	for i := range views {
-		views[i].Version = n[views[i].ID]
-	}
 }

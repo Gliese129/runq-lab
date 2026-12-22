@@ -95,6 +95,14 @@ func TestExactHistoryCurvesInFirstLoggedOrder(t *testing.T) {
 			t.Fatalf("pass %d: curves in order %s, want first-logged order", pass, got)
 		}
 	}
+	// Only the named ones, each whole; an unknown name is simply not there.
+	h, err := QueryCurves(context.Background(), rfs.NewLocalFS(), dir, []string{"train/reward", "nope"}, 400)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(h.Series) != 1 || h.Series[0].Key != "train/reward" || len(h.Series[0].Step) != 2 {
+		t.Fatalf("named curves: %+v", h.Series)
+	}
 }
 
 // Curves are drawn honestly: a null value (NaN/Inf from the SDK) stays in the

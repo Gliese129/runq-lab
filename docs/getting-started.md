@@ -1,4 +1,4 @@
-# Getting started — your first ablation sweep
+# Getting started — your first study
 
 This walkthrough uses an SGE/UGE cluster (TSUBAME); Slurm and PBS differ only
 in the target preset. For a local GPU machine see the last section.
@@ -13,8 +13,8 @@ runq doctor
 ```
 
 The installer replaces only the `runq` binary; configuration and the database
-are untouched. Re-run `runq serve restart` and `runq skill install` after
-every upgrade.
+are untouched. Run `runq serve restart` and `runq skill install` after every
+upgrade.
 
 ## 2. Add the cluster
 
@@ -35,8 +35,7 @@ IdentityAgent, and ProxyJump/ProxyCommand. See [hpc.md](./hpc.md).
 # project.yaml
 project_name: grpo
 target: tsubame
-working_dir: /gs/fs/me/grpo            # code on the cluster; tasks run from here
-command: python train.py
+working_dir: /gs/fs/me/grpo            # code on the cluster; runs start here
 environment: { HF_HOME: /gs/bs/me/hf }
 defaults: { gpus_per_task: 2, timeout: 12h }
 ```
@@ -45,83 +44,97 @@ defaults: { gpus_per_task: 2, timeout: 12h }
 runq project project.yaml
 ```
 
-One project per code base. Later changes: edit the file and pass
-`--project-file project.yaml` on the next submit.
+One project per code base. After editing the file, run the command again.
 
-## 4. Read parameters in code
+## 4. Write the script
 
 ```python
 # train.py
-import runq
+import argparse, runq
+
+p = argparse.ArgumentParser()
+p.add_argument("--kl", type=float, default=0.0)
+p.add_argument("--seed", type=int, default=0)
+args = p.parse_args()
 
 ctx = runq.context()
-kl = ctx.params.get("kl", 0.0)          # swept value, or the default when run by hand
-seed = ctx.params.get("seed", 0)
 ...
 runq.log({"loss": loss}, step=step)               # dashboard curves
-runq.result({"acc": acc}, kl=kl, seed=seed)          # one comparable row per cell
-# outputs → ctx.output_dir, checkpoints → ctx.checkpoint_dir (kept across retries)
+runq.result({"acc": acc}, section="val")          # the row the table shows
+# outputs → ctx.output_dir, checkpoints → ctx.checkpoint_dir
 ```
 
-No argparse plumbing is needed: every swept value is in `ctx.params`. Outside
-runq the same script still runs (`ctx.params` is empty, defaults apply).
+It is an ordinary script: without runq it runs the same and writes its records
+to the current directory. For a quick try-out, `ctx.params.get("kl", 0.0)` reads a
+param without a flag.
 
-## 5. Describe the experiment
+## 5. Describe the study
 
 ```yaml
-# job.yaml
+# flows/kl.yaml
 project: grpo
-name: kl ablation                        # first column of runq ps; rename any time
-fixed_params: { model: qwen3-8b }        # same in every task
-sweep:
-  - method: grid                         # cross product
-    parameters: { kl: [0.0, 0.05, 0.1], seed: [1, 2] }
+params: { group: my-group, node_kind: node_f, h_rt: "12:00:00" }   # read by submit_template
+steps:
+  train:
+    into: train                                    # the table its cells fill
+    sweep: { kl: [0.0, 0.05, 0.1], seed: [1, 2] }  # 6 cells
+    command: python train.py --kl {{kl}} --seed {{seed}}
+  eval:
+    into: eval
+    params: { node_kind: node_q, h_rt: "1:00:00" }
+    sweep: { run: "@train[*]", bench: [math, code] }
+    command: python eval.py --ckpt {{run}}/checkpoints/last --bench {{bench}}
 ```
 
-A resume or the same cells on a reservation go into the same experiment with
-`runq draft job.yaml --into <ex…>` (same cell names: each becomes the cell's next
-version); a draft may set its own `command:`, `target:` or `overrides:`. A smoke
-test is a small experiment in the `smoke` section. None of these is another
-project.
+`"@train[*]"` gives one eval cell per train run. Each starts when its train run
+has succeeded, with that run's directory in `{{run}}`, and has `kl` and `seed` as
+columns of its own. [configuration.md](./configuration.md) has every field.
 
 ## 6. Draft, then submit
 
 ```bash
-runq draft job.yaml
+runq draft flows/kl.yaml
 ```
 
-The draft is the plan itself: `kl(3) × seed(2) = 6 tasks`, the target, a table
-of the runs, the generated `run.sh` and the exact `qsub` line, and which params
-reach the code only via `ctx.params`. It submits nothing and is kept as `dr…`.
-Change it with `runq draft edit dr…` (opens `$EDITOR`). At a terminal you can
-also run `runq submit job.yaml` to see the same plan and press `s` to submit,
-`e` to edit or `q` to keep it as a draft. When it looks right:
+The draft is what submitting would do: the graph, `train ×6 → eval ×12`, each run
+with the reason it runs, a sample command per step, the checks. It submits
+nothing. `runq show dr-… --preview` adds the `run.sh` and the exact `qsub` line.
+When it looks right:
 
 ```bash
-runq submit dr… --json      # {"job_id": "ex…", "total_tasks": 6}
+runq submit dr-… --note "first pass"
 ```
+
+The result is a flow run, `fr-…`. A draft lives for an hour without activity; after
+that, draft the file again. At a terminal, `runq submit flows/kl.yaml` shows the
+same plan and waits for a key.
 
 ## 7. Watch
 
 ```bash
-runq ps <job_id> --json                    # task states (cached; add --fresh to probe now)
-runq logs <task_id> --grep 'loss' -n 20    # last matching lines, grepped on the cluster
-runq show <task_id>                        # status, times, links (--detail: command, dirs, scheduler id)
-runq view --experiment <job_id>                   # results from runq.result, a view per section
+runq ps fr-…                        # each run: status, what it waits on, its cell
+runq wait fr-… --max 8h             # returns when something changes, fails or ends
+runq logs tk-… --grep 'loss' -n 20  # last matching lines, grepped on the cluster
+runq show ex-…                      # the table and its cells
+runq view --experiment ex-…         # results written by runq.result
 ```
 
-The dashboard shows the same experiments, logs, curves and results. `pending` means
-the cluster is queueing the version.
+`ps` reads what runq knows; add `--fresh` to ask the cluster now. The dashboard
+shows the same graph, logs, curves and results.
 
-## 8. When something goes wrong
+## 8. Change something
+
+Edit the file and draft it again. Add `seed: [1, 2, 3]` and the draft reuses the runs
+that succeeded and starts the new ones. After a failure:
 
 ```bash
-runq draft job.yaml         # fix the cause, draft again, then submit the new draft
-runq kill <job_id>            # stop a whole job
+runq draft --from fr-…              # the failed runs and what reads them
+runq kill fr-…                      # stop a whole flow run
 ```
 
-Every submit/kill with the fully rendered command and the scheduler's raw
-reply is in `~/.runq/logs/runq.log`. Common errors and fixes:
+What counts as "the same run" is in [concepts.md](./concepts.md#reuse).
+Every submit and kill, with the rendered command and the scheduler's raw reply,
+is in `~/.runq/logs/runq.log`. Common errors and fixes:
 `runq skill show references/troubleshooting.md`.
 
 ## Where things live
@@ -130,14 +143,13 @@ reply is in `~/.runq/logs/runq.log`. Common errors and fixes:
 |---|---|
 | `~/.runq/config.yaml` | Global config and targets |
 | `~/.local/share/runq/` | Service data: database, logs, socket (`runq serve status` prints them) |
-| `<data>/<project_id>/<job_id>/<task_id>/` | Version workspace: log, `params.json`, `metrics.jsonl`, `results.jsonl`, `outputs/`, `checkpoints/`, `run.sh`, `status.json` |
+| `<data>/<pj-…>/<fr-…>/<tk-…>/` | A run's directory: `params.json`, `metrics.jsonl`, `results.jsonl`, `outputs/`, `checkpoints/`, `run.sh`, `status.json` |
 
 `<data>` is `<working_dir>/.runq` unless the target sets `data_path` (e.g. a
-bulk-storage disk; `<working_dir>/.runq/<project_id>` then links there). Don't
-parse these paths — use `--json`.
+bulk-storage disk). In a flow file use `{{@step}}` and `{{@tk-…}}` instead of these
+paths; from scripts, `--json`.
 
-When a run is truly over: `runq clean --experiment <job_id> --show`, then `-y`
-(irreversible: task directories, outputs and checkpoints are deleted).
+`runq clean --run tk-… --show` previews a deletion; `--yes` does it, for good.
 
 ## Local GPU machine
 

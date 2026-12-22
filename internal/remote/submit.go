@@ -11,24 +11,29 @@ import (
 	"time"
 
 	"github.com/gliese129/runq-lab/internal/config"
-	"github.com/gliese129/runq-lab/internal/job"
 	"github.com/gliese129/runq-lab/internal/preflight"
 	"github.com/gliese129/runq-lab/internal/project"
 	"github.com/gliese129/runq-lab/internal/rfs"
 	"github.com/gliese129/runq-lab/internal/store"
 	"github.com/gliese129/runq-lab/internal/submitplan"
-	"github.com/gliese129/runq-lab/internal/tags"
 	"github.com/gliese129/runq-lab/internal/utils"
 	"github.com/gliese129/runq-lab/internal/workspace"
 )
 
-// SubmitOpts carries per-call submit options, mirroring service.SubmitJobOpts on
-// the daemon side so the two backends stay symmetric.
+// SubmitOpts carries per-call submit options.
 type SubmitOpts struct {
 	// Preflight, when non-nil, receives the (warning-only) preflight report.
 	Preflight *preflight.Report
-	// Append, when non-nil, receives what an append (jobCfg.Into) did.
-	Append *job.AppendSummary
+}
+
+// FlowRunRequest is one flow run to prepare: the store submission (flow,
+// tables, steps, the new runs' identity fields, reused members, inputs),
+// the new runs to plan, and the flow's shared params (setup_command).
+type FlowRunRequest struct {
+	Submission   *store.FlowRunSubmission
+	Plan         submitplan.Request
+	SharedParams map[string]any
+	FlowName     string // the 0-<name> marker of the flow run directory
 }
 
 // Submit compiles the job into a Plan (shared kernel), then for each task:
@@ -49,15 +54,21 @@ func renderSubmitCmd(tmpl string, t submitplan.PlannedTask, plan submitplan.Plan
 
 func submitTemplateVars(t submitplan.PlannedTask, plan submitplan.Plan, runsh string) map[string]string {
 	vars := map[string]string{
-		"run_sh":   runsh,
-		"gpus":     strconv.Itoa(t.GPUsNeeded),
-		"timeout":  strconv.Itoa(t.Timeout),
-		"job_id":   plan.JobID,
-		"task_id":  t.TaskID,
-		"task_dir": t.TaskDir,
-		"name":     t.Name,
-		"project":  plan.Project,
-		"log_path": t.LogPath,
+		"run_sh":      runsh,
+		"gpus":        strconv.Itoa(t.GPUsNeeded),
+		"timeout":     strconv.Itoa(t.Timeout),
+		"job_id":      plan.FlowRunID,
+		"flow_run_id": plan.FlowRunID,
+		"run_id":      t.TaskID,
+		"step":        t.Step,
+		"task_id":     t.TaskID,
+		"task_dir":    t.TaskDir,
+		"name":        t.Name,
+		"project":     plan.Project,
+		"log_path":    t.LogPath,
+		// {{deps}} only lives in [[...]] segments: empty drops the segment.
+		// Launch fills the real job ids into submit.deps.cmd (deps.go).
+		utils.DepsVar: "",
 	}
 	for name, value := range t.Params {
 		if value == nil {
@@ -109,7 +120,7 @@ func printPreflight(r preflight.Report) {
 // env may still differ from compute nodes.
 func (b *Backend) planDeps() submitplan.Deps {
 	return submitplan.Deps{
-		IDGen:                 utils.GenerateTaskID,
+		IDGen:                 utils.GenerateRunID,
 		PreflightDisableLocal: b.Cfg.PreflightLocal != nil && !*b.Cfg.PreflightLocal,
 		PreflightScope:        fmt.Sprintf("on %s login node", b.Cfg.Name),
 		PreflightFS:           b.FS,
@@ -172,19 +183,31 @@ func (b *Backend) WorkspaceRoot(ctx context.Context, proj *project.Config, mater
 	return projRoot, nil
 }
 
-func (b *Backend) Prepare(ctx context.Context, jobCfg job.JobConfig, proj *project.Config, opts SubmitOpts) (jobID string, rows []store.TaskRow, err error) {
-	// Satisfy the jobs.project_name foreign key: ensure the project exists in
-	// the HPC store. Add-if-missing covers both "resolved from registry" and
-	// "loaded from a file" callers.
+// FlowRunRoot is where a flow run's run directories live on this target:
+// <project root>/<fr-…>.
+func (b *Backend) FlowRunRoot(ctx context.Context, proj *project.Config, flowRunID string, materialize bool) (string, error) {
+	root, err := b.WorkspaceRoot(ctx, proj, materialize)
+	if err != nil {
+		return "", err
+	}
+	return path.Join(root, flowRunID), nil
+}
+
+// PrepareFlowRun does everything up to (but NOT including) the external
+// submission: plan, validate, one-shot setup, run directories, run.sh,
+// submit.cmd, then one atomic store transaction for the flow run. The
+// returned rows are the new runs, ready to be queued; the submission
+// itself happens per run in Launcher.Launch.
+func (b *Backend) PrepareFlowRun(ctx context.Context, req FlowRunRequest, proj *project.Config, opts SubmitOpts) ([]store.Run, error) {
 	reg := project.NewRegistry(b.Store.DB()).WithFSRouter(func(target string) rfs.FS {
 		if target == b.Cfg.Name {
 			return b.FS
 		}
-		return nil // not ours: local fallback (fault-tolerant)
+		return nil
 	})
 	if _, gerr := reg.Get(ctx, proj.ProjectName); gerr != nil {
 		if aerr := reg.Add(ctx, *proj); aerr != nil {
-			return "", nil, fmt.Errorf("register project %q: %w", proj.ProjectName, aerr)
+			return nil, fmt.Errorf("register project %q: %w", proj.ProjectName, aerr)
 		}
 	}
 	if proj.ID == "" {
@@ -192,186 +215,196 @@ func (b *Backend) Prepare(ctx context.Context, jobCfg job.JobConfig, proj *proje
 			proj.ID = got.ID
 		}
 	}
-	// THE submit precondition (exists + not archived, fail-closed) lives in
-	// one place — see Registry.RequireSubmittable.
 	if err := reg.RequireSubmittable(ctx, proj.ProjectName); err != nil {
-		return "", nil, err
+		return nil, err
 	}
-
-	projRoot, err := b.WorkspaceRoot(ctx, proj, false)
+	sub := req.Submission
+	frID := sub.FlowRun.ID
+	frRoot, err := b.FlowRunRoot(ctx, proj, frID, false)
 	if err != nil {
-		return "", nil, fmt.Errorf("resolve workspace root: %w", err)
+		return nil, fmt.Errorf("resolve workspace root: %w", err)
 	}
-	planCfg := jobCfg
-	planCfg.NormalizeLegacy()
-	batchName := planCfg.Name
-	// An append reuses the job's id and directory; its tasks keep the
-	// job's first name as their W&B group.
-	var into *appendTarget
-	if jobCfg.Into != "" {
-		defer lockAppend(jobCfg.Into)()
-		if into, err = b.loadAppendTarget(ctx, jobCfg.Into, proj.ProjectName); err != nil {
-			return "", nil, err
-		}
-		planCfg.Name = into.first.Name
-	}
-	jobID = utils.GenerateJobID()
-	// The DB stores full paths (never re-derived from id); the directory
-	// is the id, the 0-<name> marker inside it is for humans.
-	jobRoot := path.Join(projRoot, jobID)
-	if into != nil {
-		jobID, jobRoot = into.job.ID, path.Join(projRoot, into.job.ID)
-		// next to the earlier versions while they are under today's
-		// storage root; after a data_path move, the fresh directory
-		if into.root != "" && strings.HasPrefix(into.root+"/", projRoot+"/") {
-			jobRoot = into.root
-		}
-	}
-
 	deps := b.planDeps()
-	deps.JobID = jobID
-	deps.Paths = submitplan.Paths{WorkspaceRoot: jobRoot, LogRoot: jobRoot}
-	plan, err := submitplan.Build(ctx, planCfg, proj, deps)
+	deps.Paths = submitplan.Paths{WorkspaceRoot: frRoot, LogRoot: frRoot}
+	plan, err := submitplan.Build(ctx, req.Plan, proj, deps)
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
 	b.addShellSyntax(ctx, &plan)
 	printPreflight(plan.Preflight)
 	if opts.Preflight != nil {
 		*opts.Preflight = plan.Preflight
 	}
-
-	if into != nil {
-		summary, err := classifyAppend(&plan, into, jobCfg.Rerun)
-		if err != nil {
-			return "", nil, err
-		}
-		if opts.Append != nil {
-			*opts.Append = summary
-		}
-		if summary.Submits() == 0 {
-			return jobID, nil, job.NothingToAppendError(summary)
-		}
+	exec, err := b.submissionExec(ctx, sub, plan.Tasks)
+	if err != nil {
+		return nil, err
 	}
-
-	// A plan with zero tasks means the sweep expanded to nothing — a config
-	// mistake, surfaced as a validation error before anything persists.
-	if len(plan.Tasks) == 0 {
-		return "", nil, fmt.Errorf("sweep expands to zero tasks — check sweep parameters (nothing would be submitted)")
+	exs, packs, err := planExec(plan.Tasks, exec)
+	if err != nil {
+		return nil, err
 	}
-
-	// Fail-fast template validation: render the submit command for the
-	// first task BEFORE anything is persisted or submitted. A missing
-	// {{param.*}} must abort with zero residue and a fix-it hint, not die
-	// mid-loop with the job row already inserted.
-	if len(plan.Tasks) > 0 {
-		if _, err := renderSubmitCmd(b.Cfg.SubmitTemplate, plan.Tasks[0], plan, "<run_sh>"); err != nil {
-			return "", nil, fmt.Errorf("%w\n%s", err, submitTemplateParamHint)
-		}
+	if err := checkPacks(b.Cfg, plan.Tasks, packs); err != nil {
+		return nil, err
 	}
-
-	// One-shot job setup (e.g. model pre-download on the login node).
-	// Runs before any DB row or cluster submission — failure leaves nothing.
-	// The prelude is the SAME environment preflight probed and run.sh will
-	// export (env_setup + .env + merged env + HOME) — Codex r2 #3.
-	if err := submitplan.RunSetup(ctx, proj, jobCfg, b.FS, b.envPrelude(plan.Env)); err != nil {
-		return "", nil, err
+	// Fail fast on the submit template before anything persists.
+	if _, err := renderSubmitCmd(b.Cfg.SubmitTemplate, plan.Tasks[0], plan, "<run_sh>"); err != nil {
+		return nil, fmt.Errorf("%w\n%s", err, submitTemplateParamHint)
 	}
+	if err := submitplan.RunSetup(ctx, proj, req.SharedParams, b.FS, b.envPrelude(plan.Env)); err != nil {
+		return nil, err
+	}
+	if _, err := b.FlowRunRoot(ctx, proj, frID, true); err != nil {
+		return nil, fmt.Errorf("prepare workspace root: %w", err)
+	}
+	if err := b.FS.MkdirAll(frRoot, 0o755); err != nil {
+		return nil, fmt.Errorf("create flow run directory: %w", err)
+	}
+	_ = workspace.WriteMarker(ctx, b.FS, frRoot, req.FlowName)
 
 	now := time.Now()
-	jobCfg.Command = plan.CommandTemplate
-	jobCfg.Target = b.Cfg.Name
-	jobCfg.EffectiveConfig = plan.EffectiveConfig
-	jobCfg.SchedulerParams = append([]string{}, plan.SchedulerParams...)
-	jobCfg.InfraParams = append([]string(nil), plan.InfraParams...)
-	cfgJSON, err := json.Marshal(jobCfg)
-	if err != nil {
-		return "", nil, fmt.Errorf("marshal job config: %w", err)
-	}
-	jobTags, err := tags.Normalize(jobCfg.Tags)
-	if err != nil {
-		return "", nil, err
-	}
-	jobRow := store.JobRow{
-		ID: plan.JobID, ProjectName: plan.Project, Description: plan.Description,
-		Name: plan.Name, Tags: jobTags, SectionID: jobCfg.SectionID, DraftID: jobCfg.DraftID, ConfigJSON: string(cfgJSON), Status: "pending",
-		TotalTasks: len(plan.Tasks), Target: b.Cfg.Name, CreatedAt: now,
-	}
-
-	if _, err := b.WorkspaceRoot(ctx, proj, true); err != nil {
-		return "", nil, fmt.Errorf("prepare workspace root: %w", err)
-	}
-	if err := b.FS.MkdirAll(jobRoot, 0o755); err != nil {
-		return "", nil, fmt.Errorf("create job directory: %w", err)
-	}
-	if into == nil || jobRoot != into.root { // a new experiment, or its first submission to this directory
-		_ = workspace.WriteMarker(ctx, b.FS, jobRoot, plan.Name)
-	}
-
-	for _, t := range plan.Tasks {
+	byID := make(map[string]store.Run, len(plan.Tasks))
+	var rows []store.Run
+	for i, t := range plan.Tasks {
+		ex := exs[i]
 		if err := workspace.EnsureTaskDirs(ctx, b.FS, t.Env); err != nil {
-			return plan.JobID, rows, fmt.Errorf("prepare directories for %s: %w", t.TaskID, err)
+			return nil, fmt.Errorf("prepare directories for %s: %w", t.TaskID, err)
 		}
-		// Local prep + template render first: these have no external side effect,
-		// so a failure here aborts before any cluster job or DB row exists.
 		if err := workspace.WriteFS(b.FS, t.TaskDir, t.Params, plan.Wandb, plan.Name); err != nil {
-			return plan.JobID, rows, fmt.Errorf("prepare workspace for %s: %w", t.TaskID, err)
+			return nil, fmt.Errorf("prepare workspace for %s: %w", t.TaskID, err)
 		}
 		runsh := path.Join(t.TaskDir, runScriptName)
-		if err := b.FS.WriteFile(runsh, []byte(b.buildRunScript(t, plan)), 0o755); err != nil {
-			return plan.JobID, rows, fmt.Errorf("write run.sh for %s: %w", t.TaskID, err)
+		if err := b.FS.WriteFile(runsh, []byte(b.buildRunScriptWith(t, plan, ex)), 0o755); err != nil {
+			return nil, fmt.Errorf("write run.sh for %s: %w", t.TaskID, err)
 		}
-		cmd, renderedParams, err := utils.RenderSubmitWithParams(b.Cfg.SubmitTemplate, submitTemplateVars(t, plan, runsh))
-		if err != nil {
-			return plan.JobID, rows, fmt.Errorf("render submit_template for %s: %w", t.TaskID, err)
+		var renderedParams []string
+		if ex.Pack == nil || ex.Pack.Leader { // a pack's other runs ride on its leader's job
+			var members []submitplan.PlannedTask
+			if ex.Pack != nil {
+				for _, j := range packs[ex.Pack.ID] {
+					members = append(members, plan.Tasks[j])
+				}
+			}
+			if renderedParams, err = b.writeSubmitCmds(t, plan, runsh, ex, members, exs, packs); err != nil {
+				return nil, err
+			}
 		}
-		fullCmd := b.envPrelude(plan.Env).Render() + cmd
-
-		// Persist the rendered command next to run.sh. The scheduler-driven
-		// launch path (remote.Launcher) replays this file verbatim, so retries
-		// re-run exactly what was validated here. 0o600: may embed env values.
-		if err := b.FS.WriteFile(path.Join(t.TaskDir, submitCmdFileName), []byte(fullCmd), 0o600); err != nil {
-			return plan.JobID, rows, fmt.Errorf("write submit.cmd for %s: %w", t.TaskID, err)
-		}
-
-		// Build the complete ledger image in memory. No external submission can
-		// happen until the job and every pending task commit together below.
-		row := planToTaskRow(t, plan, now, "", b.Cfg.Name, b.generation())
+		row := planToRun(t, plan, now, b.Cfg.Name, b.generation())
 		row.Location = b.Location
 		row.MaxInflightExempt = slices.ContainsFunc(b.Cfg.MaxInflightExemptParams, func(param string) bool {
 			return slices.Contains(renderedParams, param)
 		})
-		rows = append(rows, row)
+		byID[row.ID] = row
 	}
-
-	if into != nil {
-		jobCfg.Name = batchName
-		batchJSON, _ := json.Marshal(jobCfg)
-		batch := store.JobBatch{JobID: jobID, SubmittedAt: now, Name: batchName, Description: plan.Description,
-			Command: plan.CommandTemplate, Target: b.Cfg.Name, ConfigJSON: string(batchJSON), DraftID: jobCfg.DraftID,
-			Expect: make(map[string]string, len(into.tasks))}
-		for _, t := range into.tasks {
-			batch.Expect[t.ID] = t.Status
+	// One scheduler job has one name and one slot policy: its leader's.
+	for _, members := range packs {
+		lead := byID[plan.Tasks[members[0]].TaskID]
+		for _, j := range members {
+			row := byID[plan.Tasks[j].TaskID]
+			row.SchedName = packName(plan.Tasks[members[0]], len(members))
+			row.MaxInflightExempt = lead.MaxInflightExempt
+			byID[row.ID] = row
 		}
-		seq, err := b.Store.AppendTasks(ctx, batch, rows)
-		if err != nil {
-			return jobID, nil, fmt.Errorf("append tasks to %s: %w", jobID, err)
-		}
-		if opts.Append != nil {
-			opts.Append.Batch = seq
-		}
-		return jobID, rows, nil
 	}
-
-	// Admission is one publication boundary: callers may enqueue only after
-	// every task exists durably. A task insert or commit failure rolls back the
-	// job row and all preceding task rows, satisfying the A1 DFA invariant.
-	if err := b.Store.InsertJobWithTasks(ctx, &jobRow, rows); err != nil {
-		return plan.JobID, nil, fmt.Errorf("persist job and tasks atomically: %w", err)
+	// Merge the execution fields into the submission's runs (which carry
+	// the identity: step, cell key, template, shard, table).
+	for i := range sub.New {
+		r := &sub.New[i].Run
+		exec, ok := byID[r.ID]
+		if !ok {
+			return nil, fmt.Errorf("run %s was not planned", r.ID)
+		}
+		exec.Step, exec.CellKey, exec.Template = r.Step, r.CellKey, r.Template
+		exec.ShardIndex, exec.ShardCount, exec.SchedJobID = r.ShardIndex, r.ShardCount, r.SchedJobID
+		*r = exec
 	}
-
-	return plan.JobID, rows, nil
+	if err := b.Store.InsertFlowRun(ctx, sub); err != nil {
+		return nil, fmt.Errorf("persist flow run %s: %w", frID, err)
+	}
+	for _, nr := range sub.New {
+		rows = append(rows, nr.Run)
+	}
+	return rows, nil
 }
+
+// writeSubmitCmds renders and persists a run's submit commands: submit.cmd,
+// which the launcher replays verbatim so retries re-run exactly what was
+// validated here, and, when the target's scheduler can hold the run for its
+// upstreams, submit.deps.cmd with the job ids left for Launch. A pack leader
+// submits pack.sh, which runs every member in order. 0o600: commands may
+// embed env values.
+func (b *Backend) writeSubmitCmds(t submitplan.PlannedTask, plan submitplan.Plan, runsh string, ex RunExec,
+	members []submitplan.PlannedTask, exs []RunExec, packs map[string][]int) ([]string, error) {
+	vars := submitTemplateVars(t, plan, runsh)
+	ups := ex.Upstreams
+	if len(members) > 0 {
+		memberRunSh := make([]string, len(members))
+		memberIDs := make([]string, len(members))
+		memberUps := map[string][]Upstream{}
+		for i, m := range members {
+			memberRunSh[i] = path.Join(m.TaskDir, runScriptName)
+			memberIDs[i] = m.TaskID
+		}
+		for _, j := range packs[ex.Pack.ID] {
+			memberUps[plan.Tasks[j].TaskID] = exs[j].Upstreams
+		}
+		packSh := path.Join(t.TaskDir, packScriptName)
+		if err := b.FS.WriteFile(packSh, []byte(packScript(memberRunSh)), 0o755); err != nil {
+			return nil, fmt.Errorf("write %s for %s: %w", packScriptName, t.TaskID, err)
+		}
+		packVars(vars, t, members)
+		ups = packUpstreams(memberIDs, memberUps)
+	}
+	prelude := b.envPrelude(plan.Env).Render()
+	cmd, renderedParams, err := utils.RenderSubmitWithParams(b.Cfg.SubmitTemplate, vars)
+	if err != nil {
+		return nil, fmt.Errorf("render submit_template for %s: %w", t.TaskID, err)
+	}
+	if err := b.FS.WriteFile(path.Join(t.TaskDir, submitCmdFileName), []byte(prelude+cmd), 0o600); err != nil {
+		return nil, fmt.Errorf("write submit.cmd for %s: %w", t.TaskID, err)
+	}
+	if len(ups) > 0 && b.Cfg.SupportsDeps() {
+		vars[utils.DepsVar] = depsToken
+		depsCmd, err := utils.RenderSubmit(b.Cfg.SubmitTemplate, vars)
+		if err != nil {
+			return nil, fmt.Errorf("render submit_template with dependencies for %s: %w", t.TaskID, err)
+		}
+		if err := b.FS.WriteFile(path.Join(t.TaskDir, submitDepsCmdFileName), []byte(prelude+depsCmd), 0o600); err != nil {
+			return nil, fmt.Errorf("write %s for %s: %w", submitDepsCmdFileName, t.TaskID, err)
+		}
+	}
+	return renderedParams, nil
+}
+
+// planExec asks exec for every run's RunExec and groups packs (pack id →
+// member indexes, in plan order). Each pack needs exactly one leader, its
+// first run: that is the one the launcher looks for.
+func planExec(tasks []submitplan.PlannedTask, exec func(submitplan.PlannedTask) RunExec) ([]RunExec, map[string][]int, error) {
+	exs := make([]RunExec, len(tasks))
+	packs := map[string][]int{}
+	if exec == nil {
+		return exs, packs, nil
+	}
+	for i, t := range tasks {
+		exs[i] = exec(t)
+		if p := exs[i].Pack; p != nil {
+			if p.Leader != (len(packs[p.ID]) == 0) {
+				return nil, nil, fmt.Errorf("pack %s: its first run must be its leader", p.ID)
+			}
+			packs[p.ID] = append(packs[p.ID], i)
+		}
+	}
+	return exs, packs, nil
+}
+
+// packVars turns a leader's submit variables into its pack's.
+func packVars(vars map[string]string, lead submitplan.PlannedTask, members []submitplan.PlannedTask) {
+	vars["run_sh"] = path.Join(lead.TaskDir, packScriptName)
+	vars["name"] = packName(lead, len(members))
+	vars["timeout"] = strconv.Itoa(packTimeout(members))
+}
+
+// packName is the scheduler job name of a pack of n runs led by t.
+func packName(t submitplan.PlannedTask, n int) string { return fmt.Sprintf("%s-pack%d", t.Name, n) }
 
 // homeDirCached resolves the login node's absolute $HOME once per lane
 // (RQ-76 ①). Resolution happens where sshd sets HOME correctly; the value
@@ -412,8 +445,14 @@ func (b *Backend) homeDirCached() (string, error) {
 // wrapped by the kernel) is embedded verbatim, exactly as the daemon would exec
 // it.
 func (b *Backend) buildRunScript(t submitplan.PlannedTask, plan submitplan.Plan) string {
+	return b.buildRunScriptWith(t, plan, RunExec{})
+}
+
+// buildRunScriptWith is buildRunScript for a run with upstreams, a shard or
+// a place in a pack (RunExec).
+func (b *Backend) buildRunScriptWith(t submitplan.PlannedTask, plan submitplan.Plan, ex RunExec) string {
 	env := workspace.TaskEnv(workspace.Identity{
-		TaskID: t.TaskID, JobID: plan.JobID, Project: plan.Project, TaskDir: t.TaskDir,
+		TaskID: t.TaskID, JobID: plan.FlowRunID, ExperimentID: t.Env["RUNQ_EXPERIMENT_ID"], Project: plan.Project, TaskDir: t.TaskDir,
 		SweepKeys: plan.SweepKeys, JobName: plan.Name, WandbConfigured: plan.Wandb != nil,
 	}, t.Env, t.WorkingDir)
 	// A runqd-backed target injects RUNQ_SOCKET_PATH into the child process, so
@@ -433,6 +472,11 @@ func (b *Backend) buildRunScript(t submitplan.PlannedTask, plan submitplan.Plan)
 	// pyramid build. Absent = the step is skipped, everything else works.
 	if b.Cfg.RunqBin != "" {
 		env["RUNQ_BIN"] = b.Cfg.RunqBin
+	}
+	// A shard reads which slice of its cell it is from the environment.
+	if ex.Shard != nil {
+		env["RUNQ_SHARD"] = strconv.Itoa(ex.Shard.Index)
+		env["RUNQ_NUM_SHARDS"] = strconv.Itoa(ex.Shard.Count)
 	}
 
 	var s strings.Builder
@@ -462,13 +506,15 @@ func (b *Backend) buildRunScript(t submitplan.PlannedTask, plan submitplan.Plan)
 _RUNQ_EXEC_START=0
 _RUNQ_EXEC_FINISH=0
 _RUNQ_ACTIVITY_PID=
+_RUNQ_DETAIL=
 _runq_status() {
- printf '{"time_version":1,"status":"%s","exit_code":%s,"wrapper_started_at":%s,"execution_started_at":%s,"execution_finished_at":%s,"started_at":%s,"finished_at":%s}\n' "$1" "$2" "$_RUNQ_WRAPPER_START" "$_RUNQ_EXEC_START" "$_RUNQ_EXEC_FINISH" "$_RUNQ_EXEC_START" "$3" > "$STATUS_FILE.tmp" && mv "$STATUS_FILE.tmp" "$STATUS_FILE"
+ printf '{"time_version":1,"status":"%s","exit_code":%s,"wrapper_started_at":%s,"execution_started_at":%s,"execution_finished_at":%s,"started_at":%s,"finished_at":%s,"failure_detail":"%s"}\n' "$1" "$2" "$_RUNQ_WRAPPER_START" "$_RUNQ_EXEC_START" "$_RUNQ_EXEC_FINISH" "$_RUNQ_EXEC_START" "$3" "$_RUNQ_DETAIL" > "$STATUS_FILE.tmp" && mv "$STATUS_FILE.tmp" "$STATUS_FILE"
 }
 _runq_done() { if [ -n "$RUNQ_DONE_DIR" ]; then mkdir -p "$RUNQ_DONE_DIR" 2>/dev/null; : > "$RUNQ_DONE_DIR/$RUNQ_TASK_ID"; fi; }
 _runq_finish() {
  code=$1
- trap - EXIT TERM INT HUP
+ trap - EXIT
+ trap '' TERM INT HUP
  [ -z "$_RUNQ_ACTIVITY_PID" ] || kill "$_RUNQ_ACTIVITY_PID" 2>/dev/null || true
  _finish=$(date +%s)
  [ "$_RUNQ_EXEC_START" -eq 0 ] || _RUNQ_EXEC_FINISH=$_finish
@@ -481,8 +527,14 @@ _runq_finish() {
 trap '_runq_finish $?' EXIT
 trap 'exit 143' TERM INT HUP
 _runq_status running 0 0
-set -e
 `)
+	// Settle before any setup runs: a pack stopped before reaching this run,
+	// or an upstream that did not succeed (-hold_jid waits for the end only).
+	if ex.Pack != nil {
+		fmt.Fprintf(&s, "if [ -n \"$%s\" ]; then _RUNQ_DETAIL=%s; exit 143; fi\n", packSkipEnv, utils.ShellQuote(packSkippedDetail))
+	}
+	s.WriteString(upstreamCheckScript(b.Cfg.Name, ex.Upstreams))
+	s.WriteString("set -e\n")
 	// Record wrapper entrance and arm exit capture before environment setup.
 	s.WriteString(b.envPrelude(env).Render())
 	// Check the compute node too: never let W&B silently fall back to /tmp.
@@ -503,7 +555,10 @@ set -e
 	fmt.Fprintf(&s, "LOG_FILE=%s\n", logFileQuoted)
 	s.WriteString("_RUNQ_PREV_BYTES=0\n")
 	s.WriteString("_RUNQ_CUM_LINES=0\n")
-	s.WriteString("(while sleep 60; do\n")
+	// A wrapper that is SIGKILLed or exec'd into the command never runs its trap,
+	// so the sidecar also ends once the wrapper's pid ($$, not the subshell's) is
+	// gone. exec keeps the pid, so an exec'd command is still sampled.
+	s.WriteString("(while sleep 60 && kill -0 $$ 2>/dev/null; do\n")
 	s.WriteString(`  _CUR=$(stat -c%s "$LOG_FILE" 2>/dev/null || echo 0)` + "\n")
 	s.WriteString("  _D=$((_CUR - _RUNQ_PREV_BYTES))\n")
 	s.WriteString(`  [ "$_D" -gt 0 ] && _RUNQ_CUM_LINES=$((_RUNQ_CUM_LINES + \` + "\n")
@@ -525,25 +580,25 @@ set -e
 	return s.String()
 }
 
-// planToTaskRow maps a PlannedTask to a store.TaskRow for the HPC store. Status
-// starts "pending"; refresh advances it. EnvJSON holds the user/project env
-// (not RUNQ_*, which live in run.sh) to mirror the daemon's persisted shape.
-func planToTaskRow(t submitplan.PlannedTask, plan submitplan.Plan, now time.Time, extID, target, generation string) store.TaskRow {
+// planToRun maps a PlannedTask to a store.Run. Status starts "pending";
+// refresh advances it. EnvJSON holds the user/project env (not RUNQ_*,
+// which live in run.sh).
+func planToRun(t submitplan.PlannedTask, plan submitplan.Plan, now time.Time, target, generation string) store.Run {
 	paramsJSON, _ := json.Marshal(t.Params)
 	envJSON, _ := json.Marshal(t.Env)
-	return store.TaskRow{
-		ID: t.TaskID, RunName: t.RunName, JobID: plan.JobID, ProjectName: plan.Project,
+	return store.Run{
+		ID: t.TaskID, FlowRunID: plan.FlowRunID, ProjectName: plan.Project, Step: t.Step,
 		Command: t.Command, ParamsJSON: string(paramsJSON), GPUsNeeded: t.GPUsNeeded,
 		Status: "pending", LogPath: t.LogPath,
 		WorkingDir: t.WorkingDir, EnvJSON: string(envJSON),
 		UID: t.UID, Timeout: t.Timeout, EnqueuedAt: now,
-		TaskDir: t.TaskDir, ExternalID: extID, Target: target,
-		// RQ-75: stamp lane-generation ownership at creation — the row is
-		// born owned by the generation that will submit it.
+		TaskDir: t.TaskDir, Target: target,
+		ShardIndex: t.ShardIndex, ShardCount: t.ShardCount, SchedName: t.Name,
+		// RQ-75: the row is born owned by the generation that will submit it.
 		TargetGeneration: generation,
 	}
 }
 
 // submitTemplateParamHint follows a missing-{{param.*}} render error,
 // wherever the plan is rendered (draft preview or submit).
-const submitTemplateParamHint = "Hint: every {{param.NAME}} in submit_template must exist as a task param — add it to fixed_params (same value for all tasks) or to each row, or wrap the flag in [[...]] (e.g. [[-ar {{param.ar_id}}]]) to make it optional. Check with `runq draft <job.yaml>`"
+const submitTemplateParamHint = "Hint: every {{param.NAME}} in submit_template must be a param of the run — add it to the flow's params: (or the step's), or wrap the flag in [[...]] (e.g. [[-ar {{param.ar_id}}]]) to make it optional. Check with `runq draft <flow.yaml>`"

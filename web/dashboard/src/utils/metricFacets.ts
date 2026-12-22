@@ -110,7 +110,10 @@ export function initialSelection(names: readonly string[], max = 6): FacetSelect
   if (names.length === 0) return sel
   const { facets } = buildFacets(names)
   const leaves = facets[facets.length - 1].values
-  const leaf = PREFERRED.find((p) => leaves.includes(p)) ?? metricSplitter(names)([...names].sort()[0]).leaf
+  const word = (l: string, p: string) => l.toLowerCase().split(/[^a-z0-9]+/).includes(p)
+  const leaf = PREFERRED.find((p) => leaves.includes(p))
+    ?? PREFERRED.map((p) => leaves.find((l) => word(l, p))).find((l) => l !== undefined)
+    ?? metricSplitter(names)([...names].sort()[0]).leaf
   sel.set(-1, new Set([leaf]))
   for (const f of facets) {
     if (f.level < 0 || selectNames(names, sel).length <= max) continue

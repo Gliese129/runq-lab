@@ -2,7 +2,6 @@ package backend
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
@@ -12,7 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/gliese129/runq-lab/internal/job"
 	"github.com/gliese129/runq-lab/internal/logfile"
 	"github.com/gliese129/runq-lab/internal/project"
 	"github.com/gliese129/runq-lab/internal/rfs"
@@ -64,6 +62,9 @@ type MultiBackend struct {
 	// projectSyncMu serializes project-tree mirrors. A submit must never read
 	// a destination while another fan-out is halfway through replacing it.
 	projectSyncMu sync.Mutex
+	// draftBook holds the drafts (memory only; see drafts.go).
+	draftOnce sync.Once
+	draftBook *draftBook
 }
 
 // BeginRoutingUpdate excludes routed operations while the reconciler changes
@@ -273,38 +274,12 @@ func (m *MultiBackend) keepHistorical(name, generation string, be Backend) {
 	}
 	m.historical[name][generation] = be
 	m.mu.Unlock()
-	if lane, ok := be.(*SSHBackend); ok {
-		lane.StartFileScan(context.Background())
-	}
 }
 
 // routeFiles makes be's file scans follow filesLane.
 func (m *MultiBackend) routeFiles(be Backend) {
 	if lane, ok := be.(*SSHBackend); ok {
 		lane.router.Store(m)
-	}
-}
-
-// scanHistorical runs one job-files pass on each kept generation of the
-// targets — one experiment's (jobID), or every unarchived one ("") — for
-// a refresh: live lanes rescan in their own refresh.
-func (m *MultiBackend) scanHistorical(ctx context.Context, jobID string, targets ...string) {
-	m.mu.RLock()
-	var lanes []*SSHBackend
-	for _, target := range targets {
-		for _, be := range m.historical[target] {
-			if lane, ok := be.(*SSHBackend); ok {
-				lanes = append(lanes, lane)
-			}
-		}
-	}
-	m.mu.RUnlock()
-	for _, lane := range lanes {
-		if jobID != "" {
-			lane.ScanJobFiles(ctx, jobID)
-		} else {
-			lane.ScanFiles(ctx, true)
-		}
 	}
 }
 
@@ -478,7 +453,7 @@ func (m *MultiBackend) resolve(target string) (Backend, error) {
 // correctly kill/probe/read it. Settled generations use a quiesced historical
 // lane, never the current endpoint. Legacy rows use the active lane.
 func (m *MultiBackend) resolveTask(ctx context.Context, taskID string) (Backend, error) {
-	t, err := m.store.GetTask(ctx, taskID)
+	t, err := m.store.GetRun(ctx, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -488,7 +463,7 @@ func (m *MultiBackend) resolveTask(ctx context.Context, taskID string) (Backend,
 	return m.resolveTaskRow(t)
 }
 
-func (m *MultiBackend) resolveTaskRow(t *store.TaskRow) (Backend, error) {
+func (m *MultiBackend) resolveTaskRow(t *store.Run) (Backend, error) {
 	if t.TargetGeneration != "" {
 		if be, ok := m.retiringLane(t.Target, t.TargetGeneration); ok {
 			return be, nil
@@ -500,7 +475,7 @@ func (m *MultiBackend) resolveTaskRow(t *store.TaskRow) (Backend, error) {
 			// another generation's version on the active lane's filesystem:
 			// the active lane reads its files (a scheduler action on it is
 			// refused there, by generation)
-			if loc, ok := active.(interface{ Location() string }); ok && t.Location != "" && loc.Location() == t.Location {
+			if lane, ok := active.(interface{ readsFilesOf(store.Run) error }); ok && t.Location != "" && lane.readsFilesOf(*t) == nil {
 				if _, live := m.historicalLane(t.Target, t.TargetGeneration); !live {
 					return active, nil
 				}
@@ -514,39 +489,49 @@ func (m *MultiBackend) resolveTaskRow(t *store.TaskRow) (Backend, error) {
 	return m.resolve(t.Target)
 }
 
-// commandRules are the rules an experiment's commands render under
-// (job.CommandRules): the scheduler-only params its submissions recorded —
-// today's answer for targets when none did — and the project's flags.
-func (m *MultiBackend) commandRules(ctx context.Context, project string, batches []store.JobBatch, targets ...string) job.CommandRules {
-	rules := job.CommandRules{Exclude: job.SubmittedSchedulerParams(batchConfigJSON(batches))}
-	if rules.Exclude == nil {
-		rules.Exclude = m.schedulerParams(ctx, project, targets...)
+// paramUse says where each param of a run went: "scheduler" (only the
+// submit template reads it: scope external or a template reference),
+// "infra" (its command, but it changes only how the cell runs), "script".
+func (m *MultiBackend) paramUse(ctx context.Context, row store.Run, params map[string]any) map[string]string {
+	if len(params) == 0 {
+		return nil
 	}
-	// Infra: what the submissions recorded plus what the project declares
-	// now — versions of a cell may differ in either.
-	rules.Infra = job.SubmittedInfraParams(batchConfigJSON(batches))
-	if rules.Infra == nil {
-		rules.Infra = map[string]bool{}
+	external := map[string]bool{}
+	infra := map[string]bool{}
+	if proj, err := m.registry.GetCached(ctx, row.ProjectName); err == nil {
+		external, infra = proj.ExternalParams(), proj.InfraParams()
 	}
-	if proj, err := m.registry.GetCached(ctx, project); err == nil {
-		rules.Flags = proj.FlagParams()
-		for name := range proj.InfraParams() {
-			rules.Infra[name] = true
+	if be, ok := m.get(row.Target); ok {
+		if lane, ok := be.(flowLane); ok {
+			for _, n := range lane.SchedulerParamRefs() {
+				external[n] = true
+			}
 		}
 	}
-	return rules
+	out := make(map[string]string, len(params))
+	for name := range params {
+		switch {
+		case external[name]:
+			out[name] = "scheduler"
+		case infra[name]:
+			out[name] = "infra"
+		default:
+			out[name] = "script"
+		}
+	}
+	return out
 }
 
 // filesLane resolves the lane that reads and deletes t's files (logs,
 // curves, results, checkpoints): its routed lane, when that lane's
 // filesystem is the one the version was written on; ErrFilesElsewhere
 // otherwise. Every file access goes through here.
-func (m *MultiBackend) filesLane(t *store.TaskRow) (Backend, error) {
+func (m *MultiBackend) filesLane(t *store.Run) (Backend, error) {
 	be, err := m.resolveTaskRow(t)
 	if err != nil {
 		return nil, err
 	}
-	if lane, ok := be.(interface{ readsFilesOf(store.TaskRow) error }); ok {
+	if lane, ok := be.(interface{ readsFilesOf(store.Run) error }); ok {
 		if err := lane.readsFilesOf(*t); err != nil {
 			return nil, err
 		}
@@ -564,22 +549,22 @@ func laneFS(be Backend) rfs.FS {
 
 type artifactTaskGroup struct {
 	fs    rfs.FS
-	tasks []store.TaskRow
+	tasks []store.Run
 }
 
 // jobArtifactGroups partitions a job by its durable target generation and
 // resolves each partition to that generation's exact filesystem. A version
 // whose files no lane reads is left out of the groups. Group order follows
 // the first task occurrence so responses stay deterministic.
-func (m *MultiBackend) jobArtifactGroups(ctx context.Context, jobID string) (*store.JobRow, []store.TaskRow, []artifactTaskGroup, error) {
-	j, err := m.store.GetJob(ctx, jobID)
+func (m *MultiBackend) jobArtifactGroups(ctx context.Context, jobID string) (*store.FlowRun, []store.Run, []artifactTaskGroup, error) {
+	j, err := m.store.GetFlowRun(ctx, jobID)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	if j == nil {
 		return nil, nil, nil, fmt.Errorf("job %q: %w", jobID, ErrNotFound)
 	}
-	tasks, err := m.store.ListTasks(ctx, store.TaskFilter{JobID: jobID})
+	tasks, err := m.store.ListRuns(ctx, store.RunFilter{FlowRunID: jobID})
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -610,8 +595,8 @@ func (m *MultiBackend) jobArtifactGroups(ctx context.Context, jobID string) (*st
 }
 
 // storedJob reads the local snapshot even when its execution lane is unavailable.
-func (m *MultiBackend) storedJob(ctx context.Context, jobID string) (*store.JobRow, error) {
-	j, err := m.store.GetJob(ctx, jobID)
+func (m *MultiBackend) storedJob(ctx context.Context, jobID string) (*store.FlowRun, error) {
+	j, err := m.store.GetFlowRun(ctx, jobID)
 	if err != nil {
 		return nil, err
 	}
@@ -628,14 +613,14 @@ func (m *MultiBackend) storedJob(ctx context.Context, jobID string) (*store.JobR
 // primary is the active lane when present (the renderer for whole-job views),
 // otherwise the first live owner of a removed target.
 func (m *MultiBackend) jobOwningLanes(ctx context.Context, jobID string) (primary Backend, owners []Backend, err error) {
-	j, err := m.store.GetJob(ctx, jobID)
+	j, err := m.store.GetFlowRun(ctx, jobID)
 	if err != nil {
 		return nil, nil, err
 	}
 	if j == nil {
 		return nil, nil, fmt.Errorf("job %q: %w", jobID, ErrNotFound)
 	}
-	tasks, err := m.store.ListTasks(ctx, store.TaskFilter{JobID: jobID})
+	tasks, err := m.store.ListRuns(ctx, store.RunFilter{FlowRunID: jobID})
 	if err != nil {
 		return nil, nil, fmt.Errorf("list job %s generations: %w", jobID, err)
 	}
@@ -651,7 +636,7 @@ func (m *MultiBackend) jobOwningLanes(ctx context.Context, jobID string) (primar
 		}
 	}
 	for _, target := range targets {
-		var mine []store.TaskRow
+		var mine []store.Run
 		for _, t := range tasks {
 			if t.Target == target || t.Target == "" && target == j.Target {
 				mine = append(mine, t)
@@ -674,7 +659,7 @@ func (m *MultiBackend) jobOwningLanes(ctx context.Context, jobID string) (primar
 
 // targetOwners: the lanes of one target that own some of tasks — the active
 // lane, and any retiring generation still tracking one.
-func (m *MultiBackend) targetOwners(target string, tasks []store.TaskRow) (primary Backend, owners []Backend) {
+func (m *MultiBackend) targetOwners(target string, tasks []store.Run) (primary Backend, owners []Backend) {
 	m.mu.RLock()
 	active := m.targets[target]
 	retiring := make(map[string]Backend, len(m.retiring[target]))
@@ -730,7 +715,7 @@ func (m *MultiBackend) refreshJobGenerations(ctx context.Context, jobID string) 
 	}
 	var refreshErrs []error
 	for _, be := range owners {
-		if err := be.RefreshJob(ctx, jobID); err != nil {
+		if err := be.RefreshFlowRun(ctx, jobID); err != nil {
 			refreshErrs = append(refreshErrs, err)
 		}
 	}
@@ -832,48 +817,34 @@ func (m *MultiBackend) ReconcileAll(ctx context.Context) error {
 	return firstErr
 }
 
-func (m *MultiBackend) RefreshJob(ctx context.Context, jobID string) error {
+func (m *MultiBackend) RefreshFlowRun(ctx context.Context, jobID string) error {
 	m.routingMu.RLock()
 	defer m.routingMu.RUnlock()
-	// versions whose files a kept generation reads are refreshed too
-	if targets, err := m.store.JobTaskTargets(ctx, jobID); err == nil {
-		m.scanHistorical(ctx, jobID, targets...)
-	}
 	_, err := m.refreshJobGenerations(ctx, jobID)
 	return err
 }
 
-func (m *MultiBackend) renderJobRows(ctx context.Context, jobs []store.JobRow) ([]JobSummary, error) {
-	if len(jobs) == 0 {
-		return []JobSummary{}, nil
-	}
-	jobIDs := make([]string, len(jobs))
-	for i := range jobs {
-		jobIDs[i] = jobs[i].ID
-	}
-	tasks, err := m.store.ListTasksForJobs(ctx, jobIDs)
+func (m *MultiBackend) renderFlowRuns(ctx context.Context, frs []store.FlowRun) ([]FlowRunSummary, error) {
+	out, err := flowRunSummaries(ctx, m.store, frs)
 	if err != nil {
 		return nil, err
 	}
-	byJob := make(map[string][]store.TaskRow, len(jobs))
-	for i := range tasks {
-		byJob[tasks[i].JobID] = append(byJob[tasks[i].JobID], tasks[i])
-	}
-	out := make([]JobSummary, 0, len(jobs))
 	trouble := map[string]bool{}
-	for i := range jobs {
-		summary := BuildJobSummary(jobs[i], byJob[jobs[i].ID])
-		if !store.IsTerminalJobStatus(summary.Status) {
-			bad, seen := trouble[summary.Target]
-			if !seen {
-				bad = m.targetTrouble(ctx, summary.Target)
-				trouble[summary.Target] = bad
-			}
-			if bad {
-				summary.Stale = true
-			}
+	for i := range out {
+		if store.IsTerminalFlowRunStatus(out[i].Status) {
+			continue
 		}
-		out = append(out, summary)
+		bad, seen := trouble[out[i].Target]
+		if !seen {
+			bad = m.targetTrouble(ctx, out[i].Target)
+			trouble[out[i].Target] = bad
+		}
+		if bad {
+			out[i].Stale = true
+		}
+	}
+	if out == nil {
+		out = []FlowRunSummary{}
 	}
 	return out, nil
 }
@@ -904,156 +875,103 @@ func (m *MultiBackend) targetTrouble(ctx context.Context, name string) bool {
 	return false
 }
 
-// ListJobs renders the durable store, not the current lane registry. A target
-// may be removed and every one of its generations may be settled, but its job
-// history remains user data and must stay visible. Observation belongs to background workers.
-func (m *MultiBackend) ListJobs(ctx context.Context, projectScope string) ([]JobSummary, error) {
+// ListFlowRuns renders the durable store, not the current lane registry: a
+// removed target's history stays visible.
+func (m *MultiBackend) ListFlowRuns(ctx context.Context, projectScope string) ([]FlowRunSummary, error) {
 	m.routingMu.RLock()
 	defer m.routingMu.RUnlock()
-	rows, err := m.store.ListJobsVisible(ctx, projectScope, "")
+	rows, err := m.store.ListFlowRuns(ctx, store.FlowRunListOptions{Project: projectScope})
 	if err != nil {
 		return nil, err
 	}
-	jobs, err := m.renderJobRows(ctx, rows)
-	if err != nil {
-		return nil, err
-	}
-
-	return jobs, nil
+	return m.renderFlowRuns(ctx, rows)
 }
 
-// ListJobsForTarget has the same durable-history contract as ListJobs. An
-// absent active lane is not an absent target history.
-func (m *MultiBackend) ListJobsForTarget(ctx context.Context, target, projectScope string) ([]JobSummary, error) {
+// ListFlowRunsForTarget lists the flow runs with a run on target.
+func (m *MultiBackend) ListFlowRunsForTarget(ctx context.Context, target, projectScope string) ([]FlowRunSummary, error) {
 	m.routingMu.RLock()
 	defer m.routingMu.RUnlock()
-	rows, err := m.store.ListJobsVisible(ctx, projectScope, target)
+	rows, err := m.store.ListFlowRuns(ctx, store.FlowRunListOptions{Project: projectScope, Target: target})
 	if err != nil {
 		return nil, err
 	}
-	jobs, err := m.renderJobRows(ctx, rows)
+	return m.renderFlowRuns(ctx, rows)
+}
+
+// ListArchivedFlowRunsForTarget also survives target removal.
+func (m *MultiBackend) ListArchivedFlowRunsForTarget(ctx context.Context, target string) ([]FlowRunSummary, error) {
+	rows, err := m.store.ListFlowRuns(ctx, store.FlowRunListOptions{Target: target, Archived: "only"})
 	if err != nil {
 		return nil, err
 	}
-
-	return jobs, nil
+	return m.renderFlowRuns(ctx, rows)
 }
 
-// ListArchivedJobsForTarget also survives target removal.
-func (m *MultiBackend) ListArchivedJobsForTarget(ctx context.Context, target string) ([]JobSummary, error) {
-	rows, err := m.store.ListJobsArchived(ctx, "", target)
-	if err != nil {
-		return nil, err
-	}
-	return m.renderJobRows(ctx, rows)
-}
-
-// jobRules are the command rules of a job's submissions. Their Exclude is
-// what the submissions recorded as scheduler-only, so a later change of the
-// project or target does not regroup old cells; the current answer only for
-// an experiment submitted before runq kept it.
-func (m *MultiBackend) jobRules(ctx context.Context, j store.JobRow, tasks []store.TaskRow, batches []store.JobBatch) job.CommandRules {
-	targets := []string{j.Target}
-	for _, t := range tasks {
-		if t.Target != "" && t.Target != j.Target {
-			targets = append(targets, t.Target)
-		}
-	}
-	return m.commandRules(ctx, j.ProjectName, batches, targets...)
-}
-
-// JobSchedulerParams names the params of a job that do not make a cell —
-// external ones only the scheduler reads (walltime, reservation …) and infra
-// ones that change only how it runs: they say how a cell ran, not what it
-// is, so they are not part of what the experiment compares.
-func (m *MultiBackend) JobSchedulerParams(ctx context.Context, jobID string) (map[string]bool, error) {
+// GetFlowRun is a flow run's graph from the store, each run with its
+// lane's view (staleness, capabilities, metrics, links).
+func (m *MultiBackend) GetFlowRun(ctx context.Context, ref string) (*FlowRunDetail, error) {
 	m.routingMu.RLock()
 	defer m.routingMu.RUnlock()
-	j, err := m.store.ResolveJobRef(ctx, jobID)
-	if err != nil {
-		return nil, err
-	}
-	tasks, err := m.store.ListTasks(ctx, store.TaskFilter{JobID: j.ID})
-	if err != nil {
-		return nil, err
-	}
-	batches, _ := m.store.ListJobBatches(ctx, j.ID)
-	return m.jobRules(ctx, *j, tasks, batches).NotCell(), nil
-}
-
-func (m *MultiBackend) GetJob(ctx context.Context, jobID string) (*JobDetail, error) {
-	m.routingMu.RLock()
-	defer m.routingMu.RUnlock()
-	j, err := m.store.ResolveJobRef(ctx, jobID) // id or unique prefix
+	fr, err := m.store.ResolveFlowRunRef(ctx, ref)
 	if err != nil {
 		var ambiguous *store.AmbiguousRefError
 		if errors.As(err, &ambiguous) {
 			return nil, err
 		}
-		return nil, fmt.Errorf("job %q: %w", jobID, ErrNotFound)
+		return nil, fmt.Errorf("flow run %q: %w", ref, ErrNotFound)
 	}
-	jobID = j.ID
-	tasks, err := m.store.ListTasks(ctx, store.TaskFilter{JobID: jobID})
+	detail, err := flowRunDetail(ctx, m.store, fr.ID)
 	if err != nil {
 		return nil, err
 	}
-	keys, _ := m.store.MetricKeys(ctx, jobID)
-	picks, _ := m.store.CellPicks(ctx, jobID)
-	detail := BuildJobDetail(*j, tasks, keys, picks)
-	for i, row := range tasks {
-		version := detail.Tasks[i].Version
+	runs, err := m.store.FlowRunRuns(ctx, fr.ID)
+	if err != nil {
+		return nil, err
+	}
+	for i, row := range runs {
+		was := detail.Tasks[i]
 		detail.Tasks[i] = m.storedTaskView(ctx, row)
-		detail.Tasks[i].Version = version
+		detail.Tasks[i].Role, detail.Tasks[i].Cell, detail.Tasks[i].Waiting = was.Role, was.Cell, was.Waiting
+		detail.Tasks[i].SharedWith = was.SharedWith
 	}
-	batches, _ := m.store.ListJobBatches(ctx, jobID)
-	rules := m.jobRules(ctx, *j, tasks, batches)
-	schedParams := rules.Exclude
-	for name := range schedParams {
-		detail.SchedulerParams = append(detail.SchedulerParams, name)
+	if err := m.attachUpstreams(ctx, detail); err != nil {
+		return nil, err
 	}
-	sort.Strings(detail.SchedulerParams)
-	fillLegacyRunNames(j.ConfigJSON, detail.Tasks)
-	plan := m.jobPlan(ctx, *j, detail.Tasks, rules.NotCell())
-	plan.MarkInfra(rules.Infra)
-	detail.Plan = &plan
 	attachObservations(ctx, m.store, detail.Tasks)
-	if batches, err := m.store.ListJobBatches(ctx, jobID); err == nil {
-		attachVersionChanges(detail.Tasks, batches, rules)
-		changed := commandChanged(batches, detail.Tasks, rules)
-		for _, b := range batches {
-			var bc job.JobConfig
-			_ = json.Unmarshal([]byte(b.ConfigJSON), &bc)
-			detail.Batches = append(detail.Batches, JobBatchView{Seq: b.Seq, SubmittedAt: b.SubmittedAt.Unix(), Name: b.Name,
-				Description: b.Description, Command: b.Command, Target: b.Target, TaskCount: b.TaskCount, DraftID: b.DraftID,
-				Note: bc.Note, Overrides: bc.Overrides, CommandChanged: changed[b.Seq]})
-		}
-	}
+	attachStoredMetrics(ctx, m.store, detail.Tasks)
+	attachTaskLinks(ctx, m.store, detail.Tasks)
+	attachCells(ctx, m.store, detail.Tasks)
 	if len(detail.Tasks) > 0 {
 		detail.Capabilities = detail.Tasks[0].Capabilities
 	}
 	for _, view := range detail.Tasks {
 		if view.Stale {
-			detail.Job.Stale = true
+			detail.FlowRun.Stale = true
 		}
 	}
-	attachStoredMetrics(ctx, m.store, jobID, detail.Tasks)
-	attachTaskLinks(ctx, m.store, detail.Tasks)
-	// The W&B project the experiment logged to: the one its submission ran
-	// with (the project snapshot), else today's project config.
-	var w *project.WandbConfig
-	var snap job.JobConfig
-	if json.Unmarshal([]byte(j.ConfigJSON), &snap) == nil && snap.EffectiveConfig != nil {
-		w = snap.EffectiveConfig.Wandb
-	}
-	if w == nil {
-		if cfg, err := m.registry.GetCached(ctx, j.ProjectName); err == nil {
-			w = cfg.Wandb
-		}
-	}
-	if w != nil {
+	if cfg, err := m.registry.GetCached(ctx, fr.ProjectName); err == nil && cfg.Wandb != nil {
+		w := cfg.Wandb
 		detail.Wandb = &WandbInfo{Entity: w.Entity, Project: w.Project, BaseURL: WandbBaseURL(w.Entity, w.Project)}
 	}
-	return &detail, nil
+	return detail, nil
+}
+
+// attachCells names each run's table and cell number.
+func attachCells(ctx context.Context, st *store.Store, views []TaskView) {
+	var ids []string
+	for _, v := range views {
+		if v.CellID != "" {
+			ids = append(ids, v.CellID)
+		}
+	}
+	places, err := st.CellPlaces(ctx, ids)
+	if err != nil {
+		return
+	}
+	for i := range views {
+		p := places[views[i].CellID]
+		views[i].Table, views[i].Cell = p.Table, p.Ordinal
+	}
 }
 
 // attachObservations fills last_output_at and, where the version's local
@@ -1083,13 +1001,10 @@ func attachObservations(ctx context.Context, st *store.Store, views []TaskView) 
 	}
 }
 
-func (m *MultiBackend) CompareMetrics(ctx context.Context, jobID, key string, desc bool) ([]CompareRow, error) {
+func (m *MultiBackend) CompareMetrics(ctx context.Context, experimentID, key string, desc bool) ([]CompareRow, error) {
 	m.routingMu.RLock()
 	defer m.routingMu.RUnlock()
-	if _, err := m.storedJob(ctx, jobID); err != nil {
-		return nil, err
-	}
-	return compareRowsFromDB(ctx, m.store, jobID, key, desc)
+	return compareRowsFromDB(ctx, m.store, experimentID, key, desc)
 }
 
 // GPUStatus aggregates GPU visibility across ALL targets (local ∪ remote —
@@ -1118,7 +1033,7 @@ func (m *MultiBackend) GPUStatus(ctx context.Context) ([]GPUSlot, error) {
 func (m *MultiBackend) GetTask(ctx context.Context, taskID string) (*TaskView, error) {
 	m.routingMu.RLock()
 	defer m.routingMu.RUnlock()
-	if id, err := m.store.ResolveTaskRef(ctx, taskID); err == nil {
+	if id, err := m.store.ResolveRunRef(ctx, taskID); err == nil {
 		taskID = id // id, unique prefix or <experiment>/<cell>[@vN]
 	} else {
 		var ambiguous *store.AmbiguousRefError
@@ -1126,7 +1041,7 @@ func (m *MultiBackend) GetTask(ctx context.Context, taskID string) (*TaskView, e
 			return nil, err
 		}
 	}
-	row, err := m.store.GetTask(ctx, taskID)
+	row, err := m.store.GetRun(ctx, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -1136,14 +1051,18 @@ func (m *MultiBackend) GetTask(ctx context.Context, taskID string) (*TaskView, e
 	view := m.storedTaskView(ctx, *row)
 	view.Version = row.Version
 	view.ParamUse = m.paramUse(ctx, *row, view.Params)
+	if cells, err := m.store.CellOrdinals(ctx, tablesOf([]store.Run{*row})); err == nil {
+		view.Cell = cells[row.CellID]
+	}
 	views := []TaskView{view}
-	attachStoredMetrics(ctx, m.store, row.JobID, views)
+	attachStoredMetrics(ctx, m.store, views)
 	attachTaskLinks(ctx, m.store, views)
 	attachObservations(ctx, m.store, views)
+	attachCells(ctx, m.store, views)
 	return &views[0], nil
 }
 
-func (m *MultiBackend) storedTaskView(ctx context.Context, row store.TaskRow) TaskView {
+func (m *MultiBackend) storedTaskView(ctx context.Context, row store.Run) TaskView {
 	view := buildTaskView(row, false)
 	applyTaskDetail(&view, row)
 	view.Target = row.Target
@@ -1162,10 +1081,10 @@ func (m *MultiBackend) storedTaskView(ctx context.Context, row store.TaskRow) Ta
 			}
 		}
 	}
-	if j, err := m.store.GetJob(ctx, row.JobID); err == nil && j != nil {
-		summary := BuildJobSummary(*j, nil)
+	if j, err := m.store.GetFlowRun(ctx, row.FlowRunID); err == nil && j != nil {
+		summary := BuildFlowRunSummary(*j, nil)
 		view.RefreshedAt = summary.RefreshedAt
-		view.Stale = !store.IsTerminalJobStatus(j.Status) && (trouble || summary.Stale)
+		view.Stale = !store.IsTerminalFlowRunStatus(j.Status) && (trouble || summary.Stale)
 	}
 	return view
 }
@@ -1180,17 +1099,17 @@ func (m *MultiBackend) TaskMetrics(ctx context.Context, taskID string, afterTS i
 	return be.TaskMetrics(ctx, taskID, afterTS)
 }
 
-func (m *MultiBackend) MetricKeys(ctx context.Context, jobID string) ([]string, error) {
+func (m *MultiBackend) MetricKeys(ctx context.Context, experimentID string) ([]string, error) {
 	m.routingMu.RLock()
 	defer m.routingMu.RUnlock()
-	j, err := m.store.GetJob(ctx, jobID)
+	e, err := m.store.ResolveExperimentRef(ctx, experimentID)
 	if err != nil {
 		return nil, err
 	}
-	if j == nil {
-		return nil, fmt.Errorf("job %q: %w", jobID, ErrNotFound)
+	if e == nil {
+		return nil, fmt.Errorf("table %q: %w", experimentID, ErrNotFound)
 	}
-	return m.store.MetricKeys(ctx, jobID)
+	return m.store.MetricKeys(ctx, e.ID)
 }
 
 func (m *MultiBackend) TaskMetricBuckets(ctx context.Context, taskID, key string, fromTS, toTS int64, maxBuckets int) ([]workspace.PyramidBucket, string, error) {
@@ -1271,14 +1190,14 @@ type OwnedRef struct {
 
 // ResolveJobOwner: unknown → ErrNotFound, ambiguous → *store.AmbiguousRefError.
 func (m *MultiBackend) ResolveJobOwner(ctx context.Context, ref string) (OwnedRef, error) {
-	j, err := m.store.ResolveJobRef(ctx, ref)
+	j, err := m.store.ResolveFlowRunRef(ctx, ref)
 	if err == nil && j == nil {
 		err = store.ErrRefNotFound
 	}
 	if err != nil {
 		return OwnedRef{}, ownerLookupErr("job", ref, err)
 	}
-	targets, err := m.store.JobTaskTargets(ctx, j.ID)
+	targets, err := m.store.FlowRunTargets(ctx, j.ID)
 	if err != nil {
 		return OwnedRef{}, err
 	}
@@ -1293,11 +1212,11 @@ func (m *MultiBackend) ResolveJobOwner(ctx context.Context, ref string) (OwnedRe
 
 // ResolveTaskOwner: unknown → ErrNotFound, ambiguous → *store.AmbiguousRefError.
 func (m *MultiBackend) ResolveTaskOwner(ctx context.Context, ref string) (OwnedRef, error) {
-	id, err := m.store.ResolveTaskRef(ctx, ref)
+	id, err := m.store.ResolveRunRef(ctx, ref)
 	if err != nil {
 		return OwnedRef{}, ownerLookupErr("task", ref, err)
 	}
-	t, err := m.store.GetTask(ctx, id)
+	t, err := m.store.GetRun(ctx, id)
 	if err != nil {
 		return OwnedRef{}, err
 	}
@@ -1362,8 +1281,6 @@ func (m *MultiBackend) ForceRefreshTarget(ctx context.Context, target string) (*
 		return nil, fmt.Errorf("refresh: %w: unknown target %q", ErrNotFound, target)
 	}
 
-	// versions whose files a kept generation reads are refreshed too
-	m.scanHistorical(ctx, "", target)
 	receipt := &RefreshReceipt{Refreshed: true}
 	var reasons []string
 	var refreshErrs []error
@@ -1409,7 +1326,7 @@ func (m *MultiBackend) ListTasks(ctx context.Context, opts TaskListOptions) ([]T
 	}
 	jobs := map[string]bool{}
 	for i := range views {
-		row, err := m.store.GetTask(ctx, views[i].ID)
+		row, err := m.store.GetRun(ctx, views[i].ID)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -1417,12 +1334,11 @@ func (m *MultiBackend) ListTasks(ctx context.Context, opts TaskListOptions) ([]T
 			continue
 		}
 		views[i] = m.storedTaskView(ctx, *row)
-		jobs[row.JobID] = true
+		jobs[row.FlowRunID] = true
 	}
-	for id := range jobs {
-		attachStoredMetrics(ctx, m.store, id, views)
-	}
+	attachStoredMetrics(ctx, m.store, views)
 	attachObservations(ctx, m.store, views)
+	attachCells(ctx, m.store, views)
 	return views, total, nil
 }
 
@@ -1456,10 +1372,10 @@ func (m *MultiBackend) TaskLogFollow(ctx context.Context, taskID string, offset 
 	return be.TaskLogFollow(ctx, taskID, offset)
 }
 
-func (m *MultiBackend) JobLogSearch(ctx context.Context, jobID, query string) ([]LogMatch, error) {
+func (m *MultiBackend) FlowRunLogSearch(ctx context.Context, flowRunID, query string) ([]LogMatch, error) {
 	m.routingMu.RLock()
 	defer m.routingMu.RUnlock()
-	_, _, groups, err := m.jobArtifactGroups(ctx, jobID)
+	_, _, groups, err := m.jobArtifactGroups(ctx, flowRunID)
 	if err != nil {
 		return nil, err
 	}
@@ -1483,7 +1399,7 @@ func (m *MultiBackend) JobLogSearch(ctx context.Context, jobID, query string) ([
 func (m *MultiBackend) TaskLogGrep(ctx context.Context, taskID, pattern string, tail int) ([]LogMatch, error) {
 	m.routingMu.RLock()
 	defer m.routingMu.RUnlock()
-	row, err := m.store.GetTask(ctx, taskID)
+	row, err := m.store.GetRun(ctx, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -1500,7 +1416,7 @@ func (m *MultiBackend) TaskLogGrep(ctx context.Context, taskID, pattern string, 
 	return taskLogGrepViaExec(ctx, laneFS(be), *row, pattern, tail)
 }
 
-func (m *MultiBackend) JobActivity(ctx context.Context, jobID string) (*JobActivity, error) {
+func (m *MultiBackend) FlowRunActivity(ctx context.Context, jobID string) (*JobActivity, error) {
 	m.routingMu.RLock()
 	defer m.routingMu.RUnlock()
 	j, rows, groups, err := m.jobArtifactGroups(ctx, jobID)
@@ -1510,7 +1426,7 @@ func (m *MultiBackend) JobActivity(ctx context.Context, jobID string) (*JobActiv
 	// A finished job's activity no longer changes (one SSH read ≈ 0.7s):
 	// serve it from memory until the job changes (an append reopens it).
 	key := ""
-	if store.IsTerminalJobStatus(j.Status) && j.FinishedAt != nil {
+	if store.IsTerminalFlowRunStatus(j.Status) && j.FinishedAt != nil {
 		key = fmt.Sprintf("%s|%d|%d", j.Status, j.FinishedAt.Unix(), len(rows))
 		if hit, ok := m.activityCache.Load(j.ID); ok && hit.(cachedActivity).key == key {
 			return hit.(cachedActivity).activity, nil
@@ -1547,13 +1463,17 @@ type cachedActivity struct {
 	activity *JobActivity
 }
 
-func (m *MultiBackend) JobResults(ctx context.Context, jobID string) (*JobResults, error) {
+func (m *MultiBackend) ExperimentResults(ctx context.Context, experimentID string) (*JobResults, error) {
 	m.routingMu.RLock()
 	defer m.routingMu.RUnlock()
-	if _, err := m.storedJob(ctx, jobID); err != nil {
+	e, err := m.store.GetExperiment(ctx, experimentID)
+	if err != nil {
 		return nil, err
 	}
-	return jobResultsFromDB(ctx, m.store, jobID)
+	if e == nil {
+		return nil, fmt.Errorf("table %q: %w", experimentID, ErrNotFound)
+	}
+	return jobResultsFromDB(ctx, m.store, experimentID)
 }
 
 func (m *MultiBackend) KillTask(ctx context.Context, taskID string) error {
@@ -1568,84 +1488,68 @@ func (m *MultiBackend) KillTask(ctx context.Context, taskID string) error {
 	return be.KillTask(ctx, taskID)
 }
 
-func (m *MultiBackend) KillJob(ctx context.Context, jobID string) error {
+// KillFlowRun cancels a flow run on every lane that owns a run of it. The
+// runs other flow runs need go on (approach/cancel-keeps-reused).
+func (m *MultiBackend) KillFlowRun(ctx context.Context, flowRunID string) error {
+	return m.killFlowRun(ctx, flowRunID, true)
+}
+
+// KillFlowRunAndShared cancels a flow run with every live run in it, the
+// ones other flow runs need too.
+func (m *MultiBackend) KillFlowRunAndShared(ctx context.Context, flowRunID string) error {
+	return m.killFlowRun(ctx, flowRunID, false)
+}
+
+func (m *MultiBackend) killFlowRun(ctx context.Context, flowRunID string, keepShared bool) error {
 	m.controlMu.Lock()
 	defer m.controlMu.Unlock()
 	m.routingMu.RLock()
 	defer m.routingMu.RUnlock()
-	j, err := m.store.GetJob(ctx, jobID)
+	fr, err := m.store.GetFlowRun(ctx, flowRunID)
 	if err != nil {
 		return err
 	}
-	if j == nil {
-		return fmt.Errorf("job %q: %w", jobID, ErrNotFound)
+	if fr == nil {
+		return fmt.Errorf("flow run %q: %w", flowRunID, ErrNotFound)
 	}
-	owners := m.liveLanes(j.Target)
-	if tasks, err := m.store.ListTasks(ctx, store.TaskFilter{JobID: j.ID}); err == nil {
-		seen := map[string]bool{j.Target: true}
-		for _, t := range tasks { // later submissions may run on other targets
-			if t.Target != "" && !seen[t.Target] {
-				seen[t.Target] = true
-				owners = append(owners, m.liveLanes(t.Target)...)
+	owners := m.liveLanes(fr.Target)
+	if targets, err := m.store.FlowRunTargets(ctx, fr.ID); err == nil {
+		seen := map[string]bool{fr.Target: true}
+		for _, t := range targets {
+			if !seen[t] {
+				seen[t] = true
+				owners = append(owners, m.liveLanes(t)...)
 			}
 		}
 	}
 	if len(owners) == 0 {
-		return fmt.Errorf("unknown target %q", j.Target)
+		return fmt.Errorf("unknown target %q", fr.Target)
+	}
+	if err := m.store.KeepShared(ctx, fr.ID, keepShared); err != nil {
+		return err
+	}
+	return m.cancelFlowRun(ctx, fr.ID, owners)
+}
+
+// cancelFlowRun marks a flow run cancelled and asks the lanes to stop its
+// live runs. The mark comes first, so whichever run settles last already
+// finds it; it goes away again when the kill failed before reaching any run.
+func (m *MultiBackend) cancelFlowRun(ctx context.Context, id string, owners []Backend) error {
+	if err := m.store.MarkFlowRunCancelled(ctx, id); err != nil {
+		return err
 	}
 	var killErrs []error
-	// A job may span lane generations after a config change (in-flight
-	// tasks stay with the retiring lane, pending work uses the active one).
-	// Attempt every owner, but do not hide a retiring-lane failure: returning
-	// one joined error is the only honest contract for a partially applied
-	// whole-job cancellation.
 	for i, be := range owners {
-		if err := be.KillJob(ctx, jobID); err != nil {
-			killErrs = append(killErrs, fmt.Errorf("kill job %s on owner lane %d: %w", jobID, i+1, err))
+		if err := be.KillFlowRun(ctx, id); err != nil {
+			killErrs = append(killErrs, fmt.Errorf("kill flow run %s on owner lane %d: %w", id, i+1, err))
+		}
+	}
+	if len(killErrs) > 0 {
+		if err := m.store.UnmarkFlowRunCancelled(ctx, id); err != nil {
+			killErrs = append(killErrs, err)
 		}
 	}
 	return errors.Join(killErrs...)
-}
-
-// SubmitJob routes to the target specified in opts.Target, falling back to
-// default_target.
-func (m *MultiBackend) SubmitJob(ctx context.Context, cfg job.JobConfig, opts SubmitOptions) (string, int, error) {
-	m.routingMu.RLock()
-	defer m.routingMu.RUnlock()
-	explicit, err := m.resolveInto(ctx, &cfg, opts.Target)
-	if err != nil {
-		return "", 0, err
-	}
-	projectCfg, target, source, err := m.submissionTarget(ctx, cfg, explicit)
-	if err != nil {
-		return "", 0, err
-	}
-	if cfg.Into != "" && opts.Target == "" {
-		source = "into"
-	}
-	be, err := m.resolve(target)
-	if err != nil {
-		return "", 0, err
-	}
-	cfg.Target, cfg.TargetSource = target, source
-	cfg.EffectiveConfig = projectCfg
-	cfg.Project = projectCfg.ProjectName // job.yaml may name the project by id
-	if cfg.Into == "" {
-		if _, err := m.resolveJobSection(ctx, &cfg); err != nil {
-			return "", 0, err
-		}
-	}
-	sourceTarget := projectSourceTarget(projectCfg)
-	if target != sourceTarget {
-		m.projectSyncMu.Lock()
-		_, syncErr := m.syncProjectTo(projectCfg, sourceTarget, target)
-		m.projectSyncMu.Unlock()
-		if syncErr != nil {
-			return "", 0, fmt.Errorf("sync project %q from %q to %q: %w", cfg.Project, sourceTarget, target, syncErr)
-		}
-	}
-	opts.Target = target
-	return be.SubmitJob(ctx, cfg, opts)
 }
 
 // SyncProject mirrors one project's allow-listed tree. sourceTarget is a
@@ -1767,138 +1671,27 @@ func projectSourceTarget(cfg *project.Config) string {
 	return cfg.Target
 }
 
-func (m *MultiBackend) submissionTarget(ctx context.Context, cfg job.JobConfig, explicit string) (*project.Config, string, string, error) {
-	if len(m.snapshot()) == 0 {
-		return nil, "", "", noTargetConfiguredError()
-	}
-	proj, err := m.registry.Get(ctx, cfg.Project)
-	if err != nil {
-		return nil, "", "", err
-	}
-	target, source := proj.Target, "project"
-	if cfg.Target != "" {
-		target, source = cfg.Target, "job"
-	}
-	if explicit != "" {
-		target, source = explicit, "cli"
-	}
-	if target == "" {
-		return nil, "", "", fmt.Errorf("project.target is required")
-	}
-	if err := m.validateProjectTargets(proj); err != nil {
-		return nil, "", "", fmt.Errorf("invalid submission target: %w", err)
-	}
-	if err := m.validateProjectTarget(proj, target); err != nil {
-		return nil, "", "", fmt.Errorf("invalid submission target: %w", err)
-	}
-	if _, err := m.resolve(target); err != nil {
-		return nil, "", "", err
-	}
-	return proj, target, source, nil
-}
-
-// resolveInto canonicalizes cfg.Into (id or unique prefix) and returns the
-// target the submit must use: an append runs on the job's own target (job
-// routing, kill and refresh go by it), and defaults its project from the
-// job.
-func (m *MultiBackend) resolveInto(ctx context.Context, cfg *job.JobConfig, explicit string) (string, error) {
-	if err := cfg.CheckAppendFields(); err != nil {
-		return "", err
-	}
-	if cfg.Into == "" {
-		return explicit, nil
-	}
-	j, err := m.store.ResolveJobRef(ctx, cfg.Into)
-	if err != nil {
-		return "", fmt.Errorf("--into: %w", err)
-	}
-	if j == nil {
-		return "", fmt.Errorf("--into %s: job %w", cfg.Into, ErrNotFound)
-	}
-	cfg.Into = j.ID
-	if strings.TrimSpace(cfg.Project) == "" {
-		cfg.Project = j.ProjectName
-	} else if name, err := m.registry.Resolve(ctx, cfg.Project); err == nil && name != j.ProjectName {
-		return "", fmt.Errorf("--into %s: the job belongs to project %q, not %q", j.ID, j.ProjectName, name)
-	}
-	// A submission picks its own target (-t, else job.yaml target:); the
-	// default is where the experiment started.
-	for _, t := range []string{explicit, cfg.Target} {
-		if t != "" {
-			return t, nil
-		}
-	}
-	return j.Target, nil
-}
-
-func (m *MultiBackend) PreviewSubmit(ctx context.Context, cfg job.JobConfig) (PreviewResult, error) {
-	return m.PreviewSubmitForTarget(ctx, "", cfg)
-}
-
-func (m *MultiBackend) PreviewSubmitForTarget(ctx context.Context, explicit string, cfg job.JobConfig) (PreviewResult, error) {
-	m.routingMu.RLock()
-	defer m.routingMu.RUnlock()
-	given := explicit
-	explicit, err := m.resolveInto(ctx, &cfg, explicit)
-	if err != nil {
-		return PreviewResult{}, err
-	}
-	proj, target, source, err := m.submissionTarget(ctx, cfg, explicit)
-	if err != nil {
-		return PreviewResult{}, err
-	}
-	if cfg.Into != "" && given == "" {
-		source = "into"
-	}
-	be, err := m.resolve(target)
-	if err != nil {
-		return PreviewResult{}, err
-	}
-	cfg.Target, cfg.TargetSource = target, source
-	cfg.EffectiveConfig = proj
-	cfg.Project = proj.ProjectName // job.yaml may name the project by id
-	var sectionLine string
-	if cfg.Into == "" {
-		if sectionLine, err = m.resolveJobSection(ctx, &cfg); err != nil {
-			return PreviewResult{}, err
-		}
-	} else {
-		sectionLine = "section: the job's (an append keeps it)"
-	}
-	out, err := be.PreviewSubmit(ctx, cfg)
-	if out.Plan != nil {
-		out.Append = out.Plan.Append
-	}
-	out.Target, out.TargetSource = target, source
-	out.Preview = fmt.Sprintf("target: %s (%s)\n%s\n", target, source, sectionLine) + out.Preview
-	if target != projectSourceTarget(proj) {
-		out.SyncPending = true
-		out.Preview = "code sync pending: preview checks current destination files; submit will sync source first\n" + out.Preview
-	}
-	return out, err
-}
-
-func (m *MultiBackend) ListArchivedJobs(ctx context.Context) ([]JobSummary, error) {
-	rows, err := m.store.ListJobsArchived(ctx, "", "")
+func (m *MultiBackend) ListArchivedFlowRuns(ctx context.Context) ([]FlowRunSummary, error) {
+	rows, err := m.store.ListFlowRuns(ctx, store.FlowRunListOptions{Archived: "only"})
 	if err != nil {
 		return nil, err
 	}
-	return m.renderJobRows(ctx, rows)
+	return m.renderFlowRuns(ctx, rows)
 }
 
-func (m *MultiBackend) ArchiveJob(ctx context.Context, jobID string) error {
+func (m *MultiBackend) ArchiveFlowRun(ctx context.Context, flowRunID string) error {
 	m.routingMu.RLock()
 	defer m.routingMu.RUnlock()
-	if _, err := m.storedJob(ctx, jobID); err != nil {
+	if _, err := m.storedJob(ctx, flowRunID); err != nil {
 		return err
 	}
-	return m.store.ArchiveJob(ctx, jobID)
+	return m.store.ArchiveFlowRun(ctx, flowRunID)
 }
 
-func (m *MultiBackend) UnarchiveJob(ctx context.Context, jobID string) error {
+func (m *MultiBackend) UnarchiveFlowRun(ctx context.Context, flowRunID string) error {
 	m.routingMu.RLock()
 	defer m.routingMu.RUnlock()
-	return m.store.UnarchiveJob(ctx, jobID)
+	return m.store.UnarchiveFlowRun(ctx, flowRunID)
 }
 
 func (m *MultiBackend) ArchiveProject(ctx context.Context, name string) error {
@@ -1932,7 +1725,7 @@ func (m *MultiBackend) Clean(ctx context.Context, opts CleanOptions) (*CleanResu
 	// live on their target's filesystem, and only the Multi knows every
 	// lane. (Delegating to the default lane would delete remote dirs with
 	// a local os.RemoveAll: silent no-op, artifacts left behind.)
-	return PerformClean(ctx, m.store, func(task store.TaskRow) (rfs.FS, error) {
+	return PerformClean(ctx, m.store, func(task store.Run) (rfs.FS, error) {
 		be, err := m.filesLane(&task)
 		if err != nil {
 			return nil, err
@@ -1996,7 +1789,7 @@ func (m *MultiBackend) RenameProject(ctx context.Context, oldName, newName strin
 	}
 	// <…>/<pj…>/<jb…>/<tk…>: refresh the marker of every project directory
 	// that exists (pre-rc6 layouts have none). Best effort — decoration.
-	refs, _ := m.store.TaskDirs(ctx, newName, "")
+	refs, _ := m.store.RunDirs(ctx, newName, "")
 	m.rewriteMarkers(ctx, refs, func(taskDir string) string {
 		if dir := path.Dir(path.Dir(taskDir)); path.Base(dir) == before.ID {
 			return dir
@@ -2006,31 +1799,13 @@ func (m *MultiBackend) RenameProject(ctx context.Context, oldName, newName strin
 	return nil
 }
 
-func (m *MultiBackend) PinVersion(ctx context.Context, jobRef, cell, taskID string) (string, error) {
-	j, err := m.store.ResolveJobRef(ctx, jobRef)
+func (m *MultiBackend) SetExperimentTags(ctx context.Context, ref string, list []string) (string, []string, error) {
+	e, err := m.store.ResolveExperimentRef(ctx, ref)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return m.store.PinVersion(ctx, j.ID, cell, taskID)
-}
-
-func (m *MultiBackend) RenameJob(ctx context.Context, ref, newName string) (string, error) {
-	id, err := m.store.RenameJob(ctx, ref, newName)
-	if err != nil {
-		return "", err
-	}
-	refs, _ := m.store.TaskDirs(ctx, "", id)
-	m.rewriteMarkers(ctx, refs, func(taskDir string) string {
-		if dir := path.Dir(taskDir); path.Base(dir) == id {
-			return dir
-		}
-		return ""
-	}, strings.TrimSpace(newName))
-	return id, nil
-}
-
-func (m *MultiBackend) SetJobTags(ctx context.Context, ref string, list []string) (string, []string, error) {
-	return m.store.SetJobTags(ctx, ref, list)
+	stored, err := m.store.SetExperimentTags(ctx, e.ID, list)
+	return e.ID, stored, err
 }
 
 func (m *MultiBackend) SetViewTags(ctx context.Context, projectRef, view string, list []string) (string, []string, error) {
@@ -2116,12 +1891,12 @@ func (m *MultiBackend) OrderSections(ctx context.Context, ref string, names []st
 	return m.store.OrderSections(ctx, name, names)
 }
 
-func (m *MultiBackend) MoveJob(ctx context.Context, jobRef, section string) (string, error) {
-	ids, err := m.store.SetJobSection(ctx, section, []string{jobRef})
+func (m *MultiBackend) MoveFlow(ctx context.Context, projectRef, fromSection, flowName, toSection string) error {
+	cfg, err := m.registry.Get(ctx, projectRef)
 	if err != nil {
-		return "", err
+		return err
 	}
-	return ids[0], nil
+	return m.store.MoveFlow(ctx, cfg.ProjectName, fromSection, flowName, toSection)
 }
 
 func (m *MultiBackend) MoveView(ctx context.Context, projectRef, view, section string) (string, error) {
@@ -2132,159 +1907,10 @@ func (m *MultiBackend) MoveView(ctx context.Context, projectRef, view, section s
 	return project, m.store.SetViewSection(ctx, project, view, section)
 }
 
-// ExportJob writes a job back in job.yaml form (`cells:` rows): one row per
-// cell, from its selected version. A snapshot, not the job's record (the
-// ledger is): the file's command, target and overrides are all the latest
-// submission's, and a row whose version came from a submission with other
-// ones says so in a comment. Jobs from before rc6 get run names derived
-// from their first row.
-func (m *MultiBackend) ExportJob(ctx context.Context, ref string) ([]byte, error) {
-	j, err := m.store.ResolveJobRef(ctx, ref)
-	if err != nil {
-		return nil, err
-	}
-	tasks, err := m.store.JobTasksInOrder(ctx, j.ID)
-	if err != nil {
-		return nil, err
-	}
-	picks, err := m.store.CellPicks(ctx, j.ID)
-	if err != nil {
-		return nil, err
-	}
-	var cfg job.JobConfig
-	_ = json.Unmarshal([]byte(j.ConfigJSON), &cfg)
-	// One snapshot per submission; a job from before batches has only its
-	// own. A command the snapshot does not record stays unknown (""), never
-	// today's project command.
-	type submission struct {
-		command, target string
-		overrides       *job.Overrides
-		needs           map[string][]string
-		rules           job.CommandRules
-	}
-	batches, _ := m.store.ListJobBatches(ctx, j.ID)
-	rules := m.commandRules(ctx, j.ProjectName, batches, j.Target)
-	snapshot := func(c job.JobConfig, raw, target string) submission {
-		sub := submission{command: c.Command, target: target, overrides: c.Overrides, needs: map[string][]string{}, rules: job.SubmittedRules(raw, rules)}
-		for _, tr := range c.Tasks {
-			sub.needs[tr.Run] = tr.NeedsCode
-		}
-		return sub
-	}
-	subs := map[int]submission{1: snapshot(cfg, j.ConfigJSON, j.Target)}
-	latest := 1
-	for _, b := range batches {
-		bc, raw := cfg, j.ConfigJSON
-		if b.ConfigJSON != "" {
-			raw = b.ConfigJSON
-			bc = job.JobConfig{}
-			_ = json.Unmarshal([]byte(b.ConfigJSON), &bc)
-		}
-		if b.Command != "" {
-			bc.Command = b.Command
-		}
-		subs[b.Seq] = snapshot(bc, raw, b.Target)
-		latest = max(latest, b.Seq)
-	}
-	type exported struct {
-		row job.Row
-		seq int
-	}
-	var picked []exported
-	for _, c := range store.GroupCells(tasks, picks) {
-		for _, t := range c.Versions {
-			if t.ID != c.Selected {
-				continue
-			}
-			var params job.TaskParams
-			if err := json.Unmarshal([]byte(t.ParamsJSON), &params); err != nil {
-				return nil, fmt.Errorf("task %s params: %w", t.ID, err)
-			}
-			if _, ok := subs[t.BatchSeq]; !ok {
-				subs[t.BatchSeq] = subs[1]
-			}
-			picked = append(picked, exported{job.Row{Run: t.RunName, Params: params}, t.BatchSeq})
-		}
-	}
-	file := subs[latest]
-	rows := make([]job.Row, len(picked))
-	for i, p := range picked {
-		sub := subs[p.seq]
-		r := p.row
-		r.NeedsCode, r.Command, r.Rules = sub.needs[r.Run], sub.command, &sub.rules
-		if r.Command == "" && file.command != "" {
-			r.Command = "(not recorded)" // say so rather than guess today's
-		}
-		if sub.target != file.target {
-			r.Target = sub.target
-		}
-		if !sameOverrides(sub.overrides, file.overrides) {
-			r.Overrides = sub.overrides
-			if r.Overrides == nil {
-				r.Overrides = &job.Overrides{}
-			}
-		}
-		rows[i] = r
-	}
-	// Pre-rc6 tasks have no run names: re-plan the stored config for its
-	// names when it still yields the same rows, else derive them.
-	if len(rows) > 0 && rows[0].Run == "" {
-		if planned, err := job.Rows(&cfg); err == nil && sameParams(planned, rows) {
-			for i := range rows {
-				rows[i].Run = planned[i].Run
-			}
-		}
-	}
-	job.NameRows(rows)
-	in := job.ExportInput{
-		JobID: j.ID, ExportedAt: time.Now(), Project: j.ProjectName,
-		Name: j.Name, Description: j.Description, Section: exportSection(*j), Tags: j.Tags,
-		Overrides: file.overrides, Baseline: cfg.Baseline, Rows: rows,
-		Command: file.command, Rules: rules,
-	}
-	if proj, err := m.registry.GetCached(ctx, j.ProjectName); err == nil {
-		for _, d := range proj.Params {
-			in.ParamOrder = append(in.ParamOrder, d.Name)
-		}
-		if file.target != proj.Target {
-			in.Target = file.target
-		}
-		in.DefaultCommand = proj.CmdTemplate
-	} else {
-		in.Target = file.target
-	}
-	return job.ExportYAML(in)
-}
-
-// resolveJobSection fills cfg.SectionID: an explicit section must exist;
-// otherwise the project's rules decide, and no match means unsorted. The
-// returned line says which, for the preview.
-func (m *MultiBackend) resolveJobSection(ctx context.Context, cfg *job.JobConfig) (string, error) {
-	if strings.TrimSpace(cfg.Section) != "" {
-		id, err := m.store.ResolveSection(ctx, cfg.Project, cfg.Section)
-		if err != nil {
-			return "", err
-		}
-		cfg.SectionID = id
-		return fmt.Sprintf("section: %s (job.yaml / -s)", strings.TrimSpace(cfg.Section)), nil
-	}
-	named := *cfg
-	named.NormalizeLegacy()
-	id, rule, err := m.store.MatchSection(ctx, cfg.Project, named.Name, cfg.SourcePath)
-	if err != nil {
-		return "", err
-	}
-	cfg.SectionID = id
-	if rule == nil {
-		return "section: unsorted (no rule matched; set one with -s or `section:`)", nil
-	}
-	return fmt.Sprintf("section: %s (rule #%d: %s %s)", rule.Section, rule.ID, rule.Kind, rule.Pattern), nil
-}
-
 // rewriteMarkers rewrites the 0-<name> marker in each distinct directory
 // dirOf derives from a task dir ("" = no id-named directory to mark), on
 // the filesystem the task was written on (none: skipped).
-func (m *MultiBackend) rewriteMarkers(ctx context.Context, refs []store.TaskRow, dirOf func(string) string, name string) {
+func (m *MultiBackend) rewriteMarkers(ctx context.Context, refs []store.Run, dirOf func(string) string, name string) {
 	done := map[string]bool{}
 	for i := range refs {
 		r := &refs[i]
@@ -2304,82 +1930,8 @@ func (m *MultiBackend) rewriteMarkers(ctx context.Context, refs []store.TaskRow,
 
 // compile-time interface check
 var (
-	_ Backend       = (*MultiBackend)(nil)
-	_ Sectioner     = (*MultiBackend)(nil)
-	_ JobExporter   = (*MultiBackend)(nil)
-	_ JobRenamer    = (*MultiBackend)(nil)
-	_ VersionPinner = (*MultiBackend)(nil)
+	_ Backend      = (*MultiBackend)(nil)
+	_ Sectioner    = (*MultiBackend)(nil)
+	_ Drafter      = (*MultiBackend)(nil)
+	_ Experimenter = (*MultiBackend)(nil)
 )
-
-func sameOverrides(a, b *job.Overrides) bool {
-	x, _ := json.Marshal(a)
-	y, _ := json.Marshal(b)
-	if a == nil {
-		x, _ = json.Marshal(job.Overrides{})
-	}
-	if b == nil {
-		y, _ = json.Marshal(job.Overrides{})
-	}
-	return string(x) == string(y)
-}
-
-func sameParams(a, b []job.Row) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if len(a[i].Params) != len(b[i].Params) {
-			return false
-		}
-		for k, v := range a[i].Params {
-			w, ok := b[i].Params[k]
-			if !ok || !job.SameValue(v, w) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-// jobPlan lays out an experiment's cells — each its shown version (the
-// selected one) — as the plan table `runq show` prints and the Cells tab
-// draws. A cell is named by its run name (a pre-rc6 version by its id).
-func (m *MultiBackend) jobPlan(ctx context.Context, j store.JobRow, views []TaskView, scheduler map[string]bool) job.PlanModel {
-	var cfg job.JobConfig
-	_ = json.Unmarshal([]byte(j.ConfigJSON), &cfg)
-	needs := map[string][]string{}
-	for _, r := range cfg.Tasks {
-		if len(r.NeedsCode) > 0 {
-			needs[r.Run] = r.NeedsCode
-		}
-	}
-	var rows []job.Row
-	seen := map[string]bool{}
-	for _, v := range views {
-		cell := v.RunName
-		if cell == "" {
-			cell = v.ID
-		}
-		if v.SupersededBy != "" || seen[cell] {
-			continue
-		}
-		seen[cell] = true
-		rows = append(rows, job.Row{Run: cell, Params: job.TaskParams(v.Params), NeedsCode: needs[v.RunName]})
-	}
-	var declared []string
-	if proj, err := m.registry.GetCached(ctx, j.ProjectName); err == nil {
-		for _, p := range proj.Params {
-			declared = append(declared, p.Name)
-		}
-	}
-	return job.BuildPlan(rows, cfg.Baseline, declared, scheduler)
-}
-
-// exportSection is the section an exported file names: the experiment's,
-// or unsorted — written too, so the rules do not re-sort it on submit.
-func exportSection(j store.JobRow) string {
-	if j.SectionID == "" {
-		return store.SectionUnsorted
-	}
-	return j.Section
-}

@@ -61,21 +61,26 @@ func (s *Scheduler) ClearPause(jobID string) {
 // RequestKill persists user intent before publishing it in memory. It shares
 // finishMu with terminal transitions, so a racing completion either clears the
 // durable flag atomically with terminal persistence or wins before this write.
+// It covers the task's whole scheduler job (see store.SetRunKillRequested).
 func (s *Scheduler) RequestKill(taskID string) error {
 	s.finishMu.Lock()
 	defer s.finishMu.Unlock()
 	dbCtx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 	defer cancel()
-	recorded, err := s.store.SetTaskKillRequested(dbCtx, taskID, true)
+	recorded, err := s.store.SetRunKillRequested(dbCtx, taskID, true)
 	if err != nil {
 		return fmt.Errorf("persist kill intent for %s: %w", taskID, err)
 	}
 	if !recorded {
 		return nil // a terminal transition won the race
 	}
+	pack := s.queue.livePack(taskID)
 	s.killMu.Lock()
 	defer s.killMu.Unlock()
 	s.killRequested[taskID] = true
+	for _, t := range pack {
+		s.killRequested[t.ID] = true
+	}
 	return nil
 }
 
@@ -86,8 +91,8 @@ func (s *Scheduler) RestoreKillRequest(taskID string) {
 	s.killRequested[taskID] = true
 }
 
-// TryKillPending atomically settles a task only if it is still waiting for
-// handoff. A concurrent dispatch uses the same finishMu; if dispatch wins,
+// TryKillPending atomically settles a task, with the ones packed with it,
+// only if it is still waiting for handoff. A concurrent dispatch uses the same finishMu; if dispatch wins,
 // this returns false and the caller must persist intent then cancel remotely.
 func (s *Scheduler) TryKillPending(taskID, source string) (bool, error) {
 	s.finishMu.Lock()
@@ -111,7 +116,13 @@ func (s *Scheduler) tryKillPending(taskID, source string) (bool, error) {
 	if task == nil || task.Status != StatusPending {
 		return false, nil
 	}
-	if !s.completeTask(task, StatusKilled, map[string]any{"status_source": source}) {
+	pack := s.queue.livePack(taskID)
+	for _, t := range pack {
+		if t.Status != StatusPending {
+			return false, nil // its scheduler job is out: cancel that
+		}
+	}
+	if !s.completeTasks(pack, StatusKilled, map[string]any{"status_source": source}) {
 		return false, fmt.Errorf("task %s pending kill was not persisted", taskID)
 	}
 	s.RefreshJobStatus(task.JobID)
@@ -163,7 +174,7 @@ func (s *Scheduler) ClearKillRequest(taskID string) {
 // Rules:
 //   - any task running → job = "running"
 //   - all tasks terminal (success/failed/killed) → terminal split via
-//     store.TerminalJobStatus: done / killed / failed / partial
+//     store.TerminalFlowRunStatus: done / killed / failed / partial
 //   - otherwise (some pending, none running) → keep current status
 func (s *Scheduler) RefreshJobStatus(jobID string) {
 	// Preserve the "paused" control state — UNCONDITIONALLY. Pause is a human
@@ -174,7 +185,10 @@ func (s *Scheduler) RefreshJobStatus(jobID string) {
 	// the terminal split) or kills (killJob clears the pause via ClearPause).
 	// Rewriting paused → done here would silently discard the control state a
 	// user is still holding. The selected versions are refreshed either way.
-	if _, _, err := s.store.RefreshJob(s.ctx, jobID, s.isJobPaused(jobID)); err != nil {
-		s.logger.Error("refresh job status failed", "job", jobID, "error", err)
+	if _, _, err := s.store.RefreshFlowRun(s.ctx, jobID, s.isJobPaused(jobID)); err != nil {
+		s.logger.Error("refresh flow run status failed", "flow_run", jobID, "error", err)
+	}
+	if err := s.store.RefreshReusers(s.ctx, jobID); err != nil {
+		s.logger.Error("refresh reusing flow runs failed", "flow_run", jobID, "error", err)
 	}
 }

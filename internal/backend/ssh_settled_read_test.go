@@ -34,18 +34,18 @@ func TestSSHDetailReadsSkipProbeOnlyForSettledJobs(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = be.Close() })
 	ctx := context.Background()
-	if _, err := st.DB().ExecContext(ctx, `INSERT INTO projects (name, config_json) VALUES ('p', '{}')`); err != nil {
+	if _, err := st.DB().ExecContext(ctx, `INSERT INTO projects (name, id, config_json) VALUES ('p', 'pj-p', '{}')`); err != nil {
 		t.Fatal(err)
 	}
 	seed := func(jobID, taskID, jobStatus, taskStatus string) {
 		t.Helper()
-		if err := st.InsertJob(ctx, &store.JobRow{
-			ID: jobID, ProjectName: "p", Status: jobStatus, TotalTasks: 1, Target: "hpc", CreatedAt: time.Now(),
-		}); err != nil {
+		if err := st.ImportFlowRun(ctx, store.FlowRun{
+			ID: jobID, ProjectName: "p", Status: jobStatus, TotalRuns: 1, Target: "hpc", CreatedAt: time.Now(),
+		}, nil); err != nil {
 			t.Fatal(err)
 		}
-		if err := st.InsertTask(ctx, &store.TaskRow{
-			ID: taskID, JobID: jobID, ProjectName: "p", Command: "true", ParamsJSON: "{}",
+		if err := st.InsertRun(ctx, &store.Run{
+			ID: taskID, FlowRunID: jobID, ProjectName: "p", Command: "true", ParamsJSON: "{}",
 			Status: taskStatus, ExternalID: "42", Target: "hpc", TargetGeneration: be.Generation(),
 			TaskDir: t.TempDir(), EnqueuedAt: time.Now(),
 		}); err != nil {
@@ -58,7 +58,7 @@ func TestSSHDetailReadsSkipProbeOnlyForSettledJobs(t *testing.T) {
 	if _, err := be.GetTask(ctx, "task-done"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := be.GetJob(ctx, "job-done"); err != nil {
+	if _, err := be.GetFlowRun(ctx, "job-done"); err != nil {
 		t.Fatal(err)
 	}
 	if probed() {

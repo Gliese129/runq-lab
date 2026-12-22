@@ -1,4 +1,4 @@
-# runq Python SDK (runq-sdk 0.6) — write a version, read an experiment
+# runq Python SDK (runq-sdk) — write a run's curves and results, read other runs
 
 The SDK never imports wandb, never decides when training stops, and never
 manages checkpoints. Everything works without runq too (manual mode writes
@@ -11,10 +11,10 @@ from runq import stats                   # estimates with errors (needs numpy)
 ctx = runq.context()                     # call once, early
 # Shortcut for one-off ablations; code that ships parses flags (argparse + {{args}}).
 lr = ctx.params.get("lr", 1e-3)          # sweep value, or this explicit default
-config = ctx.params["config"]            # required: raises if the experiment omits it
+config = ctx.params["config"]            # required: raises if the flow omits it
 # ctx.params.get("lr") without a default raises — write the default out
-seed = ctx.seed                          # deterministic per cell
-ctx.experiment_id, ctx.cell, ctx.version # ex…, the cell's name, this version's number
+seed = ctx.params["seed"]                # a swept seed; without one, ctx.seed is fixed per cell
+ctx.output_dir, ctx.checkpoint_dir       # what other steps read as {{@step}}/outputs, …/checkpoints
 
 with runq.log_group("train"):
     runq.log({"loss": loss, "reward": stats.est(rewards)}, step=step)  # curves (+ W&B)
@@ -26,7 +26,7 @@ runq.result({"pass": stats.pass_at_k(correct)}, section="math")        # one row
 Two writers, two jobs:
 
 - `runq.log(metrics, step=)` — training curves (`metrics.jsonl`): what someone
-  will read as a line over steps. Shown on the experiment's Curves tab and
+  will read as a line over steps. Shown on the table's Curves tab and
   forwarded to a W&B run linked with `runq.link("wandb", run)`. Which curves to
   log, and in what order: "Curves a person can read" below.
 - `runq.result(values, section=, **axes)` — the rows a view shows (`results.jsonl`):
@@ -36,8 +36,8 @@ Two writers, two jobs:
   stays in `results.jsonl`. See `references/views.md`.
 - `runq.report` / `runq.record` / `.record()` are the older names; they still work
   with a DeprecationWarning until the next release.
-- Checkpoints: write under `ctx.checkpoint_dir`. Every version of a cell has its own
-  directory; explicitly reference an earlier version's checkpoint path to resume from it.
+- Checkpoints: write under `ctx.checkpoint_dir`. Every run has its own directory; to
+  resume from an earlier one, pass it: `--resume {{@tk-…}}/checkpoints/<name>`.
 - `runq.utils.atomic_write(path)` — tmp + fsync + rename for any output file.
 
 ## Curves a person can read
@@ -51,7 +51,7 @@ for that:
   answer the experiment's question (reward, the eval accuracy, the gap being
   closed) and log them first, in a group of their own (`log_group("main")`), so
   they open the page. Tell the researcher which they are and suggest pinning
-  them: a pin holds for every experiment of the project and is the
+  them: a pin holds for every table of the project and is the
   researcher's to set, on the Curves tab.
 - **One chart answers one question.** A key is a chart: log a number when its
   curve is worth looking at, already aggregated (the mean over questions, as
@@ -96,24 +96,37 @@ stats.maj_at_k(answers, gold)                  # majority vote over k-subsets
 - Put a condition such as language in the cell's params (`lang: ja`), not in the
   metric name; a rate over a filter is `stats.pass_at_k(correct & lang_ok)`.
 
-## Read an experiment: scoring scripts
+## Read other runs, write results for them
+
+A script that is not the run itself (a scorer, a report step, a one-off on the login
+node) has two ways in. Both give the same object: `id`, `status`, `params`, `task_dir`,
+`output_dir`, `checkpoint_dir`, `started_at`, `finished_at`, `local`, and `.result(...)`.
 
 ```python
-exp = runq.experiment("/gs/work/kl/ex7817")     # its dir (holds job.json); runq.experiment() in a version = own
-for cell in exp.cells:                           # cell.name, cell.params, cell.selected, cell.versions
-    v = cell.selected                            # the version the cell shows
-    if v.status == "success":
+# score.py — a step: `command: python score.py {{@generate}}`; needs only the directories
+for d in sys.argv[1:]:
+    v = runq.read_run(d)                                     # {{@step}} as it is, no subpath
+    v.result({"acc": stats.est(score(v.output_dir))}, section="math")
+```
+
+```python
+# by table, where `runq ps` works (your machine, a connected login node)
+for cell in runq.experiment("ex-9d2796ad").cells:            # cell.name "#3", cell.params, cell.versions
+    v = cell.selected                                        # the run the table shows
+    if v.status == "success" and v.local:                    # local: its directory is on this machine
         v.result({"acc": stats.est(score(v.output_dir))}, section="math")
 ```
 
-Run it yourself wherever the experiment dir is readable (login node / CPU node, your
-tmux); runq does not start or stop it. `v.result` = `runq.result` for that version,
-written to `<task_dir>/results.<producer>.jsonl` (producer = script name, or
-`producer=`); views show it as source `<tk…>@<producer>`, also after the version
-finished. job.json updates when the experiment changes; re-read it to wait for versions.
-Versions from another target (`--into` there) are listed too but have `v.local == False`
-(paths are that target's; `v.result` raises naming `v.target`): skip them or score on that target.
-`exp.tasks` and `JobTask` are older names (`[c.selected for c in exp.cells]`, `Version`).
+- `v.result` = `runq.result` for that run, appended to `results.<producer>.jsonl` in its
+  directory (producer = the script's name, or `producer=`). The rows appear in the scored
+  run's own table, marked with the producer, within a minute while the target has
+  something running. On an idle target, and for runs that ended over two weeks ago, read
+  them with `runq ps fr-… --fresh` once the script is done.
+- Writing back suits a judge or a correction added to an existing table. When the scores
+  are a table of their own, use a step with `into:` and plain `runq.result`
+  (`references/views.md`, "Scoring").
+- A cell split with `--shard` shows several runs: go through `cell.runs`.
+- `AttributeError: … read_run` means an older SDK in the project's environment; upgrade it there.
 
 ## W&B
 
@@ -126,37 +139,42 @@ runq.link("wandb", run)                  # runq shows the run; runq.log forwards
 Once linked, every `runq.log` call is also `run.log(dict, step=)` — log once, not
 twice. An est goes to W&B as `name` plus its shown error (`name_stderr`, `name_std`,
 or `name_ci95_lo` / `name_ci95_hi`); a series as `name@k` and `name@k_stderr`.
-`runq.result` stays out of W&B: the run's summary gets `runq` = the experiment's
-results page (`RUNQ_RESULTS_URL`, set when runq serves the dashboard), else the
-version reference `ex…/<cell>@vN`.
+`runq.result` stays out of W&B: the run's summary gets `runq` = the table's
+results page (`RUNQ_RESULTS_URL`, set when runq serves the dashboard), else `ex-…/#3@v2`.
 
 `wandb_like_cfg` = `project`/`entity`/`tags`/`mode` from the project's
-`wandb:` block (fallback project = runq project name), `id` = task id with
-`resume="allow"` (online retries continue the same run), `name` from the
-swept values, `group` = experiment name at submit, `config` = params, and `mode="disabled"`
-when `RANK > 0` (one run per multi-GPU task; rank 0's system monitor covers
+`wandb:` block (fallback project = runq project name), `id` = run id (`tk-…`) with
+`resume="allow"`, `name` = the params that tell the run from its step's others
+(`kl=0.1 seed=2`, then `kl=0.1 seed=2 v2` when the cell runs again), `group` = the flow's name, `config` = params, and `mode="disabled"`
+when `RANK > 0` (one W&B run per multi-GPU run; rank 0's system monitor covers
 every GPU on its node). Every key is a default you can override.
 `runq.link(name, url_or_run)` works with any run-id scheme; call it right after
 init. No URL (offline/disabled run) = no-op.
 
-## Removed in 0.6 (use the replacements above)
+## Gone from the SDK (use the replacements above)
 
 `safe_save`, `best_checkpoint`, `latest_checkpoint`, `early_stop`, `Decision`,
 `patience`, `threshold`, `convergence`, `runq.range`, `runq.loop`, `runq.epoch`,
 `is_preempted` / `runq.preempted`, `RunqDiskFullError`, `TransportError`,
-`ctx.job_tasks()` (→ `runq.experiment()`), `runq.params` / `runq.seed` (→ `ctx.params` /
-`ctx.seed`), `latest_report_metrics`, and the `Context` / `ParamDict` / `get_ctx`
+`ctx.job_tasks()`, `runq.params` / `runq.seed` (→ `ctx.params`), `latest_report_metrics`, and the `Context` / `ParamDict` / `get_ctx`
 exports. `ctx.link_wandb(run)` still works with a DeprecationWarning (→
-`runq.link("wandb", run)`). `ctx.job_id` warns too (→ `ctx.experiment_id`).
+`runq.link("wandb", run)`). `runq.experiment()` takes a table's id; the experiment
+directory with `job.json` is gone.
 
-## RC3 directory and identity contract
+## Directories and identity
 
-- `ctx.output_dir` / `RUNQ_OUTPUT_DIR`: task `outputs/`; write training outputs there explicitly.
-- `ctx.checkpoint_dir` / `RUNQ_CHECKPOINT_DIR`: task `checkpoints/`.
-- `ctx.wandb_like_cfg["dir"]` = resolved `WANDB_DIR`, default task root. W&B creates `wandb/` under it, so pass the root (the default) rather than `task_dir/wandb`.
-- These directories always live in the task directory (under the target's `data_path`); submit rejects `environment`/`overrides.env` entries that redirect them. Submission creates/checks them on the target. CWD stays the code directory.
+- `ctx.output_dir` / `RUNQ_OUTPUT_DIR`: the run's `outputs/`; write training outputs there explicitly.
+- `ctx.checkpoint_dir` / `RUNQ_CHECKPOINT_DIR`: the run's `checkpoints/`.
+- `ctx.run_id` (`tk-…`), `ctx.flow_run_id` (`fr-…`), `ctx.flow`, `ctx.step`; for a step with
+  `into:` also `ctx.experiment_id` (`ex-…`), `ctx.cell` (`"#3"`) and `ctx.version`.
+- `ctx.shard` (0-based) and `ctx.num_shards`; without the SDK `RUNQ_SHARD`, `RUNQ_NUM_SHARDS`.
+- `ctx.seed` is derived from the cell: the same when it runs again, and in each of its
+  shards (so they can shuffle alike and take every n-th item; add `ctx.shard` to draw
+  different samples).
+- `ctx.wandb_like_cfg["dir"]` = resolved `WANDB_DIR`, default the run's directory. W&B creates `wandb/` under it, so pass the root (the default) rather than `task_dir/wandb`.
+- These directories always live in the run's directory (under the target's `data_path`); submit rejects `environment` / `env` entries that redirect them. Submission creates/checks them on the target. CWD stays the code directory.
 - Set global `RANK` (not `LOCAL_RANK`) before W&B init. Without `RANK`, explicitly disable W&B on nonzero framework global ranks and call `runq.link` on rank 0 only.
 - Call `runq.link("wandb", run)` after init. It records the run's actual URL, which stays correct for custom run ids. Core SDK does not import W&B.
-- A new version has a new task id and W&B run id (named `<cell> #N`, same `ctx.seed` as the cell's other versions). Explicitly choose an old checkpoint or run ID if reuse is needed. Offline bundles use W&B's official sync.
+- Running a cell again makes a new run id, directory and W&B run. Pass an old checkpoint or W&B id explicitly if reuse is needed. Offline bundles use W&B's official sync.
 - Artifact staging (`WANDB_DATA_DIR`), shared cache (`WANDB_CACHE_DIR`) and download (`artifact.download(root=...)`) are independent of run dir. Runq doesn't upload checkpoints or manage W&B credentials.
-- Task files remain until cleanup. Confirmed `clean all` deletes task dirs (including offline bundles, outputs and checkpoints) and task logs; overridden paths outside task dirs and shared caches survive. Preview before deleting unsynced data.
+- A run's files remain until `runq clean` deletes its directory (offline bundles, outputs and checkpoints included) and log; paths outside it and shared caches survive. Preview before deleting unsynced data.

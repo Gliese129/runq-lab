@@ -7,13 +7,16 @@ const routes: RouteRecordRaw[] = [
     children: [
       { path: '', name: 'overview', component: () => import('../views/Overview.vue') },
       { path: 'drafts/:draftId', name: 'draft', component: () => import('../views/DraftPage.vue'), props: true },
-      { path: 'projects/:project', name: 'project', component: () => import('../views/ProjectJobs.vue'), props: true },
+      { path: 'projects/:project', name: 'project', component: () => import('../views/ProjectPage.vue'), props: true },
       { path: 'projects/:project/views/:name', name: 'view', component: () => import('../views/ViewPage.vue'), props: true },
-      { path: 'projects/:project/:jobId', name: 'job-detail', component: () => import('../views/job/index.vue'), props: true },
-      { path: 'projects/:project/:jobId/:taskId', name: 'task-detail', component: () => import('../views/job/TaskDetail.vue'), props: true },
+      // Ids say what they are (the CLI prints these links): a flow run's
+      // graph, with one of its runs picked; a table.
+      { path: 'projects/:project/:flowRunId(fr-[^/]+)/:runId?', name: 'flow-run', component: () => import('../views/flowrun/index.vue'), props: true },
+      { path: 'projects/:project/:tableId(ex-[^/]+)', name: 'table', component: () => import('../views/table/index.vue'), props: true },
       { path: 'targets', name: 'targets', component: () => import('../views/Targets.vue') },
       { path: 'settings', name: 'settings', component: () => import('../views/Settings.vue') },
       { path: 'about', name: 'about', component: () => import('../views/About.vue') },
+      { path: ':rest(.*)*', name: 'not-found', component: () => import('../views/NotFound.vue') },
     ],
   },
 ]

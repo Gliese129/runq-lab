@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/gliese129/runq-lab/internal/config"
-	"github.com/gliese129/runq-lab/internal/job"
 	"github.com/gliese129/runq-lab/internal/preflight"
 	"github.com/gliese129/runq-lab/internal/project"
 	"github.com/gliese129/runq-lab/internal/store"
@@ -38,10 +37,10 @@ func TestPreflightWarnsNeverBlocks(t *testing.T) {
 	b := &Backend{Cfg: &config.TargetConfig{Name: "cl", SubmitTemplate: "submit {{run_sh}} 'oops", SubmitIDRegex: `job ([0-9]+)`},
 		Store: st, FS: newTestFSFromRunner(runner)}
 	proj := &project.Config{ProjectName: "p", WorkingDir: t.TempDir(), CmdTemplate: "sh missing.sh --lr {{lr}}"}
-	jobCfg := job.JobConfig{Project: "p", FixedParams: map[string]any{"lr": 0.1}}
+	jobCfg := testJob{Project: "p", Fixed: map[string]any{"lr": 0.1}}
 	ctx := context.Background()
 
-	text, plan, err := b.CompilePreview(ctx, jobCfg, proj)
+	text, plan, err := previewJob(b, ctx, jobCfg, proj)
 	if err != nil {
 		t.Fatalf("preview: %v", err)
 	}
@@ -55,7 +54,7 @@ func TestPreflightWarnsNeverBlocks(t *testing.T) {
 	}
 
 	var report preflight.Report
-	_, rows, err := b.Prepare(ctx, jobCfg, proj, SubmitOpts{Preflight: &report})
+	_, rows, err := prepareJob(b, ctx, jobCfg, proj, SubmitOpts{Preflight: &report})
 	if err != nil {
 		t.Fatalf("warnings must not block the submit: %v", err)
 	}

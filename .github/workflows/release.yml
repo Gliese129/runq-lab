@@ -58,6 +58,13 @@ jobs:
             -ldflags "-X github.com/gliese129/runq-lab/internal/version.Version=${GITHUB_REF_NAME}" \
             -o "$BINARY_NAME" ./cmd/runq
 
+      - name: Build the database migration tool
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: 0
+        run: go build -o "runq-migrate-${{ matrix.goos }}-${{ matrix.goarch }}" ./cmd/runq-migrate
+
       - name: Set up node
         uses: actions/setup-node@v4
         with:
@@ -100,6 +107,8 @@ jobs:
             > "runq-${{ matrix.goos }}-${{ matrix.goarch }}.sha256"
           sha256sum "runq-dashboard-${{ matrix.goos }}-${{ matrix.goarch }}" \
             > "runq-dashboard-${{ matrix.goos }}-${{ matrix.goarch }}.sha256"
+          sha256sum "runq-migrate-${{ matrix.goos }}-${{ matrix.goarch }}" \
+            > "runq-migrate-${{ matrix.goos }}-${{ matrix.goarch }}.sha256"
 
       - name: Upload runq release assets
         uses: softprops/action-gh-release@v2
@@ -111,6 +120,8 @@ jobs:
             runq-${{ matrix.goos }}-${{ matrix.goarch }}.sha256
             runq-dashboard-${{ matrix.goos }}-${{ matrix.goarch }}
             runq-dashboard-${{ matrix.goos }}-${{ matrix.goarch }}.sha256
+            runq-migrate-${{ matrix.goos }}-${{ matrix.goarch }}
+            runq-migrate-${{ matrix.goos }}-${{ matrix.goarch }}.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

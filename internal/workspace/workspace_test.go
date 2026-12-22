@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/gliese129/runq-lab/internal/job"
+	"github.com/gliese129/runq-lab/internal/flow"
 	"github.com/gliese129/runq-lab/internal/project"
 )
 
@@ -32,7 +32,7 @@ func TestPathHelpers(t *testing.T) {
 
 func TestWriteCreatesWorkspace(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "task1")
-	params := job.TaskParams{"lr": 0.1, "seed": 7}
+	params := flow.Params{"lr": 0.1, "seed": 7}
 	wandb := &project.WandbConfig{Project: "exp", Entity: "lab"}
 
 	if err := Write(dir, params, wandb, ""); err != nil {
@@ -69,7 +69,7 @@ func TestWriteCreatesWorkspace(t *testing.T) {
 
 func TestWriteOmitsWandbWhenNil(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "task1")
-	if err := Write(dir, job.TaskParams{"x": 1}, nil, ""); err != nil {
+	if err := Write(dir, flow.Params{"x": 1}, nil, ""); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
 	if _, err := os.Stat(WandbConfigPath(dir)); !os.IsNotExist(err) {

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 
 	"github.com/gliese129/runq-lab/internal/views"
 )
@@ -15,18 +16,26 @@ import (
 // producer and section narrow what is read.
 type ViewScope struct {
 	Spec views.Spec
-	Jobs []JobRow
-	// Versions are the selected versions of each job in Jobs, by job id.
+	Jobs []Experiment
+	// Versions are the shown versions of each table in Jobs, by table id.
 	Versions map[string][]ViewVersion
 }
 
 // ViewVersion is a cell's selected version with what a record needs to
 // name it: params, cell, status, version number, pin.
 type ViewVersion struct {
-	TaskRow
-	Params  map[string]any
-	Version int
-	Pinned  bool
+	Run
+	Params map[string]any
+	Cell   string // "#n"
+	Pinned bool
+}
+
+// CellName is the cell as views name it ("#n"; the run id out of a table).
+func (v ViewVersion) CellName() string {
+	if v.Cell != "" {
+		return v.Cell
+	}
+	return v.ID
 }
 
 // ViewSource is one record source of a version: the version's own
@@ -53,29 +62,24 @@ func (s *Store) ViewScope(ctx context.Context, spec views.Spec, override []strin
 	return sc, nil
 }
 
-// viewVersions lists a job's selected versions (superseded ones are history).
-func (s *Store) viewVersions(ctx context.Context, jobID string) ([]ViewVersion, error) {
-	tasks, err := s.ListTasks(ctx, TaskFilter{JobID: jobID, LiveOnly: true})
+// viewVersions lists the runs a table shows (per cell: the selected flow
+// run's version, else the latest).
+func (s *Store) viewVersions(ctx context.Context, experimentID string) ([]ViewVersion, error) {
+	runs, err := s.ListRuns(ctx, RunFilter{ExperimentID: experimentID, LiveOnly: true})
 	if err != nil {
 		return nil, err
 	}
-	picks, err := s.CellPicks(ctx, jobID)
+	cells, err := s.ListCells(ctx, experimentID)
 	if err != nil {
 		return nil, err
 	}
-	pinned := map[string]bool{}
-	for _, id := range picks {
-		pinned[id] = true
+	ordinal := map[string]int{}
+	for _, c := range cells {
+		ordinal[c.ID] = c.Ordinal
 	}
-	numbers := map[string]int{}
-	if all, err := s.JobTasksInOrder(ctx, jobID); err == nil {
-		for _, v := range all {
-			numbers[v.ID] = v.Version
-		}
-	}
-	out := make([]ViewVersion, 0, len(tasks))
-	for _, t := range tasks {
-		v := ViewVersion{TaskRow: t, Version: numbers[t.ID], Pinned: pinned[t.ID]}
+	out := make([]ViewVersion, 0, len(runs))
+	for _, t := range runs {
+		v := ViewVersion{Run: t, Cell: fmt.Sprintf("#%d", ordinal[t.CellID])}
 		_ = json.Unmarshal([]byte(t.ParamsJSON), &v.Params)
 		out = append(out, v)
 	}
@@ -142,6 +146,6 @@ func (src ViewSource) Record(section string, ts int64, axes, metrics map[string]
 }
 
 func (v ViewVersion) record(sourceID, producer, section string, ts int64, axes, metrics map[string]any) views.Record {
-	return views.Record{SourceID: sourceID, Producer: producer, JobID: v.JobID, Section: section, TS: ts, Axes: axes, Metrics: metrics,
+	return views.Record{SourceID: sourceID, Producer: producer, JobID: v.ExperimentID, Section: section, TS: ts, Axes: axes, Metrics: metrics,
 		Params: v.Params, Cell: v.CellName(), Status: v.Status, Version: v.Version, Pinned: v.Pinned}
 }

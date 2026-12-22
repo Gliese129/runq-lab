@@ -24,12 +24,12 @@ const IngestFileLinks = "links"
 type ResultRecordRow struct {
 	Section string
 
-	TaskID      string
-	JobID       string
-	TS          int64
-	AxesJSON    string // compact JSON object
-	MetricsJSON string // compact JSON object
-	IndexJSON   string // JSON array of axis names; "" = none
+	RunID        string
+	ExperimentID string
+	TS           int64
+	AxesJSON     string // compact JSON object
+	MetricsJSON  string // compact JSON object
+	IndexJSON    string // JSON array of axis names; "" = none
 }
 
 // FileIngestMark is one (task, file) incremental-ingest state — same
@@ -47,7 +47,7 @@ func (s *Store) GetFileIngestMark(ctx context.Context, taskID, file string) (Fil
 	var final int
 	err := s.db.QueryRowContext(ctx,
 		`SELECT file_size, parsed_offset, final, dropped_count
-		 FROM file_ingest WHERE task_id = ? AND file = ?`,
+		 FROM file_ingest WHERE run_id = ? AND file = ?`,
 		taskID, file).Scan(&m.Size, &m.Offset, &final, &m.Dropped)
 	if err == sql.ErrNoRows {
 		return FileIngestMark{}, nil
@@ -69,9 +69,9 @@ func (s *Store) SetFileIngestMark(ctx context.Context, taskID, file string, m Fi
 }
 
 const upsertFileIngestSQL = `
-	INSERT INTO file_ingest (task_id, file, file_size, parsed_offset, final, dropped_count)
+	INSERT INTO file_ingest (run_id, file, file_size, parsed_offset, final, dropped_count)
 	VALUES (?, ?, ?, ?, ?, ?)
-	ON CONFLICT(task_id, file) DO UPDATE SET
+	ON CONFLICT(run_id, file) DO UPDATE SET
 		file_size     = excluded.file_size,
 		parsed_offset = excluded.parsed_offset,
 		final         = excluded.final,
@@ -100,7 +100,7 @@ func (s *Store) applyResultsDelta(ctx context.Context, sourceID, taskID, file st
 	defer func() { _ = tx.Rollback() }()
 
 	if rebuild {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM record_latest WHERE task_id=?`, sourceID); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM record_latest WHERE run_id=?`, sourceID); err != nil {
 			return err
 		}
 	}
@@ -141,26 +141,36 @@ func (s *Store) SumResultsDropped(ctx context.Context, jobID string) (int64, err
 	err := s.db.QueryRowContext(ctx, `
 		SELECT COALESCE(SUM(fi.dropped_count), 0)
 		FROM file_ingest fi
-		JOIN tasks t ON t.id = fi.task_id
-		WHERE t.job_id = ? AND t.superseded_by IS NULL AND fi.file = ?`, jobID, IngestFileResults).Scan(&n)
+		JOIN runs t ON t.id = fi.run_id
+		WHERE t.experiment_id = ? AND t.id IN (SELECT run_id FROM shown_runs) AND fi.file = ?`, jobID, IngestFileResults).Scan(&n)
 	return n, err
 }
 
 // liveSourceSQL keeps record_latest rows whose task (the part of task_id
 // before "@producer") a rerun has not superseded: superseded tasks are
 // history, out of results and views.
-const liveSourceSQL = `(CASE WHEN instr(record_latest.task_id, '@') > 0
-	THEN substr(record_latest.task_id, 1, instr(record_latest.task_id, '@') - 1)
-	ELSE record_latest.task_id END) NOT IN (SELECT id FROM tasks WHERE job_id = record_latest.job_id AND superseded_by IS NOT NULL)`
+const liveSourceSQL = `(CASE WHEN instr(record_latest.run_id, '@') > 0
+	THEN substr(record_latest.run_id, 1, instr(record_latest.run_id, '@') - 1)
+	ELSE record_latest.run_id END) IN (SELECT run_id FROM shown_runs)`
 
 // ListResultRecords returns a job's live result records ordered by task then
 // record order — the raw material for the results endpoint's columnar
 // assembly (RQ2-1 c3).
-func (s *Store) ListResultRecords(ctx context.Context, jobID string) ([]ResultRecordRow, error) {
+func (s *Store) ListResultRecords(ctx context.Context, experimentID string) ([]ResultRecordRow, error) {
+	return s.queryResultRecords(ctx, `experiment_id = ? AND `+liveSourceSQL, experimentID)
+}
+
+// RunResultRecords returns one run's result records (its own and its
+// producers'), in or out of a table.
+func (s *Store) RunResultRecords(ctx context.Context, runID string) ([]ResultRecordRow, error) {
+	return s.queryResultRecords(ctx, `(run_id = ? OR run_id LIKE ? || '@%')`, runID, runID)
+}
+
+func (s *Store) queryResultRecords(ctx context.Context, where string, args ...any) ([]ResultRecordRow, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT task_id, job_id, ts, axes_json, metrics_json, section, index_json
-		 FROM record_latest WHERE job_id = ? AND `+liveSourceSQL+`
-		 ORDER BY task_id, section, key_json`, jobID)
+		`SELECT run_id, experiment_id, ts, axes_json, metrics_json, section, index_json
+		 FROM record_latest WHERE `+where+`
+		 ORDER BY run_id, section, key_json`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +178,7 @@ func (s *Store) ListResultRecords(ctx context.Context, jobID string) ([]ResultRe
 	var out []ResultRecordRow
 	for rows.Next() {
 		var r ResultRecordRow
-		if err := rows.Scan(&r.TaskID, &r.JobID, &r.TS, &r.AxesJSON, &r.MetricsJSON, &r.Section, &r.IndexJSON); err != nil {
+		if err := rows.Scan(&r.RunID, &r.ExperimentID, &r.TS, &r.AxesJSON, &r.MetricsJSON, &r.Section, &r.IndexJSON); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -191,12 +201,12 @@ func (s *Store) ApplyLinksIngest(ctx context.Context, taskID string, links map[s
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `DELETE FROM task_links WHERE task_id = ?`, taskID); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM run_links WHERE run_id = ?`, taskID); err != nil {
 		return err
 	}
 	for name, url := range links {
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO task_links (task_id, name, url) VALUES (?, ?, ?)`, taskID, name, url); err != nil {
+			`INSERT INTO run_links (run_id, name, url) VALUES (?, ?, ?)`, taskID, name, url); err != nil {
 			return err
 		}
 	}
@@ -219,7 +229,7 @@ func (s *Store) TaskLinks(ctx context.Context, taskIDs []string) (map[string]map
 			args[i] = id
 		}
 		rows, err := s.db.QueryContext(ctx,
-			`SELECT task_id, name, url FROM task_links WHERE task_id IN (`+ph+`)`, args...)
+			`SELECT run_id, name, url FROM run_links WHERE run_id IN (`+ph+`)`, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -246,9 +256,9 @@ func (s *Store) TaskLinks(ctx context.Context, taskIDs []string) (map[string]map
 // job's live tasks: every results.<producer>.jsonl ingest has seen.
 func (s *Store) ProducerSources(ctx context.Context, jobID string) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT fi.task_id, fi.file FROM file_ingest fi JOIN tasks t ON t.id = fi.task_id
-		WHERE t.job_id = ? AND t.superseded_by IS NULL AND fi.file LIKE 'results.%'
-		ORDER BY fi.task_id, fi.file`, jobID)
+		SELECT fi.run_id, fi.file FROM file_ingest fi JOIN runs t ON t.id = fi.run_id
+		WHERE t.experiment_id = ? AND t.id IN (SELECT run_id FROM shown_runs) AND fi.file LIKE 'results.%'
+		ORDER BY fi.run_id, fi.file`, jobID)
 	if err != nil {
 		return nil, err
 	}

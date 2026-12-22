@@ -15,7 +15,7 @@ type killRecordingLane struct {
 	calls int
 }
 
-func (l *killRecordingLane) KillJob(context.Context, string) error {
+func (l *killRecordingLane) KillFlowRun(context.Context, string) error {
 	l.calls++
 	return l.err
 }
@@ -27,10 +27,10 @@ func TestKillJobAttemptsEveryGenerationAndJoinsErrors(t *testing.T) {
 	}
 	defer st.Close()
 	ctx := context.Background()
-	if err := st.InsertJob(ctx, &store.JobRow{
-		ID: "j1", ProjectName: "p", Status: "running", TotalTasks: 3,
+	if err := st.ImportFlowRun(ctx, store.FlowRun{
+		ID: "j1", ProjectName: "p", Status: "running", TotalRuns: 3,
 		CreatedAt: time.Now(), Target: "hpc",
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -46,7 +46,7 @@ func TestKillJobAttemptsEveryGenerationAndJoinsErrors(t *testing.T) {
 	m.SetRetiringLane("hpc", "old-a", retiringFailed)
 	m.SetRetiringLane("hpc", "old-b", retiringOK)
 
-	err = m.KillJob(ctx, "j1")
+	err = m.KillFlowRun(ctx, "j1")
 	if !errors.Is(err, activeCause) || !errors.Is(err, retiringCause) {
 		t.Fatalf("KillJob error = %v, want both active and retiring causes", err)
 	}
@@ -68,17 +68,17 @@ func TestKillJobOnTargetReachesOnlyThatTarget(t *testing.T) {
 	}
 	defer st.Close()
 	ctx := context.Background()
-	if _, err := st.DB().Exec(`INSERT INTO projects (name, config_json) VALUES ('p', '{}')`); err != nil {
+	if _, err := st.DB().Exec(`INSERT INTO projects (name, id, config_json) VALUES ('p', 'pj-p', '{}')`); err != nil {
 		t.Fatal(err)
 	}
 	for _, j := range []struct{ id, target string }{{"exm", "a"}, {"exb", "b"}} {
-		if err := st.InsertJob(ctx, &store.JobRow{ID: j.id, ProjectName: "p", ConfigJSON: "{}", Status: "running", Target: j.target, CreatedAt: time.Now()}); err != nil {
+		if err := st.ImportFlowRun(ctx, store.FlowRun{ID: j.id, ProjectName: "p", Status: "running", Target: j.target, CreatedAt: time.Now()}, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// exm: first submission on a, an append on b. exb: only on b.
 	for _, tk := range []struct{ id, job, target string }{{"tka1", "exm", "a"}, {"tkb2", "exm", "b"}, {"tkb1", "exb", "b"}} {
-		if err := st.InsertTask(ctx, &store.TaskRow{ID: tk.id, JobID: tk.job, ProjectName: "p", Command: "true", ParamsJSON: "{}",
+		if err := st.InsertRun(ctx, &store.Run{ID: tk.id, FlowRunID: tk.job, ProjectName: "p", Command: "true", ParamsJSON: "{}",
 			Status: "running", Target: tk.target, EnqueuedAt: time.Now()}); err != nil {
 			t.Fatal(err)
 		}
@@ -101,5 +101,20 @@ func TestKillJobOnTargetReachesOnlyThatTarget(t *testing.T) {
 	}
 	if a.calls != 1 || b.calls != 0 {
 		t.Fatalf("kill exm on a reached a=%d b=%d, want a only", a.calls, b.calls)
+	}
+	cancelled := func(id string) (yes bool) {
+		if err := st.DB().QueryRow(`SELECT cancelled_at IS NOT NULL FROM flow_runs WHERE id = ?`, id).Scan(&yes); err != nil {
+			t.Fatal(err)
+		}
+		return yes
+	}
+	if cancelled("exm") {
+		t.Error("exm goes on running on b: it is not cancelled")
+	}
+	if err := m.KillJobOnTarget(ctx, "exb", "b"); err != nil || !cancelled("exb") {
+		t.Errorf("stopping all exb still runs is a cancel (%v)", err)
+	}
+	if err := m.KillFlowRun(ctx, "exm"); err != nil || !cancelled("exm") {
+		t.Errorf("KillFlowRun is a cancel (%v)", err)
 	}
 }

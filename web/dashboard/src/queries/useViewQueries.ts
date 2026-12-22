@@ -18,6 +18,7 @@ export function useViewsQuery(project: MaybeRefOrGetter<string>) {
   return useQuery({
     queryKey: computed(() => qk.views(toValue(project))),
     queryFn: () => viewsApi.list(toValue(project)),
+    enabled: computed(() => !!toValue(project)),
     staleTime: 60_000,
   })
 }
@@ -67,21 +68,21 @@ export function useViewSeriesQuery(
   return query
 }
 
-/** The views that make up a job's Results: every project view rendered
- *  against this job alone, kept when it has real rows — or, for a view of
- *  curves only, when the job logs one of the curve metrics. Renders are put
+/** The views that make up a table's Results: every project view rendered
+ *  against this table alone, kept when it has real rows — or, for a view of
+ *  curves only, when the table logs one of the curve metrics. Renders are put
  *  in the cache under the keys ViewPanel uses, so opening one is instant. */
-export function useJobViewsQuery(
+export function useTableViewsQuery(
   project: MaybeRefOrGetter<string>,
-  jobId: MaybeRefOrGetter<string>,
+  tableId: MaybeRefOrGetter<string>,
   metricKeys: MaybeRefOrGetter<string[]>,
 ) {
   const qc = useQueryClient()
   return useQuery({
-    queryKey: computed(() => qk.viewsForJob(toValue(project), toValue(jobId), toValue(metricKeys))),
+    queryKey: computed(() => qk.viewsForTable(toValue(project), toValue(tableId), toValue(metricKeys))),
     queryFn: async () => {
       const p = toValue(project)
-      const jobs = [toValue(jobId)]
+      const jobs = [toValue(tableId)]
       const metrics = new Set(toValue(metricKeys))
       const list = await viewsApi.list(p)
       const kept = await Promise.all(list.map(async (v) => {
@@ -91,7 +92,7 @@ export function useJobViewsQuery(
           const hasCurves = (r.charts ?? []).some((c) => c.template === 'curves' && metrics.has(String(c.metric)))
           return hasRows || hasCurves ? v : null
         } catch {
-          return null // a view that cannot render for this job is not part of it
+          return null // a view that cannot render for this table is not part of it
         }
       }))
       return kept.filter((v): v is NonNullable<typeof v> => v !== null)

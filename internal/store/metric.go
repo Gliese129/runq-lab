@@ -19,7 +19,7 @@ func (s *Store) GetIngestMark(ctx context.Context, taskID string) (IngestMark, e
 	var m IngestMark
 	var final int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT file_size, parsed_offset, final FROM metrics_ingest WHERE task_id = ?`,
+		`SELECT file_size, parsed_offset, final FROM metrics_ingest WHERE run_id = ?`,
 		taskID).Scan(&m.Size, &m.Offset, &final)
 	if err == sql.ErrNoRows {
 		return IngestMark{}, nil
@@ -38,9 +38,9 @@ func (s *Store) SetIngestMark(ctx context.Context, taskID string, m IngestMark) 
 		final = 1
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO metrics_ingest (task_id, file_size, parsed_offset, final)
+		INSERT INTO metrics_ingest (run_id, file_size, parsed_offset, final)
 		VALUES (?, ?, ?, ?)
-		ON CONFLICT(task_id) DO UPDATE SET
+		ON CONFLICT(run_id) DO UPDATE SET
 			file_size = excluded.file_size,
 			parsed_offset = excluded.parsed_offset,
 			final = excluded.final`,
@@ -50,14 +50,14 @@ func (s *Store) SetIngestMark(ctx context.Context, taskID string, m IngestMark) 
 
 // MetricSummaryRow is one (task, key) streaming reduction.
 type MetricSummaryRow struct {
-	TaskID string
-	JobID  string
-	Key    string
-	Min    float64
-	Max    float64
-	Last   float64
-	LastTS int64
-	Count  int64
+	RunID        string
+	ExperimentID string
+	Key          string
+	Min          float64
+	Max          float64
+	Last         float64
+	LastTS       int64
+	Count        int64
 }
 
 // MergeMetricSummaries upserts delta reductions into metric_summary.
@@ -80,9 +80,9 @@ func mergeMetricSummariesTx(ctx context.Context, tx *sql.Tx, rows []MetricSummar
 		return nil
 	}
 	stmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO metric_summary (task_id, job_id, key, min, max, last, last_ts, count)
+		INSERT INTO metric_summary (run_id, experiment_id, key, min, max, last, last_ts, count)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(task_id, key) DO UPDATE SET
+		ON CONFLICT(run_id, key) DO UPDATE SET
 			min     = MIN(metric_summary.min, excluded.min),
 			max     = MAX(metric_summary.max, excluded.max),
 			last    = CASE WHEN excluded.last_ts >= metric_summary.last_ts
@@ -94,7 +94,7 @@ func mergeMetricSummariesTx(ctx context.Context, tx *sql.Tx, rows []MetricSummar
 	}
 	defer stmt.Close()
 	for _, r := range rows {
-		if _, err := stmt.ExecContext(ctx, r.TaskID, r.JobID, r.Key, r.Min, r.Max, r.Last, r.LastTS, r.Count); err != nil {
+		if _, err := stmt.ExecContext(ctx, r.RunID, r.ExperimentID, r.Key, r.Min, r.Max, r.Last, r.LastTS, r.Count); err != nil {
 			return err
 		}
 	}
@@ -121,7 +121,7 @@ func (s *Store) ApplyIngestDelta(ctx context.Context, taskID string, rebuild boo
 	defer func() { _ = tx.Rollback() }()
 
 	if rebuild {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM metric_summary WHERE task_id = ?`, taskID); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM metric_summary WHERE run_id = ?`, taskID); err != nil {
 			return err
 		}
 	}
@@ -133,9 +133,9 @@ func (s *Store) ApplyIngestDelta(ctx context.Context, taskID string, rebuild boo
 		final = 1
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO metrics_ingest (task_id, file_size, parsed_offset, final)
+		INSERT INTO metrics_ingest (run_id, file_size, parsed_offset, final)
 		VALUES (?, ?, ?, ?)
-		ON CONFLICT(task_id) DO UPDATE SET
+		ON CONFLICT(run_id) DO UPDATE SET
 			file_size = excluded.file_size,
 			parsed_offset = excluded.parsed_offset,
 			final = excluded.final`,
@@ -155,7 +155,7 @@ func (s *Store) ApplyIngestDelta(ctx context.Context, taskID string, rebuild boo
 
 // ListMetricSummaries returns a job's summaries, optionally one key only.
 func (s *Store) ListMetricSummaries(ctx context.Context, jobID, key string) ([]MetricSummaryRow, error) {
-	query := `SELECT task_id, job_id, key, min, max, last, last_ts, count FROM metric_summary WHERE job_id = ?`
+	query := `SELECT run_id, experiment_id, key, min, max, last, last_ts, count FROM metric_summary WHERE experiment_id = ?`
 	args := []any{jobID}
 	if key != "" {
 		query += ` AND key = ?`
@@ -169,7 +169,7 @@ func (s *Store) ListMetricSummaries(ctx context.Context, jobID, key string) ([]M
 	var out []MetricSummaryRow
 	for rows.Next() {
 		var r MetricSummaryRow
-		if err := rows.Scan(&r.TaskID, &r.JobID, &r.Key, &r.Min, &r.Max, &r.Last, &r.LastTS, &r.Count); err != nil {
+		if err := rows.Scan(&r.RunID, &r.ExperimentID, &r.Key, &r.Min, &r.Max, &r.Last, &r.LastTS, &r.Count); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -197,7 +197,7 @@ func (s *Store) TaskCleanStats(ctx context.Context, taskIDs []string) (map[strin
 		}
 
 		mrows, err := s.db.QueryContext(ctx,
-			`SELECT task_id, file_size FROM metrics_ingest WHERE task_id IN (`+ph+`)`, args...)
+			`SELECT run_id, file_size FROM metrics_ingest WHERE run_id IN (`+ph+`)`, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -224,7 +224,7 @@ func (s *Store) TaskCleanStats(ctx context.Context, taskIDs []string) (map[strin
 // over summaries — O(tasks × keys) rows, tiny by construction.
 func (s *Store) MetricKeys(ctx context.Context, jobID string) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT DISTINCT key FROM metric_summary WHERE job_id = ? ORDER BY key`, jobID)
+		`SELECT DISTINCT key FROM metric_summary WHERE experiment_id = ? ORDER BY key`, jobID)
 	if err != nil {
 		return nil, err
 	}
@@ -238,4 +238,32 @@ func (s *Store) MetricKeys(ctx context.Context, jobID string) ([]string, error) 
 		keys = append(keys, k)
 	}
 	return keys, rows.Err()
+}
+
+// MetricSummariesForRuns returns the summaries of the given runs (all keys).
+func (s *Store) MetricSummariesForRuns(ctx context.Context, runIDs []string) ([]MetricSummaryRow, error) {
+	var out []MetricSummaryRow
+	const chunk = 500
+	for start := 0; start < len(runIDs); start += chunk {
+		ids := runIDs[start:min(start+chunk, len(runIDs))]
+		ph := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+		args := make([]any, len(ids))
+		for i, id := range ids {
+			args[i] = id
+		}
+		rows, err := s.db.QueryContext(ctx, `SELECT run_id, experiment_id, key, min, max, last, last_ts, count FROM metric_summary WHERE run_id IN (`+ph+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var r MetricSummaryRow
+			if err := rows.Scan(&r.RunID, &r.ExperimentID, &r.Key, &r.Min, &r.Max, &r.Last, &r.LastTS, &r.Count); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out = append(out, r)
+		}
+		rows.Close()
+	}
+	return out, nil
 }

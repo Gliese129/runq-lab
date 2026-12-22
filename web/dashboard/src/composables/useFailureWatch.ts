@@ -1,8 +1,8 @@
 import { ref, watch, type Ref } from 'vue'
 import i18n from '@/plugins/i18n'
-import type { JobSummary } from '@/types/api'
+import type { FlowRunSummary, RunView } from '@/types/api'
 
-// A failure is the one arrival worth interrupting for: the experiment's row
+// A failure is the one arrival worth interrupting for: the run's row
 // flashes once, and while the tab is in the background its title counts
 // new failures ("(2 failed) runq") until the reader comes back. Successes
 // arrive silently (the dot just changes colour).
@@ -10,8 +10,8 @@ import type { JobSummary } from '@/types/api'
 const FLASH_MS = 1600
 const BASE_TITLE = 'runq'
 
-/** Experiments whose failed count just went up (flashing right now). */
-export const flashingJobs = ref(new Set<string>())
+/** Flow runs whose failed count just went up (flashing right now). */
+export const flashingFlowRuns = ref(new Set<string>())
 let unseen = 0
 
 function setTitle() {
@@ -27,17 +27,17 @@ function flash(set: Ref<Set<string>>, key: string) {
   }, FLASH_MS)
 }
 
-/** Watch the experiment list; install once (the layout does). */
-export function installFailureWatch(jobs: Ref<JobSummary[] | undefined>) {
+/** Watch the flow run list; install once (the layout does). */
+export function installFailureWatch(flowRuns: Ref<FlowRunSummary[] | undefined>) {
   let seen: Map<string, number> | null = null
-  watch(jobs, (list) => {
+  watch(flowRuns, (list) => {
     if (!list) return
-    const now = new Map(list.map((j) => [j.id, j.tasks.failed]))
+    const now = new Map(list.map((f) => [f.id, f.runs.failed]))
     if (seen) {
       for (const [id, failed] of now) {
         const before = seen.get(id)
         if (before !== undefined && failed > before) {
-          flash(flashingJobs, id)
+          flash(flashingFlowRuns, id)
           if (document.hidden) unseen += failed - before
         }
       }
@@ -53,8 +53,17 @@ export function installFailureWatch(jobs: Ref<JobSummary[] | undefined>) {
   })
 }
 
-/** Per-page flash set for cells (keys are cell names). */
-export function useCellFlash() {
+/** One page's runs: those that turn failed while it is open flash once. */
+export function useRunFlash() {
   const flashing = ref(new Set<string>())
-  return { flashing, flash: (key: string) => flash(flashing, key) }
+  function watchRuns(runs: Ref<readonly RunView[]>) {
+    let before: Map<string, string> | null = null
+    watch(runs, (list) => {
+      if (!list.length) return
+      const now = new Map(list.map((r) => [r.id, r.status]))
+      if (before) for (const [id, st] of now) if (st === 'failed' && before.has(id) && before.get(id) !== 'failed') flash(flashing, id)
+      before = now
+    }, { immediate: true })
+  }
+  return { flashing, watchRuns }
 }

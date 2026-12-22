@@ -3,7 +3,6 @@ package cli
 import (
 	"os"
 	"strconv"
-	"text/tabwriter"
 
 	"github.com/gliese129/runq-lab/internal/api"
 )
@@ -18,17 +17,9 @@ func getSocketPath() string {
 	return api.DefaultSocketPath()
 }
 
-// ── Helpers (provided) ──
-
 // printJSON prints v as indented JSON to stdout.
 func printJSON(v any) {
 	writeJSON(os.Stdout, v)
-}
-
-// newTable creates a tab-aligned writer for CLI table output.
-// Call w.Flush() after writing all rows.
-func newTable() *tabwriter.Writer {
-	return tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 }
 
 // humanBytes formats a byte count with a human-readable suffix.

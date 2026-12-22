@@ -1,29 +1,36 @@
 ---
 name: runq
 description: >
-  Operate runq (runq-lab) — the experiment runner that submits ablation sweeps
-  to HPC schedulers (SGE/UGE, Slurm, PBS) and local GPU executors, tracks every
-  version, and serves a dashboard. Use when the user asks for runq, or wants
-  experiments queued on a scheduler, tracked or compared as cells of an
-  ablation; when you write project.yaml / job.yaml or runq targets; or when you
-  read, debug, kill or clean runq experiments, logs and results. A quick one-off run
-  in the shell you already have (an interactive node, a laptop) runs directly.
+  Operate runq (runq-lab) — the experiment runner that submits ablation studies
+  to HPC schedulers (SGE/UGE, Slurm, PBS) and local GPU executors, runs steps in
+  dependency order, tracks every run, and serves a dashboard. Use when the user
+  asks for runq, or wants experiments queued on a scheduler, chained (train →
+  eval → report), split into shards, packed several to a job, tracked or
+  compared as cells of an ablation table; when you write project.yaml /
+  flow.yaml or runq targets; or when you read, debug, kill or clean runq runs,
+  logs and results. A quick one-off run or a smoke check in the shell you
+  already have (an interactive node, a laptop) runs directly.
 ---
 
-# runq — guide for agents (v0.6)
+# runq — guide for agents (two-layer model: flow.yaml, fr-, tk-, ex-)
 
-You drive runq through its CLI; the researcher watches the dashboard. An
-experiment is a short YAML file plus plain training code; runq handles the
-environment, directories, code sync and bookkeeping. This page is what every
-session needs; the references hold the detail.
+You drive runq through its CLI; the researcher watches the dashboard. A study is
+one flow file (`flow.yaml`) plus plain training code; runq handles the order of
+the steps, the environment, directories, code sync and bookkeeping. This page is
+what every session needs; the references hold the detail.
+
+You remember `job.yaml`, `--into`, `cells:` or `jb…` ids? That is the earlier
+model; `references/migration.md` shows how each piece is written now.
 
 ## Is this a runq run?
 
-Use runq when the run goes through a scheduler (qsub/sbatch, a reservation), when
-it is one cell of an ablation the researcher will compare (its smoke test too), or
-when they asked for runq. Run directly in your shell for a quick one-off outside any
-experiment (a small model on an interactive node, a script check, a debugging rerun
-you watch yourself), and mention that `runq draft` can turn it into a tracked experiment.
+Use runq when the run goes through a scheduler (qsub/sbatch, a reservation) as part
+of a study, when its result is a cell the researcher will compare, or when they
+asked for runq. Run directly in your shell for a quick one-off and for smoke
+checks: an interactive or free node answers faster than the queue. Give runq a
+smoke check when the scheduler environment itself is in question (node type,
+reservation, multi-GPU launch), as a step without `into:`, so it stays out of
+every table.
 
 ## Start by orienting
 
@@ -31,7 +38,8 @@ you watch yourself), and mention that `runq draft` can turn it into a tracked ex
 runq --version; runq serve status        # service up? data dir, socket, logs
 runq target show                         # targets + which is default
 runq project ls                          # registered projects
-ls project.yaml job*.yaml .rsync 2>/dev/null
+runq ps                                  # recent flow runs
+ls project.yaml flows/*.yaml .rsync 2>/dev/null
 ```
 
 If `runq serve status` says "stopped", run `runq serve -d`. A socket error
@@ -39,70 +47,141 @@ If `runq serve status` says "stopped", run `runq serve -d`. A socket error
 start or restart it before looking at the cluster. When you look after a run
 while the researcher is away, read "Waiting and long runs" below first.
 
+## A flow file
+
+```yaml
+# flows/kl.yaml — does a KL penalty help, and at what strength?
+project: math-rl
+section: kl                                  # an existing section; may be left out
+params: {group: tga-lab, h_rt: "4:00:00"}    # shared by every step
+steps:
+  cache:                                     # no into: → in no table
+    command: python build_cache.py
+  train:
+    into: train                              # the table its cells fill
+    sweep: {kl: [0, 0.1], seed: [1, 2]}      # 4 cells
+    command: python train.py --cache {{@cache}}/outputs --kl {{kl}} --seed {{seed}}
+  eval:
+    into: eval
+    params: {h_rt: "1:00:00"}                # overrides the shared value
+    sweep:
+      ckpt: "@train[*]"                      # one cell per train run …
+      bench: [math, code]                    # … × bench = 8; kl and seed come along
+    command: python eval.py --ckpt {{ckpt}}/checkpoints/last --bench {{bench}}
+  report:
+    command: python report.py {{@eval[bench=math]}}
+```
+
+- `{{kl}}` is a param. `{{@cache}}` is the directory of that step's run. A ref is
+  also the dependency: the run starts once every run it reads has succeeded.
+- `{{@eval[bench=math]}}` picks runs by param; several become several directories
+  separated by spaces. `{{@tk-…}}` reads a run the project already has.
+- `ready: {wait: ["@cache", "@train"]}` is a join: a step with no command that
+  others wait on. `after: ["@ready"]` waits without reading; keep it for the few
+  cases where the command names no directory of the upstream.
+
+Planning the tables, every field, reuse rules → `references/flows.md`.
+
+## Split a long run, pack short ones
+
+By default every run is one scheduler job. When that does not fit, regroup on the
+draft; the flow file stays about the experiment:
+
+| Situation | Do |
+|---|---|
+| One run is too long for the time limit, or could go in parallel (generation, votes, scoring many items) | `--shard votes=8`: each run of `votes` becomes 8 runs, one job each, and stays **one cell** |
+| Many runs of a few minutes, each waiting in the queue | `--pack eval=4`: 4 runs share one job, one after another; the time limit covers all 4. New: start with a small pack |
+
+```bash
+runq draft flows/votes.yaml --shard votes=8
+runq draft edit dr-8f2b0a1c --pack eval=4      # or on a draft you have; 1 undoes it
+```
+
+The script takes its slice from `RUNQ_SHARD` (0-based) and `RUNQ_NUM_SHARDS`:
+`items[shard::num_shards]`. runq keeps the shards' outputs side by side and does not
+add up their numbers, so a next step merges them: `{{@votes}}` there is all 8
+directories, separated by spaces. An example with the merge → `references/flows.md`,
+"Shards and packs".
+
+Leave the shard number out of `sweep:` and out of a `for` loop inside `command:`. As a
+param it makes every shard a row of the researcher's table; the draft warns when it
+sees `shard`, `shard_id` or `shard_index` there.
+
 ## Commands
 
 | Goal | Command |
 |---|---|
-| Plan (submits nothing) | `runq draft job.yaml` → draft `dr…` (`--json`: draft, plan table, warnings) |
-| Submit the draft | `runq submit dr… --json` → `{job_id,total_tasks,draft_id}` (repeat-safe). A job file passed to `submit` outside a terminal is refused |
-| Change a draft | `runq show dr… --yaml > plan.yaml`, edit, `runq draft edit dr… -f plan.yaml` · `runq draft ps` |
-| Keep a draft for review | An unsubmitted draft is discarded a day after its last edit; `runq draft expire dr… 3d` (or `never`) when the researcher will review it later |
-| More cells, or a cell again (seeds, a missing row, a failed cell, a re-eval) | `runq draft job.yaml --into <ex…> [--rerun <cell>]` → read new / new_version / skipped, then `runq submit dr…` |
-| Experiments / one experiment's versions | `runq ps --json` · `runq ps <ex…> --json` (`--fresh` probes the scheduler first) |
-| Params, commands, replaced versions, scheduler fields | add `--detail` to any `--json` command (one version: `runq show tk… --detail`) |
-| Wait for a point (instead of sleep loops or polling over ssh) | `runq wait <ex…\|tk…> --until 'tk….step>=N' --max 8h --json` — returns when a condition holds, a version fails, all finish, or at `--max` (default 30m); without `--until`, also at any status change |
-| One experiment / version / project | `runq show <ex…\|ex…/<cell>[@vN]\|tk…\|pj…>` |
-| Log tail / matching lines | `runq logs <ex…/<cell>[@vN] \| tk…> -n 200` · `runq logs <ex…/<cell>> --grep 'loss\|step' -n 20` |
-| Result rows | `runq view --experiment <ex…>` (`--spec` for editable YAML, `--json`, `--format csv`) |
-| Kill | `runq kill <ex…\|ex…/<cell>[@vN]\|tk…>` |
-| An experiment back as job.yaml | `runq export <ex…> [-o file]` |
-| Rename (ids never change) | `runq rename <ex…\|pj…\|project-name> "<new name>"` |
-| Tags (kind of run, benchmark) | `runq tag ls <project>` first, then `tags: [eval, polymath]` in job.yaml / view YAML · existing: `runq tag <ex…> <tag…>` · `runq tag --view <name> <tag…>` |
-| Sections | `runq section ls <project>` · `runq draft job.yaml -s <section>` · `runq section move <section> <ex…>` · a view: `runq section move <section> --view <name>` |
-| Register / update a project | `runq project project.yaml` (re-run after editing the file) |
+| Plan (submits nothing) | `runq draft flow.yaml` → `dr-…`: the graph, each run marked run or reuse with the reason, checks |
+| Submit the draft | `runq submit dr-… --note "<why>" --json` → `flow_run_id`, `new_runs`, `reused`, `tables`, `url` (repeat-safe) |
+| Change a draft | edit the file and draft again, or `runq draft edit dr-… -f flow.yaml` · drop one: `runq draft discard dr-…` |
+| Add cells or steps | edit flow.yaml, `runq draft flow.yaml`: what already succeeded or is on its way is reused |
+| Run again | `runq draft --from fr-…`: only the failed and killed runs (of a split run, the failed shards) and what reads them · `--run tk-…`: that run too, although it succeeded · `--all`: everything. Uses the file as submitted; after editing flow.yaml, draft the file, which runs failed cells again as well |
+| Split a long run / pack short ones | on the draft: `--shard step=N` / `--pack step=N` (section above) |
+| Flow runs / the runs of one | `runq ps` · `runq ps fr-… --json` (`--fresh` probes the scheduler first, `--all` unfolds) |
+| One thing by id | `runq show fr-…` (graph, failures) · `ex-…` (table) · `tk-…` (run) · `dr-…` · `pj-…`; `--json` on any of them |
+| What a run read | `runq show tk-… --inputs` |
+| Params, command, directory, scheduler fields | `runq show tk-… --detail` (JSON) |
+| A run by its place in a table | `'ex-…/#3'`, older: `'ex-…/#3@v2'` (quote the `#`), in `show` and `logs` |
+| Wait for a point (instead of sleep loops) | `runq wait fr-… --until 'tk-….step>=119' --max 8h --json` |
+| Log tail / matching lines | `runq logs tk-… -n 200` · `runq logs tk-… --grep '^step' -n 20` (extended regex) |
+| Result rows | `runq view --experiment ex-…` (`--spec` for editable YAML, `--json`, `--format csv`) |
+| Stop | `runq kill fr-…`: the whole flow run. Runs another flow run needs too go on; the output names them and who needs them (`--shared` stops those as well) |
+| The flow file back | `runq export fr-… -o flow.yaml` |
+| Sections | `runq section ls <project>` · `runq section create <project> <name>` · `runq section move <section> fr-…` |
+| Tags of a table | `runq tag ls <project>` first, then `tags:` on the step · existing: `runq tag ex-… <tag…>` |
+| Register / update a project | `runq project project.yaml` (run it again after editing the file) |
 | Targets / service | `runq target show [name]` · `runq target check <name>` · `runq serve -d` · `runq serve restart` |
-| Delete finished versions | `runq clean --experiment <ex…> --show`, then `-y` |
+| Hide / delete | `runq archive fr-…` · `runq clean --run tk-… --show`, then `--yes` |
 
-`--json` is a compact summary: ids, names, statuses, counts, times, metrics, the
-`url`, and each cell's selected version. Add `--detail` when you need the rest
-(params, rendered commands, config, replaced versions, scheduler fields); the
-summary is usually enough to act on and to report from.
-
-`runq logs` follows only at a terminal; from a tool call it prints the tail (add
-`--timeout 2m` for a bounded follow). A command you remember is refused?
-See `references/migration.md`.
+Any unique prefix of an id works, and `ps`, `show` and `logs` also take the name of a
+flow or project (`runq ps 10431`). `--json` is a compact summary; add `--detail`
+for the full payload. `runq logs` follows only at a terminal; from a tool call it
+prints the tail (add `--timeout 2m` for a bounded follow).
 
 ## The model in one screen
 
-- **project** (`pj…`) = a code base and how it runs (`project.yaml`).
-- **experiment** (`ex…`, older `jb…`) = one comparison table the researcher will draw (`job.yaml`).
-- **cell** = one combination in that table; its name is its identity.
-- **version** (`tk…`, `ex…/<cell>@vN`) = one execution of a cell, with its own workspace.
-- **submission** = one `runq submit dr…`; each `--into` adds versions to the same experiment.
-- **section** = a part of the researcher's report; **target** = where versions run.
+What the researcher reads:
 
-Plan the table first — e.g. [A1, base] × [Hard, Mid bench] — and make every
-combination a cell of one experiment. Name experiments and cells in the
-researcher's words: a cell is called what they would write on that row of
-their table (`original`, `A1`); when nothing they said fits, propose a name in
-the draft and let them confirm it when they review it. Afterwards: the same cell again (a fix, a
-retry, a resume) or a new row goes `--into` that experiment with a `note:` saying
-why; a different question is a new experiment. Draft, read the plan, then submit.
-Details, parameters (flag vs `ctx.params`) and repository habits:
-`references/experiments.md`. Wrapper scripts, environments, `.rsync`:
-`references/setup.md`.
+- **project** (`pj-…`) = a code base and its one Python environment (`project.yaml`).
+- **section** = a part of the researcher's report; it holds flows.
+- **flow** = one study = one flow file, known by its section and name.
+- **table** (`ex-…`, "experiment") = what one step with `into:` fills.
+- **cell** (`#1`, `#2`, …) = one combination of experiment params. It has no name:
+  its params are its identity, so they are the row the researcher reads.
+
+What runs:
+
+- **flow run** (`fr-…`) = one submit: the runs it started plus the earlier ones it reuses.
+- **run** (`tk-…`) = one execution with its own directory, log and results. A cell
+  run again gets a new version (v2, v3), and the table shows the latest run.
+- **draft** (`dr-…`) = a plan in the service's memory. Submitting or discarding ends
+  it, and so does an hour without activity or a service restart; make it again from the file.
+
+The loop is always the same: edit the file → `runq draft` → read which runs start
+and which are reused → `runq submit`. A missing cell, another seed, one more
+evaluation or a retry is the same flow file drafted again; a different question
+is a new flow file. Before you submit, compare "N to run" with what you meant
+to add: more than that means a command, an upstream or a shared param changed
+(`references/flows.md`, "What is reused").
 
 ## Know what is true
 
 - `runq ps` is a cached snapshot with observation times; `--fresh` probes once.
   When runq and the scheduler disagree, or a probe fails, report the result as
   **unconfirmed** with both observations and their times.
-- Times: `queue_seconds`, `scheduler_seconds`, `elapsed_seconds`; treat a missing
-  value as unknown rather than reading file mtimes or W&B runtime.
+- A flow run that has ended is `done` (no run failed), `partial` (some succeeded,
+  some failed), `failed` (none succeeded) or `killed` (someone stopped it, whatever had
+  succeeded by then). A run whose upstream failed ends as `failed` with
+  `上游失败：tk-…` (upstream failed): go to the run it names.
+- `WAITS ON` in `runq ps fr-…` says which upstream a pending run waits for; a pending run
+  with nothing there is queued (by the cluster, or by runq at `max_inflight`).
+- Times: `queue_seconds`, `elapsed_seconds` (and `scheduler_seconds` under
+  `--detail`); treat a missing value as unknown rather than reading file mtimes
+  or W&B runtime.
 - "success" means exit 0. To judge the experiment, read the output the researcher
   cares about (`runq logs --grep`, the result file) — and look at content, not only
   counts: decode a few generations, check the loss is finite, confirm the loaded
-  checkpoint. Grow in steps: run small, check, then widen (`references/experiments.md`
+  checkpoint. Grow in steps: run small, check, then widen (`references/flows.md`
   has the checks that catch silent failures).
 
 ## Reporting to the researcher
@@ -110,9 +189,10 @@ Details, parameters (flag vs `ctx.params`) and repository habits:
 The researcher reads your reports between other work, so keep them short.
 
 1. Make the first line the conclusion: a state or a number
-   (`ex3e2b: 6/8 done, 1 failed (OOM at step 3k)`).
-2. Follow with the evidence in a few lines — usually 3–5 lines in all: the id as
-   `ex…/<cell>@vN`, the dashboard `url` from `--json`, a log line with its time.
+   (`fr-3e2b91c0 kl: 6/8 done, 1 failed (OOM at step 3k)`).
+2. Follow with the evidence in a few lines — usually 3–5 lines in all: the flow run
+   or run id, the cell by its params (`kl=0.1 seed=2`, plus `eval #7` if it helps),
+   the dashboard `url` from `--json`, a log line with its time.
 3. Prefer a small table or `conditions → metric → value` to a paragraph; give
    tradeoffs as tradeoffs (`latency 100→60 ms, accuracy 90→89%`).
 4. Mark what is **confirmed**, what is **unconfirmed** (and why), and the **next
@@ -124,15 +204,16 @@ The researcher reads your reports between other work, so keep them short.
 
 ## Working agreements
 
-1. Draft first; submit the draft when its plan matches — `runq submit dr…` queues real cluster jobs.
-2. Check state when there is a reason (one `runq ps <ex…> --json`); the researcher follows progress on the dashboard.
-3. Put the dashboard link next to the id when you report a submit, finish or failure (no `url` field means no UI; the id alone is fine).
-4. Use runq's built-ins for sync, status and setup, so there is one source of truth.
-5. Let runq and the scheduler place work: declare `gpus_per_task`, read visible GPUs at runtime, bind ports dynamically.
-6. Change a queued version by kill + `--into` the same cell, leaving runq's files (status.json, run.sh, the DB) to runq; mention that queue time restarts.
-7. Look things up in this order: `runq <cmd> --help`, `runq skill show references/<file>`, then runq's source.
-8. Keep secrets in `<working_dir>/.env`.
-9. Preview `runq clean` with `--show` and confirm with the researcher; deletion is irreversible.
+1. Draft first; submit when the plan matches what you meant — `runq submit dr-…` queues real cluster jobs.
+2. Check state when there is a reason (one `runq ps fr-… --json`); the researcher follows progress on the dashboard.
+3. Put the dashboard link next to the id when you report a draft to review, a submit, a finish or a failure (no `url` field means no UI; the id alone is fine).
+4. Use runq's built-ins for order, sync, status and setup, so there is one source of truth.
+5. Let runq and the scheduler place work: set `gpus:`, read visible GPUs at runtime, bind ports dynamically.
+6. Before `runq kill fr-…`, look at what else that flow run has going: it stops all of it, except runs that another flow run needs too. Read which ones it kept, and ask the researcher before `--shared`: the other flow run loses them. To change one queued run, weigh letting the rest finish first; after a kill, `runq draft --from fr-…` picks up the rest (queue time restarts); runs still being cancelled already count as killed.
+7. Leave runq's files (status.json, run.sh, the database) to runq.
+8. Look things up in this order: `runq <cmd> --help`, `runq skill show references/<file>`, then runq's source.
+9. Keep secrets in `<working_dir>/.env`.
+10. Preview `runq clean` with `--show` and confirm with the researcher; deletion is irreversible, and later flow runs may reuse or read those runs.
 
 ## Waiting and long runs
 
@@ -140,26 +221,31 @@ When the next step depends on a run reaching a point — a step, a checkpoint, t
 end — wait with one call:
 
 ```bash
-runq wait ex3e2b --until 'tk63b3.step>=119' --until 'tk693a.step>=10' --max 8h --json
+runq wait fr-3e2b91c0 --until 'tk-63b36ff5.step>=119' --until 'report.status==success' --max 8h --json
 ```
 
-It prints the main reason it returned (`outcome`, by priority `failed`,
-`until`, `finished`, `changed`, `timeout`), every version behind any reason
-in that round with status and step, the conditions that hold (`matched`), and
-counts by status. It reads the local runq service, so more waiters add no SSH
-and your context gets a few lines. `last_refresh` is when the service last
-reached the scheduler; `null` means unknown — treat the answer as unconfirmed.
+Work that only needs a run to *finish* can be a step of the flow instead: it
+starts by itself, also while you and runq's computer are away. Use `runq wait` for a
+point in the middle (an eval at step 119) and to hear about the end.
 
-- Write conditions on `step` and `status`, for one version (a `tk…` prefix or
-  cell name that names exactly one watched version) or for any watched one
-  (`step>=119`). When you wait for a file the run
-  writes (an eval at step 119), wait on the step that produces it. `step` is the
-  last `runq.log(..., step=)`; a version that logs no step can start doing so.
-- A version that fails or is killed during the wait always ends it, so you can
-  wait on the mainline cell and still hear about the others.
+It prints the main reason it returned (`outcome`, by priority `failed`,
+`until`, `finished`, `changed`, `timeout`), every run behind any reason
+in that round with its status and training step, the conditions that hold
+(`matched`), and counts by status. Without `--until` it also returns at any status
+change. It reads the local runq service, so more waiters add no SSH and your
+context gets a few lines. `last_refresh` is when the service last reached the
+scheduler; `null` means unknown — treat the answer as unconfirmed.
+
+- Write conditions on `step` (the training step) and `status`: for one run
+  (`tk-63b3.step>=119`), for a flow step that has a single run
+  (`report.status==success`), or for any watched run (`step>=119`). When you wait
+  for a file the run writes, wait on the training step that produces it. `step` is
+  the last `runq.log(..., step=)`; a script that logs no step can start doing so.
+- A run that fails or is killed during the wait always ends it, so you can
+  wait on the mainline run and still hear about the others.
 - A dropped connection to the service (a VPN blip on a login node) is retried
-  until `--max`; only if the service stays unreachable to the end does it exit 1
-  with the time it was last reached.
+  until `--max` (default 30m); only if the service stays unreachable to the end
+  does it exit 1 with the time it was last reached.
 - Run it in the background where your tool can (Claude Code: `run_in_background`,
   which wakes you when it exits); otherwise pick a `--max` below your command
   timeout and call again after a `timeout`. Each call costs one short reply.
@@ -167,28 +253,29 @@ reached the scheduler; `null` means unknown — treat the answer as unconfirmed.
 ### While the researcher is away
 
 Agree on these once, before a long unattended stretch, and keep the answers
-with the live state (a slotledger version, or the experiment's `description:`):
+with the live state (a slotledger version, or the flow file's `description:`):
 
 - **Goal and stop**: what counts as done, the deadline (reservation end, date),
-  and whether healthy versions keep running after it.
+  and whether healthy runs keep going after it.
 - **Exploration**: whether you may go beyond the plan (extra cells, other
   hyperparameters, more resources). Without a yes, stay on the plan and keep the
   ideas for the report.
 - **Failed artifacts**: keep everything, small files only (log, params, config,
   metrics, status, a few samples), or one report file. That answer is the
-  confirmation `runq clean` needs for failed versions in this run.
+  confirmation `runq clean` needs for failed runs in this stretch.
 
 Then work by priority. **Compute first**: allocated GPUs and reservation hours are
-paid for whether they work or idle, so when a version ends or fails, have the next
-approved step queued right away and plan saves and evaluation before the walltime
-ends. **The researcher's attention next**: notify on completion, a fault fixed,
+paid for whether they work or idle, so submit the approved follow-ups as steps of
+the flow ahead of time, and plan saves and evaluation before the walltime ends.
+**The researcher's attention next**: notify on completion, a fault fixed,
 a deviation that needs a decision, or compute you cannot keep busy; stay quiet
-otherwise. **Tokens last**: a quiet check is one `runq wait` or `runq ps <ex…> --json`.
+otherwise. **Tokens last**: a quiet check is one `runq wait` or `runq ps fr-… --json`.
 
 - **Fault** — the plan cannot run as written (crash, OOM, quota, wrong weights,
   corrupted outputs, a bug in the driver or the evaluation). Fix it without asking:
-  kill the broken version, fix in its own commit, check on a small run, run the cell
-  again `--into` from the last clean checkpoint, record cause and evidence. If the
+  fix in its own commit, check on a small run, then draft the flow again
+  (`--from fr-…`; resume from the last clean checkpoint where the code can),
+  and record cause and evidence. Stop a flow run that only burns hours. If the
   same fix fails twice, notify with what you tried.
 - **Deviation** — the run would answer a different question (recipe, data, model,
   metrics, stop rule, other resources, unapproved exploration). Report and wait;
@@ -198,7 +285,7 @@ otherwise. **Tokens last**: a quiet check is one `runq wait` or `runq ps <ex…>
   eval switch or a new stage, decode 2–3 samples and check language, reward and
   loss; counts and log tails alone let a broken step run on unnoticed.
 - **Keep commands bounded.** Hand long work (verification, statistics, data prep)
-  to a runq experiment or a detached command that writes a log, then read the
+  to a step of the flow or a detached command that writes a log, then read the
   result later. Where the site has a free interactive node, use its detached form
   (TSUBAME: `iqrsh` with a command; others: `references/hpc.md`).
 - **Keep the runq service outside your shell.** On `connection refused`, run
@@ -208,8 +295,10 @@ otherwise. **Tokens last**: a quiet check is one `runq wait` or `runq ps <ex…>
 ## Curves and results
 
 Use `runq.log` for training curves and `runq.result` for the rows a table shows;
-`runq.link("wandb", run)` right after `wandb.init(**ctx.wandb_like_cfg)`. Declare a
-view once, then read `runq view <name>` at each check.
+`runq.link("wandb", run)` right after `wandb.init(**ctx.wandb_like_cfg)`. A result
+lands in the table of the step that wrote it, so scoring is a step with `into:`
+that reads the runs it scores. Declare a view once, then read `runq view <name>`
+at each check.
 
 Curves are read by a person, so choose them like figures: decide the 3–6
 mainline curves that answer the experiment's question and log them first (the
@@ -221,12 +310,12 @@ Details → `references/sdk.md`.
 
 ## References
 
-- Experiments: model, planning the table, parameters, reading a draft, repository habits → `references/experiments.md`
+- flow.yaml: planning the tables, every field, refs, reuse, shards and packs, parameters, repository habits → `references/flows.md`
 - Setup: wrapper lines → runq config, code freshness and `.rsync` → `references/setup.md`
 - HPC targets, templates, SSH, reservations → `references/hpc.md`
-- Views, paper tables, charts, scoring scripts → `references/views.md`
+- Views, paper tables, charts, scoring → `references/views.md`
 - SDK: params, `runq.log`, `runq.result`, `runq.stats`, directories, W&B → `references/sdk.md`
 - Error message → what to do → `references/troubleshooting.md`
-- Older command names → `references/migration.md`
+- job.yaml → flow.yaml, older command names, tables moved from the old model → `references/migration.md`
 
 (`runq skill show references/hpc.md` prints any of them.)

@@ -2,8 +2,70 @@
 
 ## Unreleased
 
+### Breaking: flow files and the two-layer model
+
+- A study is a flow file (`flow.yaml`): steps, the table each fills (`into:`), and
+  references such as `{{@train}}` that are a run's directory and the dependency on it.
+  `job.yaml`, `--into` and ids without a hyphen are gone; `runq-migrate`
+  (a release asset) moves an existing database, and runq does not open one before that.
+  `runq skill show references/migration.md` shows a job.yaml rewritten.
+- One submit is a flow run (`fr-…`): the runs it starts plus the earlier ones it reuses.
+  Drafting a file again runs only what is new, failed or behind a changed run.
+  `runq draft --from fr-…` runs the failed part of one again (of a run split into
+  shards, the failed shards); `--run tk-…` names a run that succeeded, `--all` runs everything.
+- With a `{{deps}}` segment in `submit_template` (the presets have it) the whole graph is
+  queued at once and the scheduler holds it.
+- `--shard step=N` and `--pack step=N` on a draft set how runs map to scheduler jobs.
+- `runq kill` stops a whole flow run; runs another flow run needs go on unless `--shared`.
+- Drafts live in memory for an hour. Entries below that mention `--into`, `cells:`,
+  `runq draft expire` or pinned versions describe the model before this one.
+
+### SDK
+
+- `runq.read_run(dir)` opens a run from its directory (what `{{@step}}` gives);
+  `runq.experiment("ex-…")` reads a table from the runq service instead of a
+  `job.json`. `.result()` writes rows for a run that is not the script's own.
+- `ctx` has `run_id`, `flow_run_id`, `flow`, `step`, `shard` and `num_shards`; `ctx.cell` is
+  `"#3"`, and `ctx.experiment_id`, `ctx.cell` and `ctx.version` are empty for a step without a
+  table.
+- `ctx.seed` is fixed per cell, with another value than before for the same cell.
+- W&B runs are named by the params that tell them apart (`kl=0.1 seed=2`, then `… v2`).
+
+### Dashboard
+
+- The run graph keeps its longest chain on one line. A dependency that chain already
+  implies (`votes` reads `screen` and `aux`, and `aux` reads `screen`) is a thin line
+  under it instead of a bypass that pushes steps around.
+- A step's cells are a small table with named rows and columns, found in their params
+  (seven models under three conditions: 7 × 3, whatever else changes with the model). A
+  place shows the state and the time and picks the run; hover says the rest. Cells whose
+  params make no table are listed. A cell in shards shows them as a cut band and, picked,
+  side by side; cells packed into one scheduler job are outlined together.
+- A flow run whose steps wait for nothing shows those tables side by side instead of a graph.
+  In a graph, a step draws its cells as blocks in the same rows and columns.
+- Search finds a table by a param of its cells, by value (`qwen3-8b`) or by name and value
+  (`kl=0.05`; numbers compare as numbers), and says which cells matched. ⌘K and the project
+  page use the same search, over tags, notes, job numbers and archived runs too.
+- The project page has one search box in its header, one row of sections and tags, and a line
+  that says how much the filters leave, what they hide in other sections, and clears them.
+- A section in the sidebar opens to its views and its flows: its number is the flows.
+- A results table has a line of controls: drag what the rows are grouped by into another
+  order, and turn errors, best/second and a heat colouring on or off. Best and heat compare
+  the last grouping key within its group, in each column (blue better, orange worse, grey by
+  size where no direction is declared; pale when the differences are within the errors).
+  Groups are set apart by heavier lines, and a column's edge sets its width (double-click:
+  automatic). All of it is remembered in the browser; view files and exports stay as they are.
+- A view's tables are a tag beside its name that opens a list, instead of a panel above the
+  results. A chart keeps the width chosen for it.
+
 ### Fixed
 
+- The best values of a view's table are bold, as its `highlight` asks; the mark was computed
+  but never shown.
+- A run that began shows as running within about two minutes, without asking the
+  scheduler: runq looks for its log on every pass. It took 5 to 15 minutes, so a run could be
+  "queued" with a log below it. Coming back online, and opening a queued run's log that has
+  output, sync at once.
 - A version runq guessed had failed (`inferred`: the scheduler stopped listing
   it while its status file still said running) no longer flips back to running
   on the next read that skips the scheduler probe. Only the scheduler listing

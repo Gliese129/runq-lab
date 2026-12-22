@@ -1,9 +1,9 @@
 <template>
-  <!-- One block per cell, in outcome order (succeeded, failed, killed,
+  <!-- One block per run, in outcome order (succeeded, failed, killed,
        running, unknown, queued) — for cards that only know the counts.
-       Queued and killed cells are outlines. Past MAX cells the blocks would
+       Queued and killed runs are outlines. Past `max` runs the blocks would
        be slivers, so it falls back to the bar. -->
-  <div v-if="counts.total <= MAX" class="cell-blocks" role="img" :aria-label="label">
+  <div v-if="counts.total <= max" class="cell-blocks" role="img" :aria-label="label">
     <span v-for="(b, i) in blocks" :key="i" :style="b" />
   </div>
   <SegmentedProgress v-else :counts="counts" :height="6" />
@@ -15,9 +15,9 @@ import { useI18n } from 'vue-i18n'
 import type { TaskCountGroup } from '@/types/api'
 import { blockStyle } from './statusGrammar'
 import SegmentedProgress from './SegmentedProgress.vue'
-import { MAX_BLOCKS as MAX } from './cellStrip'
 
-const props = defineProps<{ counts: TaskCountGroup }>()
+/** Past `max` the blocks would be slivers: one bar instead. */
+const props = withDefaults(defineProps<{ counts: TaskCountGroup; max?: number }>(), { max: 48 })
 const { t } = useI18n()
 
 const blocks = computed(() => {
@@ -43,5 +43,5 @@ const label = computed(() => {
 
 <style scoped>
 .cell-blocks { display: flex; gap: 3px; }
-.cell-blocks > span { flex: 1; max-width: 48px; height: 6px; border-radius: 2px; box-sizing: border-box; }
+.cell-blocks > span { flex: 1; max-width: 18px; height: 8px; border-radius: 2px; box-sizing: border-box; }
 </style>

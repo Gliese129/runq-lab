@@ -17,13 +17,13 @@ import (
 
 	"github.com/gliese129/runq-lab/internal/config"
 	"github.com/gliese129/runq-lab/internal/ingest"
-	"github.com/gliese129/runq-lab/internal/job"
 	"github.com/gliese129/runq-lab/internal/project"
 	"github.com/gliese129/runq-lab/internal/remote"
 	"github.com/gliese129/runq-lab/internal/resource"
 	"github.com/gliese129/runq-lab/internal/rfs"
 	"github.com/gliese129/runq-lab/internal/scheduler"
 	"github.com/gliese129/runq-lab/internal/store"
+	"github.com/gliese129/runq-lab/internal/submitplan"
 	"github.com/gliese129/runq-lab/internal/workspace"
 )
 
@@ -67,6 +67,7 @@ const (
 	//   than this reuses it (SchedulerProbe's floor gate) and still
 	//   resyncs markers/status — the primary completion path.
 	refreshMinInterval = 10 * time.Second
+	catchUpFloor       = time.Minute
 	schedProbeFloor    = 5 * time.Minute
 
 	// taskSilenceAfter: a running task whose output streams (log,
@@ -140,6 +141,7 @@ type SSHBackend struct {
 	syncCompleted uint64
 	syncDone      chan struct{} // closed+replaced at each full-pass completion
 	lastForced    time.Time     // min_interval throttle (memory: restart resets, fine)
+	lastCatchUp   time.Time     // catchUpFloor throttle
 
 	// nudgeCh wakes the sensor loop for one forced full pass. Capacity 1 +
 	// non-blocking send = concurrent nudges coalesce by construction.
@@ -218,7 +220,12 @@ func NewSSHBackend(cfg SSHBackendConfig) (*SSHBackend, error) {
 		generation = t.SemanticGeneration()
 	}
 	hpcBe.Generation = generation
-	hpcBe.Location = t.FilesystemID(cfg.ControllerID, rfs.EffectiveSSH)
+	var hostAliases map[string][]string
+	if cfg.GlobalCfg != nil {
+		hostAliases = cfg.GlobalCfg.SSHFilesystemAliases
+	}
+	location, locationAliases := t.FilesystemIDs(cfg.ControllerID, rfs.EffectiveSSH, hostAliases)
+	hpcBe.Location = location
 
 	logger := cfg.Logger
 	if logger == nil {
@@ -236,6 +243,8 @@ func NewSSHBackend(cfg SSHBackendConfig) (*SSHBackend, error) {
 	// Terminal transitions found by reconcile/markers flow through the
 	// scheduler's FinishTask funnel (slot release).
 	hpcBe.Finisher = sched
+	// A run waits for the upstream runs its flow run recorded.
+	hpcBe.Upstreams = remote.StoreUpstreams{Store: cfg.Store}
 
 	be := &SSHBackend{
 		storeQueries: storeQueries{
@@ -258,7 +267,8 @@ func NewSSHBackend(cfg SSHBackendConfig) (*SSHBackend, error) {
 	// One scope, every query surface (RQ-75): the remote backend's probe/
 	// marker/heartbeat/orphan reads filter by the same ownership predicate.
 	hpcBe.Scope = be.scope
-	be.scope.Location = hpcBe.Location
+	be.scope.Location = location
+	be.scope.LocationAliases = locationAliases
 
 	return be, nil
 }
@@ -288,11 +298,11 @@ func (b *SSHBackend) Start(ctx context.Context) error {
 // tasks with an external id are in flight on the cluster (occupy a slot,
 // restored as running); tasks without one are waiting to be (re)launched.
 func (b *SSHBackend) restoreLane(ctx context.Context) error {
-	rows, err := b.store.ListTasks(ctx, store.TaskFilter{Target: b.backend.Cfg.Name, Scope: b.scope})
+	rows, err := b.store.ListRuns(ctx, store.RunFilter{Target: b.backend.Cfg.Name, Scope: b.scope})
 	if err != nil {
 		return fmt.Errorf("list owned tasks: %w", err)
 	}
-	jobs, err := b.store.ListJobs(ctx, "", b.targetName)
+	jobs, err := b.store.ListFlowRuns(ctx, store.FlowRunListOptions{Target: b.targetName, Archived: "all"})
 	if err != nil {
 		return fmt.Errorf("list target jobs: %w", err)
 	}
@@ -329,7 +339,7 @@ func (b *SSHBackend) restoreLane(ctx context.Context) error {
 			// durable external-id verdict. The command may have run, so a
 			// restart must conservatively retain ownership and must not launch
 			// the attempt again.
-			if uerr := b.store.UpdateTaskStatus(ctx, row.ID, "unknown", map[string]any{
+			if uerr := b.store.UpdateRunStatus(ctx, row.ID, "unknown", map[string]any{
 				"status_source":  "submit",
 				"failure_detail": "runq-lab restarted while submission was in flight; remote outcome is unknown",
 			}); uerr != nil {
@@ -341,7 +351,7 @@ func (b *SSHBackend) restoreLane(ctx context.Context) error {
 			row.FailureDetail = "runq-lab restarted while submission was in flight; remote outcome is unknown"
 		}
 		if row.KillRequested && row.Status == "pending" && row.ExternalID == "" {
-			if uerr := b.store.UpdateTaskStatus(ctx, row.ID, "killed", map[string]any{
+			if uerr := b.store.UpdateRunStatus(ctx, row.ID, "killed", map[string]any{
 				"status_source":  "runq",
 				"finished_at":    time.Now().Unix(),
 				"kill_requested": 0,
@@ -352,11 +362,11 @@ func (b *SSHBackend) restoreLane(ctx context.Context) error {
 			row.Status = "killed"
 			row.StatusSource = "runq"
 			row.KillRequested = false
-			repairedJobs[row.JobID] = struct{}{}
+			repairedJobs[row.FlowRunID] = struct{}{}
 		}
 	}
 	for jobID := range repairedJobs {
-		if _, _, rerr := b.store.RefreshJob(ctx, jobID, false); rerr != nil {
+		if _, _, rerr := b.store.RefreshFlowRun(ctx, jobID, false); rerr != nil {
 			repairErrs = append(repairErrs, fmt.Errorf("refresh recovered job %s: %w", jobID, rerr))
 		}
 	}
@@ -379,7 +389,7 @@ func (b *SSHBackend) restoreLane(ctx context.Context) error {
 		}
 		t := TaskRowToSchedulerTask(row)
 		if !t.MaxInflightExempt && (row.Status == "unknown" || row.ExternalID != "") {
-			b.pool.Reserve(row.ID)
+			b.pool.Reserve(t.SlotKey())
 		}
 		switch {
 		case row.Status == "unknown":
@@ -408,7 +418,8 @@ func (b *SSHBackend) restoreLane(ctx context.Context) error {
 // one ticker, sequential work, no sensor-vs-sensor concurrency by shape:
 //
 //   - every tick (markerScanInterval): done-marker scan (one readdir, cheap;
-//     the primary completion path)
+//     the primary completion path), then a look for queued runs whose log
+//     appeared (one readdir per flow run with queued runs)
 //   - every probeAlignInterval: batch scheduler probe (catches tasks whose
 //     wrapper never wrote a marker — node fail, hard kill — so their slots
 //     don't leak) + background orphan detection (two-strike hysteresis)
@@ -419,36 +430,32 @@ func (b *SSHBackend) sensorLoop(ctx context.Context) {
 	defer b.loopWG.Done()
 	ticker := time.NewTicker(markerScanInterval)
 	defer ticker.Stop()
-	jobFilesTicker := time.NewTicker(30 * time.Second)
-	defer jobFilesTicker.Stop()
 	lastAlign := time.Now()  // warm start: no immediate qstat on daemon boot
 	lastIngest := time.Now() // metrics ingest rides the same loop, own cadence
-	var lastProducerScan time.Time
+	producers := time.NewTicker(producerScanEvery)
+	defer producers.Stop()
+	wasBusy := false // since the last producer scan
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-jobFilesTicker.C:
-			pass, cancel := context.WithTimeout(ctx, 30*time.Second)
-			// Producer files are listed every tick while tasks run, else
-			// every idleProducerScanInterval (an idle target stays quiet).
-			inflight, _ := b.backend.HasInFlight(pass)
-			scan := inflight || time.Since(lastProducerScan) >= idleProducerScanInterval
-			if scan {
-				lastProducerScan = time.Now()
-			}
-			_ = b.reconcileJobFiles(pass, false, scan) // logged; the next tick tries again
-			cancel()
+		case <-producers.C:
+			withPassBudget(ctx, func(pass context.Context) {
+				busy, err := b.backend.HasInFlight(pass)
+				if err != nil || !busy && !wasBusy {
+					return
+				}
+				if err = b.scanRecentProducers(pass); err != nil {
+					b.logger.Debug("producer results pass failed", "error", err)
+				}
+				wasBusy = busy || err != nil // a failed pass is tried again
+			})
 		case <-b.nudgeCh:
 			// Forced full pass (SWR nudge or explicit refresh): runs even
 			// with zero in-flight — the user asked, and a no-op pass is a
 			// cheap honest answer. Completes a sync generation so
 			// ForceRefresh waiters wake.
-			if !b.forcedSync(ctx) {
-				// Waiters already have their answer; this scan only catches up.
-				withPassBudget(ctx, func(pass context.Context) { _ = b.reconcileJobFiles(pass, true, true) })
-			}
-			lastProducerScan = time.Now()
+			b.forcedSync(ctx)
 		case <-ticker.C:
 			b.sensorTick(ctx, &lastIngest, &lastAlign)
 		}
@@ -487,6 +494,11 @@ func (b *SSHBackend) sensorTick(parent context.Context, lastIngest, lastAlign *t
 			// world (the primary completion path) — it advances the
 			// photo's timestamp.
 			b.recordTasksSync(nil)
+		}
+	})
+	withPassBudget(parent, func(ctx context.Context) {
+		if err := b.backend.ScanStarted(ctx); err != nil {
+			b.logger.Warn("started-run scan failed", "error", err)
 		}
 	})
 
@@ -560,7 +572,7 @@ func (b *SSHBackend) killLoop(ctx context.Context) {
 // Each version gets its own deadline. One slow scheduler command should
 // neither consume the rest of the batch's budget nor delay the next version.
 func (b *SSHBackend) replayKillIntents(ctx context.Context) {
-	rows, err := b.store.ListTasks(ctx, store.TaskFilter{Scope: b.scope, KillRequested: true})
+	rows, err := b.store.ListRuns(ctx, store.RunFilter{Scope: b.scope, KillRequested: true})
 	if err != nil {
 		if ctx.Err() == nil {
 			b.logger.Warn("list durable kill intents failed", "error", err)
@@ -584,7 +596,7 @@ func (b *SSHBackend) replayKillIntents(ctx context.Context) {
 // running tasks. Each task costs one stat when idle, delta-only reads when
 // growing — the spread-out替代 of a read-time parse storm.
 func (b *SSHBackend) ingestRunningMetrics(ctx context.Context) {
-	rows, err := b.store.ListTasks(ctx, store.TaskFilter{Status: "running", Target: b.targetName, Scope: b.scope})
+	rows, err := b.store.ListRuns(ctx, store.RunFilter{Status: "running", Target: b.targetName, Scope: b.scope})
 	if err != nil {
 		return
 	}
@@ -594,7 +606,7 @@ func (b *SSHBackend) ingestRunningMetrics(ctx context.Context) {
 			continue
 		}
 		err := b.store.WithTaskLock(loaded.ID, func() error {
-			current, err := b.store.GetTask(ctx, loaded.ID)
+			current, err := b.store.GetRun(ctx, loaded.ID)
 			if err != nil {
 				return err
 			}
@@ -604,7 +616,7 @@ func (b *SSHBackend) ingestRunningMetrics(ctx context.Context) {
 				return nil
 			}
 			_, err = ingest.ReapIncremental(ctx, b.store, ingest.Target{
-				TaskID: current.ID, JobID: current.JobID, Dir: current.TaskDir, FS: rfs.WithContext(b.backend.FS, ctx),
+				TaskID: current.ID, ExperimentID: current.ExperimentID, Dir: current.TaskDir, FS: rfs.WithContext(b.backend.FS, ctx),
 			}, false)
 			return err
 		})
@@ -706,54 +718,6 @@ func (b *SSHBackend) closeTransportIfIdle() error {
 	return err
 }
 
-// Close quiesces the lane immediately, then releases its transport once all
-// returned log followers have closed. Must be called on daemon shutdown.
-// StartFileScan runs this lane's job-files pass on its own (every
-// idleProducerScanInterval) — for a kept generation, whose sensor loop is
-// stopped: late scorer results for the versions whose files it reads are
-// still ingested. ScanFiles is the same pass, once, for a forced refresh;
-// ScanJobFiles, for one experiment's refresh.
-func (b *SSHBackend) StartFileScan(ctx context.Context) {
-	b.loopMu.Lock()
-	defer b.loopMu.Unlock()
-	if b.fileScanCancel != nil {
-		return
-	}
-	scanCtx, cancel := context.WithCancel(ctx)
-	b.fileScanCancel = cancel
-	go func() {
-		ticker := time.NewTicker(idleProducerScanInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-scanCtx.Done():
-				return
-			case <-ticker.C:
-				b.ScanFiles(scanCtx, false)
-			}
-		}
-	}()
-}
-
-// ScanFiles is one job-files pass (all: every unarchived job, not only
-// recent ones).
-func (b *SSHBackend) ScanFiles(ctx context.Context, all bool) {
-	pass, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	_ = b.reconcileJobFiles(pass, all, true)
-}
-
-// ScanJobFiles is one job-files pass over one experiment.
-func (b *SSHBackend) ScanJobFiles(ctx context.Context, jobID string) {
-	pass, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	j, err := b.store.GetJob(pass, jobID)
-	if err != nil || j == nil {
-		return
-	}
-	_ = b.jobFilesPass(pass, []store.JobRow{*j}, true)
-}
-
 func (b *SSHBackend) Close() error {
 	b.loopMu.Lock()
 	if b.fileScanCancel != nil {
@@ -782,12 +746,12 @@ func (b *SSHBackend) Capabilities() Capabilities {
 
 // ── Reconcile ─────────────────────────────────────────────────────────────
 
-func (b *SSHBackend) RefreshJob(ctx context.Context, jobID string) error {
+func (b *SSHBackend) RefreshFlowRun(ctx context.Context, flowRunID string) error {
 	b.syncMu.Lock()
 	if b.refreshJobs == nil {
 		b.refreshJobs = map[string]bool{}
 	}
-	b.refreshJobs[jobID] = true
+	b.refreshJobs[flowRunID] = true
 	b.syncMu.Unlock()
 	receipt, err := b.forceRefresh(ctx)
 	if err != nil {
@@ -809,101 +773,56 @@ func (b *SSHBackend) ReconcileAll(ctx context.Context) error {
 
 // ── Job operations ────────────────────────────────────────────────────────
 
-func (b *SSHBackend) ListJobs(ctx context.Context, projectScope string) ([]JobSummary, error) {
-	target := b.backend.Cfg.Name
-	jobs, err := b.store.ListJobsVisible(ctx, projectScope, target)
+func (b *SSHBackend) ListFlowRuns(ctx context.Context, projectScope string) ([]FlowRunSummary, error) {
+	opts := store.FlowRunListOptions{Project: projectScope, Target: b.backend.Cfg.Name}
+	frs, err := b.store.ListFlowRuns(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
 	var observationErrs []error
-	for _, j := range jobs {
-		if !store.IsTerminalJobStatus(j.Status) {
-			if err := b.backend.EnsureFresh(ctx, j.ID, DefaultReadTTL); err != nil {
-				observationErrs = append(observationErrs, fmt.Errorf("refresh job %s: %w", j.ID, err))
+	for _, fr := range frs {
+		if !store.IsTerminalFlowRunStatus(fr.Status) {
+			if err := b.backend.EnsureFresh(ctx, fr.ID, DefaultReadTTL); err != nil {
+				observationErrs = append(observationErrs, fmt.Errorf("refresh flow run %s: %w", fr.ID, err))
 			}
 		}
 	}
 	if err := errors.Join(observationErrs...); err != nil {
-		// Listing remains best-effort, but the envelope must not stamp the
-		// returned snapshot fresh after a synchronous observation failed.
 		b.recordTasksSync(err)
 	}
-	// Re-query after reconcile.
-	jobs, err = b.store.ListJobsVisible(ctx, projectScope, target)
-	if err != nil {
+	if frs, err = b.store.ListFlowRuns(ctx, opts); err != nil {
 		return nil, err
 	}
-	jobIDs := make([]string, len(jobs))
-	for i, j := range jobs {
-		jobIDs[i] = j.ID
-	}
-	allTasks, err := b.store.ListTasksForJobs(ctx, jobIDs)
-	if err != nil {
-		return nil, err
-	}
-	byJob := make(map[string][]store.TaskRow, len(jobs))
-	for _, t := range allTasks {
-		byJob[t.JobID] = append(byJob[t.JobID], t)
-	}
-	out := make([]JobSummary, 0, len(jobs))
-	for _, j := range jobs {
-		summary := BuildJobSummary(j, byJob[j.ID])
-		out = append(out, summary)
-	}
-	return out, nil
+	return flowRunSummaries(ctx, b.store, frs)
 }
 
-// jobSettled reports whether a job's state is final in the store. Detail
-// reads of a settled job are served from the store without the SSH freshness
-// pass: terminal history is durable (final reap already ran), so the round
-// trip only made the dashboard wait ~2s per page for nothing. Explicit
-// refreshes (`runq status <job>`, --fresh) still probe.
-func (b *SSHBackend) jobSettled(ctx context.Context, jobID string) bool {
-	j, err := b.store.GetJob(ctx, jobID)
-	return err == nil && j != nil && store.IsTerminalJobStatus(j.Status)
+func (b *SSHBackend) flowRunSettled(ctx context.Context, flowRunID string) bool {
+	fr, err := b.store.GetFlowRun(ctx, flowRunID)
+	return err == nil && fr != nil && store.IsTerminalFlowRunStatus(fr.Status)
 }
 
-func (b *SSHBackend) GetJob(ctx context.Context, jobID string) (*JobDetail, error) {
-	if !b.jobSettled(ctx, jobID) {
-		if err := b.backend.EnsureFresh(ctx, jobID, DefaultReadTTL); err != nil {
+func (b *SSHBackend) GetFlowRun(ctx context.Context, flowRunID string) (*FlowRunDetail, error) {
+	if !b.flowRunSettled(ctx, flowRunID) {
+		if err := b.backend.EnsureFresh(ctx, flowRunID, DefaultReadTTL); err != nil {
 			return nil, err
 		}
 	}
-	j, err := b.store.GetJob(ctx, jobID)
+	detail, err := flowRunDetail(ctx, b.store, flowRunID)
 	if err != nil {
 		return nil, err
 	}
-	if j == nil {
-		return nil, fmt.Errorf("job %q: %w", jobID, ErrNotFound)
-	}
-	// UNscoped: GetJob is a USER VIEW — it must show the whole job,
-	// including tasks a retiring generation still tracks (review round 3).
-	tasks, err := b.store.ListTasks(ctx, store.TaskFilter{JobID: jobID})
-	if err != nil {
-		return nil, err
-	}
-	keys, _ := b.store.MetricKeys(ctx, jobID) // summaries: exact, remote-safe
-	picks, _ := b.store.CellPicks(ctx, jobID)
-	detail := BuildJobDetail(*j, tasks, keys, picks)
-	attachTaskLinks(ctx, b.store, detail.Tasks)
-	if cfg, err := b.reg.Get(ctx, j.ProjectName); err == nil && cfg.Wandb != nil {
+	if cfg, err := b.reg.Get(ctx, detail.FlowRun.Project); err == nil && cfg.Wandb != nil {
 		detail.Wandb = &WandbInfo{
 			Entity:  cfg.Wandb.Entity,
 			Project: cfg.Wandb.Project,
 			BaseURL: WandbBaseURL(cfg.Wandb.Entity, cfg.Wandb.Project),
 		}
 	}
-	return &detail, nil
+	return detail, nil
 }
 
-// CompareMetrics ranks tasks by their best ingested value — pure SQL over
-// the metrics table (spec §8.1.4); EnsureFresh keeps statuses honest and
-// its verdict path runs the final ingest for finished tasks.
-func (b *SSHBackend) CompareMetrics(ctx context.Context, jobID, key string, desc bool) ([]CompareRow, error) {
-	if err := b.backend.EnsureFresh(ctx, jobID, DefaultReadTTL); err != nil {
-		return nil, err
-	}
-	return compareRowsFromDB(ctx, b.store, jobID, key, desc)
+func (b *SSHBackend) CompareMetrics(ctx context.Context, experimentID, key string, desc bool) ([]CompareRow, error) {
+	return compareRowsFromDB(ctx, b.store, experimentID, key, desc)
 }
 
 // MetricKeys is the discovery half of the metrics dual-mode (spec §5.4):
@@ -952,13 +871,13 @@ func (b *SSHBackend) GPUStatus(ctx context.Context) ([]GPUSlot, error) {
 
 // ── Task operations ───────────────────────────────────────────────────────
 
-// Location is the filesystem this lane reads (config.FilesystemID).
+// Location is the filesystem this lane uses for new tasks.
 func (b *SSHBackend) Location() string { return b.scope.Location }
 
 // loadReadableTask loads a task whose files this lane reads (logs,
 // metrics): any generation's version on this lane's filesystem.
-func (b *SSHBackend) loadReadableTask(ctx context.Context, taskID, operation string) (*store.TaskRow, error) {
-	task, err := b.store.GetTask(ctx, taskID)
+func (b *SSHBackend) loadReadableTask(ctx context.Context, taskID, operation string) (*store.Run, error) {
+	task, err := b.store.GetRun(ctx, taskID)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", operation, err)
 	}
@@ -975,7 +894,7 @@ func (b *SSHBackend) loadReadableTask(ctx context.Context, taskID, operation str
 // its scope reads them and, once routed, file access for task routes here —
 // so two lanes on one filesystem never both scan a version, and every
 // version is scanned by the lane its reads go to.
-func (b *SSHBackend) scansFiles(task store.TaskRow) bool {
+func (b *SSHBackend) scansFiles(task store.Run) bool {
 	if !b.scope.ReadsFiles(task) {
 		return false
 	}
@@ -989,7 +908,7 @@ func (b *SSHBackend) scansFiles(task store.TaskRow) bool {
 
 // readsFilesOf says why this lane may not touch task's files (nil: it may) —
 // the one check every file access goes through, read or delete.
-func (b *SSHBackend) readsFilesOf(task store.TaskRow) error {
+func (b *SSHBackend) readsFilesOf(task store.Run) error {
 	if b.scope.ReadsFiles(task) {
 		return nil
 	}
@@ -1000,8 +919,8 @@ func (b *SSHBackend) readsFilesOf(task store.TaskRow) error {
 	return fmt.Errorf("task %q is on another filesystem (%s); lane %q (%s) no longer owns it: %w", task.ID, task.Location, b.scope.Generation, b.scope.Location, ErrFilesElsewhere)
 }
 
-func (b *SSHBackend) loadOwnedTask(ctx context.Context, taskID, operation string) (*store.TaskRow, error) {
-	task, err := b.store.GetTask(ctx, taskID)
+func (b *SSHBackend) loadOwnedTask(ctx context.Context, taskID, operation string) (*store.Run, error) {
+	task, err := b.store.GetRun(ctx, taskID)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", operation, err)
 	}
@@ -1009,6 +928,10 @@ func (b *SSHBackend) loadOwnedTask(ctx context.Context, taskID, operation string
 		return nil, fmt.Errorf("task %q: %w", taskID, ErrNotFound)
 	}
 	if !b.scope.OwnsTask(*task) {
+		if b.scope.Owns(task.Target, task.TargetGeneration) {
+			return nil, fmt.Errorf("task %q is on filesystem %q; lane %q uses %q",
+				taskID, task.Location, b.targetName, b.scope.Location)
+		}
 		return nil, fmt.Errorf("task %q moved to target generation %q; lane %q no longer owns it",
 			taskID, task.TargetGeneration, b.scope.Generation)
 	}
@@ -1016,14 +939,14 @@ func (b *SSHBackend) loadOwnedTask(ctx context.Context, taskID, operation string
 }
 
 func (b *SSHBackend) GetTask(ctx context.Context, taskID string) (*TaskView, error) {
-	task, err := b.store.GetTask(ctx, taskID)
+	task, err := b.store.GetRun(ctx, taskID)
 	if err != nil {
 		return nil, err
 	}
 	if task == nil {
 		return nil, fmt.Errorf("task %q: %w", taskID, ErrNotFound)
 	}
-	if !b.jobSettled(ctx, task.JobID) {
+	if !b.flowRunSettled(ctx, task.FlowRunID) {
 		b.reconcileTask(ctx, taskID, task)
 	}
 	var view TaskView
@@ -1051,7 +974,23 @@ func (b *SSHBackend) FS() rfs.FS { return b.backend.FS }
 // RecordContactOK forwards a daemon-observed reachability proof to the
 // lane's passive contact record (RQ-74) — e.g. the remote CLI forward
 // session coming up after `runq connect`.
-func (b *SSHBackend) RecordContactOK() { b.backend.RecordContactOK() }
+//
+// Contact is back after passes that failed or never ran (the laptop slept):
+// catch up now, not at the next scheduled pass.
+func (b *SSHBackend) RecordContactOK() {
+	b.backend.RecordContactOK()
+	ctx := context.Background()
+	row, err := b.store.GetSyncState(ctx, b.targetName, b.tasksSyncResource())
+	if err != nil || row == nil {
+		return
+	}
+	if row.LastError == "" && time.Since(time.Unix(row.LastSuccess, 0)) <= 2*markerScanInterval {
+		return
+	}
+	if inflight, err := b.backend.HasInFlight(ctx); err == nil && inflight {
+		b.catchUp()
+	}
+}
 
 // TargetHealth is this lane's passive reachability row for /health (D6):
 // a snapshot of the most recent transport outcome — never a probe.
@@ -1124,24 +1063,21 @@ func (b *SSHBackend) forcedSync(ctx context.Context) (scannedAll bool) {
 		err = probeErr
 	}
 	scannedAll = all || len(jobs) == 0
-	var filesErr error
 	withPassBudget(ctx, func(stage context.Context) {
-		if scannedAll {
-			filesErr = b.reconcileJobFiles(stage, true, true)
-			return
-		}
-		var rows []store.JobRow
-		for id := range jobs {
-			j, gerr := b.store.GetJob(stage, id)
-			if gerr != nil {
-				refreshErrs = append(refreshErrs, fmt.Errorf("job files: read job %s: %w", id, gerr))
-			} else if j != nil {
-				rows = append(rows, *j)
+		switch {
+		case all:
+			refreshErrs = append(refreshErrs, b.scanProducers(stage, store.RunFilter{Target: b.targetName}, time.Time{}))
+		case len(jobs) > 0:
+			for id := range jobs {
+				refreshErrs = append(refreshErrs, b.scanProducers(stage, store.RunFilter{FlowRunID: id}, time.Time{}))
+			}
+		default: // a nudge, nobody asked for results
+			if err := b.scanRecentProducers(stage); err != nil {
+				b.logger.Debug("producer results pass failed", "error", err)
 			}
 		}
-		filesErr = b.jobFilesPass(stage, rows, true)
 	})
-	b.recordTasksSync(errors.Join(append(refreshErrs, err, filesErr)...))
+	b.recordTasksSync(errors.Join(append(refreshErrs, err)...))
 	b.completeSyncCycle(ticket)
 	return scannedAll
 }
@@ -1169,12 +1105,38 @@ func (b *SSHBackend) SyncInfo(ctx context.Context) (refreshedAt int64, stale boo
 	// and failing (VPN down) is already on its own retry cadence; a nudge
 	// per read would turn every waiter's poll into a forced SSH pass.
 	if age > syncSoftTTL && time.Since(time.Unix(row.LastAttempt, 0)) > syncSoftTTL {
-		select {
-		case b.nudgeCh <- struct{}{}:
-		default: // a pass is already queued — coalesce
-		}
+		b.nudge()
 	}
 	return refreshedAt, age > syncHardTTL || row.LastError != ""
+}
+
+// nudge asks the sensor for one full pass; one already asked for is enough.
+func (b *SSHBackend) nudge() {
+	select {
+	case b.nudgeCh <- struct{}{}:
+	default:
+	}
+}
+
+// catchUp asks for a pass because something shows the store is behind, at
+// most once per catchUpFloor.
+func (b *SSHBackend) catchUp() {
+	b.syncMu.Lock()
+	recent := time.Since(b.lastCatchUp) < catchUpFloor
+	if !recent {
+		b.lastCatchUp = time.Now()
+	}
+	b.syncMu.Unlock()
+	if !recent {
+		b.nudge()
+	}
+}
+
+// sawLog is told what a log read found: a queued run with output has begun.
+func (b *SSHBackend) sawLog(run *store.Run, page *LogPage) {
+	if run != nil && run.Status == "pending" && page != nil && page.Size > 0 {
+		b.catchUp()
+	}
 }
 
 // ForceRefresh kicks one full pass and blocks until the pass that STARTED
@@ -1304,31 +1266,24 @@ func (b *SSHBackend) TaskMetricBuckets(ctx context.Context, taskID, key string, 
 	return buckets, source, err
 }
 
-func (b *SSHBackend) reconcileTask(ctx context.Context, taskID string, fallback *store.TaskRow) *store.TaskRow {
-	err := b.backend.EnsureFresh(ctx, fallback.JobID, DefaultReadTTL)
+func (b *SSHBackend) reconcileTask(ctx context.Context, taskID string, fallback *store.Run) *store.Run {
+	err := b.backend.EnsureFresh(ctx, fallback.FlowRunID, DefaultReadTTL)
 	if err != nil {
 		err = fmt.Errorf("refresh task %s: %w", taskID, err)
 		b.recordTasksSync(err)
 		return fallback
 	}
 	b.recordTasksSync(nil)
-	if fresh, err := b.store.GetTask(ctx, taskID); err == nil && fresh != nil {
+	if fresh, err := b.store.GetRun(ctx, taskID); err == nil && fresh != nil {
 		return fresh
 	}
 	return fallback
 }
 
 func (b *SSHBackend) KillTask(ctx context.Context, taskID string) error {
-	task, err := b.store.GetTask(ctx, taskID)
+	task, err := b.loadOwnedTask(ctx, taskID, "kill task")
 	if err != nil {
 		return err
-	}
-	if task == nil {
-		return fmt.Errorf("task %q: %w", taskID, ErrNotFound)
-	}
-	if !b.scope.OwnsTask(*task) {
-		return fmt.Errorf("task %q moved to target generation %q; lane %q no longer owns it",
-			taskID, task.TargetGeneration, b.scope.Generation)
 	}
 	defer b.wakeKillLoop()
 	return b.requestTaskKill(*task)
@@ -1341,7 +1296,7 @@ func (b *SSHBackend) wakeKillLoop() {
 	}
 }
 
-func (b *SSHBackend) requestTaskKill(task store.TaskRow) error {
+func (b *SSHBackend) requestTaskKill(task store.Run) error {
 	if task.Settled(time.Now()) || (store.IsTerminalTaskStatus(task.Status) && task.ExternalID == "") {
 		return nil
 	}
@@ -1353,7 +1308,7 @@ func (b *SSHBackend) requestTaskKill(task store.TaskRow) error {
 	return b.sched.RequestKill(task.ID)
 }
 
-func (b *SSHBackend) applyKillIntent(ctx context.Context, listed store.TaskRow) error {
+func (b *SSHBackend) applyKillIntent(ctx context.Context, listed store.Run) error {
 	if listed.ExternalID != "" {
 		return b.backend.ReplayKill(ctx, listed.ID)
 	}
@@ -1377,7 +1332,7 @@ func (b *SSHBackend) applyKillIntent(ctx context.Context, listed store.TaskRow) 
 	}
 	var hasExternalID bool
 	err = b.backend.WithLifecycleLock(func() error {
-		task, err := b.store.GetTask(ctx, listed.ID)
+		task, err := b.store.GetRun(ctx, listed.ID)
 		if err != nil || task == nil {
 			return err
 		}
@@ -1392,7 +1347,7 @@ func (b *SSHBackend) applyKillIntent(ctx context.Context, listed store.TaskRow) 
 		// after checking its receipt and wrapper for stronger evidence.
 		if qt := b.queue.Get(task.ID); qt != nil && qt.Status == scheduler.StatusUnknown {
 			fields := map[string]any{"status_source": "runq"}
-			store.FenceTaskStatusUpdate(fields, *task)
+			store.FenceRunStatusUpdate(fields, *task)
 			return b.sched.FinishTaskChecked(qt, scheduler.StatusKilled, fields)
 		}
 		return nil
@@ -1409,7 +1364,7 @@ func (b *SSHBackend) cancelRetryIntent(ctx context.Context, taskID string) (bool
 	settled := false
 	err := b.backend.WithLifecycleLock(func() error {
 		return b.store.WithTaskLock(taskID, func() error {
-			row, err := b.store.GetTask(ctx, taskID)
+			row, err := b.store.GetRun(ctx, taskID)
 			if err != nil {
 				return err
 			}
@@ -1424,8 +1379,8 @@ func (b *SSHBackend) cancelRetryIntent(ctx context.Context, taskID string) (bool
 				"finished_at":    time.Now().Unix(),
 				"kill_requested": 0,
 			}
-			store.FenceTaskStatusUpdate(fields, *row)
-			if err := b.store.UpdateTaskStatus(ctx, taskID, "killed", fields); err != nil {
+			store.FenceRunStatusUpdate(fields, *row)
+			if err := b.store.UpdateRunStatus(ctx, taskID, "killed", fields); err != nil {
 				return fmt.Errorf("persist retry-intent kill: %w", err)
 			}
 			var publishErr error
@@ -1433,7 +1388,7 @@ func (b *SSHBackend) cancelRetryIntent(ctx context.Context, taskID string) (bool
 				publishErr = b.queue.Complete(taskID, scheduler.StatusKilled)
 			}
 			b.sched.ClearKillRequest(taskID)
-			b.sched.RefreshJobStatus(row.JobID)
+			b.sched.RefreshJobStatus(row.FlowRunID)
 			settled = true
 			return publishErr
 		})
@@ -1489,6 +1444,7 @@ func (b *SSHBackend) TaskLogTail(ctx context.Context, taskID string, maxLines in
 		}
 		defer r.Close()
 		page, err = r.TailLines(maxLines)
+		b.sawLog(task, page)
 		return err
 	})
 	return page, err
@@ -1513,6 +1469,7 @@ func (b *SSHBackend) TaskLogPage(ctx context.Context, taskID string, req logfile
 		}
 		defer r.Close()
 		page, err = r.ReadPage(req)
+		b.sawLog(task, page)
 		return err
 	})
 	return page, err
@@ -1562,73 +1519,67 @@ func (b *SSHBackend) TaskLogFollow(ctx context.Context, taskID string, offset in
 	return &leasedLogFollower{inner: follower, release: release}, nil
 }
 
-// JobLogSearch greps the job's logs on the owning side (RQ-44): one
-// batched grep over FS.Exec — results travel, files don't.
-func (b *SSHBackend) JobLogSearch(ctx context.Context, jobID, query string) ([]LogMatch, error) {
-	return jobLogSearchViaExec(ctx, b.store, b.backend.FS, jobID, query)
+func (b *SSHBackend) FlowRunLogSearch(ctx context.Context, flowRunID, query string) ([]LogMatch, error) {
+	return jobLogSearchViaExec(ctx, b.store, b.backend.FS, flowRunID, query)
 }
 
-// JobActivity decimates activity.tsv on the owning side — same RQ-44
-// principle as JobLogSearch: results travel, files don't.
-func (b *SSHBackend) JobActivity(ctx context.Context, jobID string) (*JobActivity, error) {
-	return jobActivityViaExec(ctx, b.store, b.backend.FS, jobID)
+func (b *SSHBackend) FlowRunActivity(ctx context.Context, flowRunID string) (*JobActivity, error) {
+	return jobActivityViaExec(ctx, b.store, b.backend.FS, flowRunID)
 }
 
-// JobResults is pure SQL over ingested result_records; EnsureFresh runs
-// the refresh reap first so results.jsonl deltas on the cluster have
-// landed (same posture as CompareMetrics).
-func (b *SSHBackend) JobResults(ctx context.Context, jobID string) (*JobResults, error) {
-	if err := b.backend.EnsureFresh(ctx, jobID, DefaultReadTTL); err != nil {
-		return nil, err
+func (b *SSHBackend) ExperimentResults(ctx context.Context, experimentID string) (*JobResults, error) {
+	return jobResultsFromDB(ctx, b.store, experimentID)
+}
+
+// KillFlowRun asks every live run of the flow run that this lane owns to
+// stop, except the ones the cancel leaves to other flow runs (KeepShared).
+func (b *SSHBackend) KillFlowRun(ctx context.Context, flowRunID string) error {
+	rows, err := b.store.ListRuns(ctx, store.RunFilter{FlowRunID: flowRunID, Scope: b.scope})
+	if err != nil {
+		return err
 	}
-	return jobResultsFromDB(ctx, b.store, jobID)
-}
-
-func (b *SSHBackend) KillJob(ctx context.Context, jobID string) error {
-	rows, err := b.store.ListTasks(ctx, store.TaskFilter{JobID: jobID, Scope: b.scope})
+	kept, err := b.store.KeptRuns(ctx, flowRunID)
 	if err != nil {
 		return err
 	}
 	defer b.wakeKillLoop()
-	defer b.sched.RefreshJobStatus(jobID)
+	defer b.sched.RefreshJobStatus(flowRunID)
 	var killErrs []error
 	for _, task := range rows {
+		if store.IsTerminalTaskStatus(task.Status) || kept[task.ID] {
+			continue
+		}
 		if err := b.requestTaskKill(task); err != nil {
-			killErrs = append(killErrs, fmt.Errorf("request task %s kill: %w", task.ID, err))
+			killErrs = append(killErrs, fmt.Errorf("request run %s kill: %w", task.ID, err))
 		}
 	}
 	if err := errors.Join(killErrs...); err != nil {
 		return err
 	}
-	b.sched.ClearPause(jobID)
+	b.sched.ClearPause(flowRunID)
 	return nil
 }
 
 // ── Submit ────────────────────────────────────────────────────────────────
 
-// SubmitJob prepares the job (plan, workspace files, run.sh, submit.cmd,
-// DB rows) and hands the tasks to this target's scheduler lane. The actual
-// sbatch happens asynchronously per task in remote.Launcher, throttled by
-// max_inflight slots. The returned count is tasks ACCEPTED (queued).
-func (b *SSHBackend) SubmitJob(ctx context.Context, cfg job.JobConfig, opts SubmitOptions) (string, int, error) {
-	// Increment BEFORE the gate (round 8 #1): once past this line the
-	// sweep sees the submit and will not close the lane under it.
+// FlowRunRoot is where a flow run's run directories go on this target.
+func (b *SSHBackend) FlowRunRoot(ctx context.Context, proj *project.Config, flowRunID string) (string, error) {
+	return b.backend.FlowRunRoot(ctx, proj, flowRunID, false)
+}
+
+// SubmitFlowRun prepares a flow run's new runs (directories, run.sh,
+// submit.cmd, one store transaction) and hands them to this target's
+// scheduler lane; the scheduler submission happens per run in
+// remote.Launcher. Returns the runs queued.
+func (b *SSHBackend) SubmitFlowRun(ctx context.Context, proj *project.Config, req remote.FlowRunRequest) (int, error) {
 	b.admissionsInFlight.Add(1)
 	defer b.admissionsInFlight.Add(-1)
-	// Retired = no NEW tasks (round 7, user design: the retired flag is a
-	// capability switch). A request that passes this check before the flag
-	// flips still lands in this lane's queue, runs correctly under its
-	// config snapshot, and is covered by the in-flight counter above.
 	if b.scope.IsRetiring() {
-		return "", 0, fmt.Errorf("target %s: %w — retry to reach the active configuration", b.targetName, ErrLaneRetired)
+		return 0, fmt.Errorf("target %s: %w — retry to reach the active configuration", b.targetName, ErrLaneRetired)
 	}
-	proj, err := b.submissionProject(ctx, cfg)
+	rows, err := b.backend.PrepareFlowRun(ctx, req, proj, remote.SubmitOpts{})
 	if err != nil {
-		return "", 0, fmt.Errorf("project %q: %w", cfg.Project, err)
-	}
-	jobID, rows, err := b.backend.Prepare(ctx, cfg, proj, remote.SubmitOpts{Append: opts.Append, Preflight: opts.Preflight})
-	if err != nil {
-		return jobID, 0, err
+		return 0, err
 	}
 	tasks := make([]*scheduler.Task, len(rows))
 	for i := range rows {
@@ -1637,12 +1588,7 @@ func (b *SSHBackend) SubmitJob(ctx context.Context, cfg job.JobConfig, opts Subm
 		tasks[i] = t
 	}
 	b.queue.PushBatch(tasks)
-	// Scoring scripts read the job from job.json; publish it now rather
-	// than at the next reconcile pass. Best effort: the pass retries.
-	if err := b.publishJobSnapshot(ctx, jobID); err != nil {
-		b.logger.Warn("publish job.json", "job", jobID, "error", err)
-	}
-	return jobID, len(rows), nil
+	return len(rows), nil
 }
 
 // SchedulerParamRefs are the params this target's submit_template reads.
@@ -1650,54 +1596,33 @@ func (b *SSHBackend) SchedulerParamRefs() []string {
 	return config.HPCTemplateParamRefs(b.backend.Cfg.SubmitTemplate)
 }
 
-func (b *SSHBackend) PreviewSubmit(ctx context.Context, cfg job.JobConfig) (PreviewResult, error) {
-	proj, err := b.submissionProject(ctx, cfg)
-	if err != nil {
-		return PreviewResult{}, fmt.Errorf("project %q: %w", cfg.Project, err)
-	}
-	text, plan, err := b.backend.CompilePreview(ctx, cfg, proj)
+func (b *SSHBackend) PreviewFlowRun(ctx context.Context, proj *project.Config, req submitplan.Request) (PreviewResult, error) {
+	text, plan, err := b.backend.PreviewFlowRun(ctx, req, proj)
 	if err != nil {
 		return PreviewResult{}, err
 	}
-	return PreviewResult{Preview: text, Preflight: plan.Preflight, Plan: &plan}, nil
+	return PreviewResult{Target: b.targetName, Preview: text, Preflight: plan.Preflight, Plan: &plan}, nil
 }
 
 // ── Archive ───────────────────────────────────────────────────────────────
 
-func (b *SSHBackend) ListArchivedJobs(ctx context.Context) ([]JobSummary, error) {
-	jobs, err := b.store.ListJobsArchived(ctx, "", b.backend.Cfg.Name)
+func (b *SSHBackend) ListArchivedFlowRuns(ctx context.Context) ([]FlowRunSummary, error) {
+	frs, err := b.store.ListFlowRuns(ctx, store.FlowRunListOptions{Target: b.backend.Cfg.Name, Archived: "only"})
 	if err != nil {
 		return nil, err
 	}
-	jobIDs := make([]string, len(jobs))
-	for i, j := range jobs {
-		jobIDs[i] = j.ID
-	}
-	allTasks, err := b.store.ListTasksForJobs(ctx, jobIDs)
-	if err != nil {
-		return nil, err
-	}
-	byJob := make(map[string][]store.TaskRow, len(jobs))
-	for _, t := range allTasks {
-		byJob[t.JobID] = append(byJob[t.JobID], t)
-	}
-	out := make([]JobSummary, 0, len(jobs))
-	for _, j := range jobs {
-		summary := BuildJobSummary(j, byJob[j.ID])
-		out = append(out, summary)
-	}
-	return out, nil
+	return flowRunSummaries(ctx, b.store, frs)
 }
 
-func (b *SSHBackend) ArchiveJob(ctx context.Context, jobID string) error {
-	if err := b.backend.EnsureFresh(ctx, jobID, 0); err != nil {
+func (b *SSHBackend) ArchiveFlowRun(ctx context.Context, flowRunID string) error {
+	if err := b.backend.EnsureFresh(ctx, flowRunID, 0); err != nil {
 		return fmt.Errorf("reconcile before archive: %w", err)
 	}
-	return b.store.ArchiveJob(ctx, jobID)
+	return b.store.ArchiveFlowRun(ctx, flowRunID)
 }
 
-func (b *SSHBackend) UnarchiveJob(ctx context.Context, jobID string) error {
-	return b.store.UnarchiveJob(ctx, jobID)
+func (b *SSHBackend) UnarchiveFlowRun(ctx context.Context, flowRunID string) error {
+	return b.store.UnarchiveFlowRun(ctx, flowRunID)
 }
 
 // ── Project operations ────────────────────────────────────────────────────
@@ -1712,10 +1637,3 @@ func (b *SSHBackend) ListProjects(ctx context.Context) ([]ProjectSummary, error)
 
 // compile-time interface check
 var _ Backend = (*SSHBackend)(nil)
-
-func (b *SSHBackend) submissionProject(ctx context.Context, cfg job.JobConfig) (*project.Config, error) {
-	if cfg.EffectiveConfig != nil {
-		return cfg.EffectiveConfig, nil
-	}
-	return b.reg.Get(ctx, cfg.Project)
-}

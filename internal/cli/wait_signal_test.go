@@ -20,7 +20,7 @@ import (
 func TestWaitSignals(t *testing.T) {
 	const socketEnv = "RUNQ_TEST_WAIT_SIGNAL_SOCKET"
 	if sock := os.Getenv(socketEnv); sock != "" {
-		rootCmd.SetArgs([]string{"--socket", sock, "wait", "tka", "--until", "step>=2", "--json"})
+		rootCmd.SetArgs([]string{"--socket", sock, "wait", "tk-a", "--until", "step>=2", "--json"})
 		if err := rootCmd.Execute(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -46,12 +46,12 @@ func TestWaitSignals(t *testing.T) {
 			var reads atomic.Int32
 			srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if reads.Add(1) == 1 {
-					fmt.Fprint(w, `{"id":"tka","status":"running","current_step":1}`)
+					fmt.Fprint(w, `{"id":"tk-a","status":"running","current_step":1}`)
 					w.(http.Flusher).Flush()
 					close(baseline)
 					return
 				}
-				fmt.Fprint(w, `{"id":"tka","status":"running","current_step":2}`)
+				fmt.Fprint(w, `{"id":"tk-a","status":"running","current_step":2}`)
 			})}
 			go srv.Serve(ln)
 			defer srv.Close()

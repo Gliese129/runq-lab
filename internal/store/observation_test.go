@@ -15,17 +15,14 @@ func TestJobObservationSettledTaskWithoutReceipt(t *testing.T) {
 	}
 	defer st.Close()
 	ctx := context.Background()
-	if _, err := st.DB().ExecContext(ctx, `INSERT INTO projects(name, config_json) VALUES('p','{}')`); err != nil {
+	if _, err := st.DB().ExecContext(ctx, `INSERT INTO projects (name, id, config_json) VALUES ('p', 'pj-p', '{}')`); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()
 	finished := now.Add(-time.Hour).Truncate(time.Second)
-	job := JobRow{ID: "j", ProjectName: "p", ConfigJSON: "{}", Status: "done", TotalTasks: 1, CreatedAt: now}
-	task := TaskRow{ID: "t1", JobID: "j", ProjectName: "p", Command: "c", ParamsJSON: "{}", Status: "success", EnqueuedAt: now, FinishedAt: &finished}
-	if err := st.InsertJobWithTasks(ctx, &job, []TaskRow{task}); err != nil {
-		t.Fatal(err)
-	}
-	tasks, err := st.ListTasks(ctx, TaskFilter{JobID: "j"})
+	task := Run{ID: "t1", ProjectName: "p", Command: "c", ParamsJSON: "{}", Status: "success", EnqueuedAt: now, FinishedAt: &finished}
+	seedTable(t, st, "j", task)
+	tasks, err := st.ListRuns(ctx, RunFilter{ExperimentID: "j"})
 	if err != nil {
 		t.Fatal(err)
 	}

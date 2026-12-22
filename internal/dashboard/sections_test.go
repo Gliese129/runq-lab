@@ -24,10 +24,10 @@ func TestSectionEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.DB().ExecContext(ctx, `INSERT INTO projects(name,id,config_json)VALUES('kl','pjaa000001','{}')`); err != nil {
+	if _, err := st.DB().ExecContext(ctx, `INSERT INTO projects(name,id,config_json)VALUES('kl','pj-aa000001','{}')`); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.InsertJob(ctx, &store.JobRow{ID: "jbaa000001", ProjectName: "kl", Name: "x", ConfigJSON: "{}", Status: "done", Target: "c", CreatedAt: time.Now()}); err != nil {
+	if err := st.ImportFlowRun(ctx, store.FlowRun{ID: "jbaa000001", ProjectName: "kl", Flow: "x", Status: "done", Target: "c", CreatedAt: time.Now()}, nil); err != nil {
 		t.Fatal(err)
 	}
 	s := NewServer(m, &config.GlobalConfig{})
@@ -38,20 +38,20 @@ func TestSectionEndpoints(t *testing.T) {
 		return res.Code, res.Body.String()
 	}
 
-	if code, body := call("POST", "/api/v1/projects/pjaa/sections", `{"name":"KL 消融"}`); code != 201 {
+	if code, body := call("POST", "/api/v1/projects/pj-aa/sections", `{"name":"KL 消融"}`); code != 201 {
 		t.Fatalf("create by id prefix: %d %s", code, body)
 	}
 	if code, body := call("POST", "/api/v1/projects/kl/section-rules", `{"section":"KL 消融","kind":"name","pattern":"kl*"}`); code != 201 {
 		t.Fatalf("add rule: %d %s", code, body)
 	}
-	if code, body := call("POST", "/api/v1/jobs/jbaa/section", `{"section":"KL 消融"}`); code != 200 {
-		t.Fatalf("move job: %d %s", code, body)
+	if code, body := call("POST", "/api/v1/projects/kl/flows/move", `{"from":"unsorted","flow":"x","to":"KL 消融"}`); code != 200 {
+		t.Fatalf("move flow: %d %s", code, body)
 	}
 	code, body := call("GET", "/api/v1/projects/kl/sections", "")
 	var out struct {
 		Sections []store.Section `json:"sections"`
 	}
-	if code != 200 || json.Unmarshal([]byte(body), &out) != nil || len(out.Sections) != 3 || out.Sections[2].Jobs != 1 || len(out.Sections[2].Rules) != 1 {
+	if code != 200 || json.Unmarshal([]byte(body), &out) != nil || len(out.Sections) != 2 || out.Sections[1].Flows != 1 || len(out.Sections[1].Rules) != 1 {
 		t.Fatalf("list: %d %s", code, body)
 	}
 	if code, body := call("DELETE", "/api/v1/projects/kl/sections/"+"KL%20%E6%B6%88%E8%9E%8D", ""); code != 200 || !strings.Contains(body, `"unsorted":1`) {

@@ -38,7 +38,7 @@ func TestReconcileResumesUnknownToRunning(t *testing.T) {
 	jobID, taskID := seedTask(t, st, dir, "unknown", SourceSubmit)
 	ctx := context.Background()
 	// unknown tasks carry submit-era evidence and no external id.
-	if err := st.UpdateTaskStatus(ctx, taskID, "unknown", map[string]any{
+	if err := st.UpdateRunStatus(ctx, taskID, "unknown", map[string]any{
 		"failure_detail": "submit interrupted mid-flight",
 		"external_id":    nil,
 	}); err != nil {
@@ -56,7 +56,7 @@ func TestReconcileResumesUnknownToRunning(t *testing.T) {
 		t.Fatalf("EnsureFresh: %v", err)
 	}
 
-	got, _ := st.GetTask(ctx, taskID)
+	got, _ := st.GetRun(ctx, taskID)
 	if got.Status != "running" || got.StatusSource != SourceWrapper {
 		t.Fatalf("status = %s/%s, want running/wrapper", got.Status, got.StatusSource)
 	}

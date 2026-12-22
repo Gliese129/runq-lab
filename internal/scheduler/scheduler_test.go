@@ -41,18 +41,18 @@ func seedProject(t *testing.T, s *store.Store, name string) {
 func seedJob(t *testing.T, s *store.Store, jobID, project string, totalTasks int) {
 	t.Helper()
 	seedProject(t, s, project)
-	if err := s.InsertJob(context.Background(), &store.JobRow{
-		ID: jobID, ProjectName: project, ConfigJSON: "{}",
-		Status: "pending", TotalTasks: totalTasks, CreatedAt: time.Now(),
-	}); err != nil {
+	if err := s.ImportFlowRun(context.Background(), store.FlowRun{
+		ID: jobID, ProjectName: project,
+		Status: "pending", TotalRuns: totalTasks, CreatedAt: time.Now(),
+	}, nil); err != nil {
 		t.Fatalf("seed job: %v", err)
 	}
 }
 
 func seedTask(t *testing.T, s *store.Store, task *Task) {
 	t.Helper()
-	if err := s.InsertTask(context.Background(), &store.TaskRow{
-		ID: task.ID, JobID: task.JobID, ProjectName: task.ProjectName,
+	if err := s.InsertRun(context.Background(), &store.Run{
+		ID: task.ID, FlowRunID: task.JobID, ProjectName: task.ProjectName,
 		Command: task.Command, ParamsJSON: "{}", GPUsNeeded: task.GPUsNeeded,
 		Status: "pending", LogPath: task.LogPath,
 		WorkingDir: task.WorkingDir, EnqueuedAt: time.Now(), MaxInflightExempt: task.MaxInflightExempt,
@@ -194,7 +194,7 @@ func TestHandleFailureSettlesFailed(t *testing.T) {
 	s := New(DefaultConfig(), q, testPool(1), &fakeRemoteLauncher{}, st, testLogger())
 	s.handleFailure(task, nil)
 
-	row, err := st.GetTask(context.Background(), "t-fail")
+	row, err := st.GetRun(context.Background(), "t-fail")
 	if err != nil {
 		t.Fatalf("get task: %v", err)
 	}

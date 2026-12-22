@@ -16,13 +16,10 @@ import (
 func TestViewSectionEndpoint(t *testing.T) {
 	s, _, st := scopeFixture(t)
 	ctx := context.Background()
-	if _, err := st.DB().Exec(`UPDATE projects SET id='pj00000001' WHERE name='p'`); err != nil { // sections key on the project id
-		t.Fatal(err)
-	}
 	if _, err := st.CreateSection(ctx, "p", "ablation"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.SetJobSection(ctx, "ablation", []string{"exa"}); err != nil {
+	if err := st.MoveFlow(ctx, "p", "unsorted", "flow-exa", "ablation"); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.SaveView(ctx, store.SavedView{Spec: views.Spec{Name: "v", Project: "p"}}); err != nil {

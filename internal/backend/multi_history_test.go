@@ -45,14 +45,14 @@ func TestSettledTaskArtifactsStayOnOwningGeneration(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	ctx := context.Background()
-	if err := st.InsertJob(ctx, &store.JobRow{
-		ID: "job-history", ProjectName: "p", Status: "done", TotalTasks: 1,
+	if err := st.ImportFlowRun(ctx, store.FlowRun{
+		ID: "job-history", ProjectName: "p", Status: "done", TotalRuns: 1,
 		Target: "hpc", CreatedAt: time.Now(),
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.InsertTask(ctx, &store.TaskRow{
-		ID: "task-history", JobID: "job-history", ProjectName: "p", Command: "true",
+	if err := st.InsertRun(ctx, &store.Run{
+		ID: "task-history", FlowRunID: "job-history", ProjectName: "p", Command: "true",
 		ParamsJSON: "{}", Status: "success", Target: "hpc", TargetGeneration: "old",
 		EnqueuedAt: time.Now(),
 	}); err != nil {
@@ -112,15 +112,15 @@ func TestCleanUsesTaskGenerationArtifactEndpoint(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	ctx := context.Background()
-	if err := st.InsertJob(ctx, &store.JobRow{
-		ID: "job-clean-history", ProjectName: "p", Status: "done", TotalTasks: 1,
+	if err := st.ImportFlowRun(ctx, store.FlowRun{
+		ID: "job-clean-history", ProjectName: "p", Status: "done", TotalRuns: 1,
 		Target: "hpc", CreatedAt: time.Now(),
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 	finished := time.Now()
-	if err := st.InsertTask(ctx, &store.TaskRow{
-		ID: "task-clean-history", JobID: "job-clean-history", ProjectName: "p",
+	if err := st.InsertRun(ctx, &store.Run{
+		ID: "task-clean-history", FlowRunID: "job-clean-history", ProjectName: "p",
 		Command: "true", ParamsJSON: "{}", Status: "success", StatusSource: "wrapper", Target: "hpc",
 		TargetGeneration: "old", TaskDir: t.TempDir(), EnqueuedAt: time.Now(), FinishedAt: &finished,
 	}); err != nil {
@@ -151,25 +151,25 @@ func TestJobArtifactsPartitionEveryTaskByOwningGeneration(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	ctx := context.Background()
-	if err := st.InsertJob(ctx, &store.JobRow{
-		ID: "job-mixed-artifacts", ProjectName: "p", Status: "done", TotalTasks: 2,
+	if err := st.ImportFlowRun(ctx, store.FlowRun{
+		ID: "job-mixed-artifacts", ProjectName: "p", Status: "done", TotalRuns: 2,
 		Target: "hpc", CreatedAt: time.Now(),
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 	finished := time.Now()
-	for _, task := range []store.TaskRow{
-		{ID: "task-old", JobID: "job-mixed-artifacts", ProjectName: "p", Command: "true",
+	for _, task := range []store.Run{
+		{ID: "task-old", FlowRunID: "job-mixed-artifacts", ProjectName: "p", Command: "true",
 			ParamsJSON: "{}", Status: "success", Target: "hpc", TargetGeneration: "old",
 			TaskDir: "/cluster-old/task-old", LogPath: "/cluster-old/task-old/stdout.log",
 			EnqueuedAt: time.Now(), FinishedAt: &finished},
-		{ID: "task-new", JobID: "job-mixed-artifacts", ProjectName: "p", Command: "true",
+		{ID: "task-new", FlowRunID: "job-mixed-artifacts", ProjectName: "p", Command: "true",
 			ParamsJSON: "{}", Status: "success", Target: "hpc", TargetGeneration: "new",
 			TaskDir: "/cluster-new/task-new", LogPath: "/cluster-new/task-new/stdout.log",
 			EnqueuedAt: time.Now(), FinishedAt: &finished},
 	} {
 		row := task
-		if err := st.InsertTask(ctx, &row); err != nil {
+		if err := st.InsertRun(ctx, &row); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -183,10 +183,10 @@ func TestJobArtifactsPartitionEveryTaskByOwningGeneration(t *testing.T) {
 	}
 	m.SetHistoricalLane("hpc", "old", history)
 
-	if _, err := m.JobLogSearch(ctx, "job-mixed-artifacts", "needle"); err != nil {
+	if _, err := m.FlowRunLogSearch(ctx, "job-mixed-artifacts", "needle"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.JobActivity(ctx, "job-mixed-artifacts"); err != nil {
+	if _, err := m.FlowRunActivity(ctx, "job-mixed-artifacts"); err != nil {
 		t.Fatal(err)
 	}
 	oldCommands := strings.Join(oldFS.commands, "\n")

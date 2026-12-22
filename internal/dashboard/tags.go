@@ -13,7 +13,7 @@ import (
 // are set from the job / view file, and on existing experiments and views
 // with `runq tag`; the dashboard only reads and filters by them.
 func (s *Server) registerTags() {
-	s.mux.HandleFunc("PUT /api/v1/jobs/{id}/tags", s.handleSetJobTags)
+	s.mux.HandleFunc("PUT /api/v1/experiments/{id}/tags", s.handleSetJobTags)
 	s.mux.HandleFunc("PUT /api/v1/views/{name}/tags", s.handleSetViewTags)
 	s.mux.HandleFunc("GET /api/v1/projects/{p}/tags", s.handleProjectTags)
 }
@@ -44,7 +44,7 @@ func (s *Server) handleSetJobTags(w http.ResponseWriter, r *http.Request) {
 		writeErrorStatus(w, http.StatusBadRequest, err)
 		return
 	}
-	id, stored, err := t.SetJobTags(r.Context(), r.PathValue("id"), body.Tags)
+	id, stored, err := t.SetExperimentTags(r.Context(), r.PathValue("id"), body.Tags)
 	if err != nil {
 		writeError(w, err)
 		return

@@ -135,14 +135,14 @@ func TestActivityWindow(t *testing.T) {
 	f1 := time.Unix(1500, 0)
 	f2 := time.Unix(1700, 0)
 
-	live := &store.JobRow{Status: "running", CreatedAt: created}
-	start, end := activityWindow(live, []store.TaskRow{{StartedAt: &s1, FinishedAt: &f1}})
+	live := &store.FlowRun{Status: "running", CreatedAt: created}
+	start, end := activityWindow(live, []store.Run{{StartedAt: &s1, FinishedAt: &f1}})
 	if start != 1100 || end != nil {
 		t.Fatalf("live job: start=%d end=%v", start, end)
 	}
 
-	done := &store.JobRow{Status: "done", CreatedAt: created}
-	start, end = activityWindow(done, []store.TaskRow{
+	done := &store.FlowRun{Status: "done", CreatedAt: created}
+	start, end = activityWindow(done, []store.Run{
 		{StartedAt: &s1, FinishedAt: &f1},
 		{StartedAt: &s1, FinishedAt: &f2},
 	})

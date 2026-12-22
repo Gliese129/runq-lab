@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/gliese129/runq-lab/internal/job"
 	"github.com/gliese129/runq-lab/internal/logfile"
 	"github.com/gliese129/runq-lab/internal/project"
 	"github.com/gliese129/runq-lab/internal/workspace"
@@ -25,15 +24,15 @@ func (b *UnavailableBackend) Capabilities() Capabilities {
 	return Capabilities{StateModel: "push"}
 }
 
-func (b *UnavailableBackend) RefreshJob(ctx context.Context, jobID string) error {
+func (b *UnavailableBackend) RefreshFlowRun(ctx context.Context, flowRunID string) error {
 	return b.wrap()
 }
 
-func (b *UnavailableBackend) ListJobs(ctx context.Context, project string) ([]JobSummary, error) {
+func (b *UnavailableBackend) ListFlowRuns(ctx context.Context, project string) ([]FlowRunSummary, error) {
 	return nil, b.wrap()
 }
 
-func (b *UnavailableBackend) GetJob(ctx context.Context, jobID string) (*JobDetail, error) {
+func (b *UnavailableBackend) GetFlowRun(ctx context.Context, flowRunID string) (*FlowRunDetail, error) {
 	return nil, b.wrap()
 }
 
@@ -81,15 +80,15 @@ func (b *UnavailableBackend) TaskLogFollow(ctx context.Context, taskID string, o
 	return nil, b.wrap()
 }
 
-func (b *UnavailableBackend) JobLogSearch(ctx context.Context, jobID, query string) ([]LogMatch, error) {
+func (b *UnavailableBackend) FlowRunLogSearch(ctx context.Context, flowRunID, query string) ([]LogMatch, error) {
 	return nil, b.wrap()
 }
 
-func (b *UnavailableBackend) JobActivity(ctx context.Context, jobID string) (*JobActivity, error) {
+func (b *UnavailableBackend) FlowRunActivity(ctx context.Context, flowRunID string) (*JobActivity, error) {
 	return nil, b.wrap()
 }
 
-func (b *UnavailableBackend) JobResults(ctx context.Context, jobID string) (*JobResults, error) {
+func (b *UnavailableBackend) ExperimentResults(ctx context.Context, experimentID string) (*JobResults, error) {
 	return nil, b.wrap()
 }
 
@@ -97,29 +96,21 @@ func (b *UnavailableBackend) KillTask(ctx context.Context, taskID string) error 
 	return b.wrap()
 }
 
-func (b *UnavailableBackend) KillJob(ctx context.Context, jobID string) error {
+func (b *UnavailableBackend) KillFlowRun(ctx context.Context, flowRunID string) error {
 	return b.wrap()
 }
 
-func (b *UnavailableBackend) SubmitJob(ctx context.Context, cfg job.JobConfig, opts SubmitOptions) (string, int, error) {
-	return "", 0, b.wrap()
-}
-
-func (b *UnavailableBackend) ListArchivedJobs(context.Context) ([]JobSummary, error) {
+func (b *UnavailableBackend) ListArchivedFlowRuns(context.Context) ([]FlowRunSummary, error) {
 	return nil, b.wrap()
 }
 
-func (b *UnavailableBackend) ArchiveJob(context.Context, string) error { return b.wrap() }
+func (b *UnavailableBackend) ArchiveFlowRun(context.Context, string) error { return b.wrap() }
 
-func (b *UnavailableBackend) UnarchiveJob(context.Context, string) error { return b.wrap() }
+func (b *UnavailableBackend) UnarchiveFlowRun(context.Context, string) error { return b.wrap() }
 
 func (b *UnavailableBackend) ArchiveProject(context.Context, string) error { return b.wrap() }
 
 func (b *UnavailableBackend) UnarchiveProject(context.Context, string) error { return b.wrap() }
-
-func (b *UnavailableBackend) PreviewSubmit(context.Context, job.JobConfig) (PreviewResult, error) {
-	return PreviewResult{}, b.wrap()
-}
 
 func (b *UnavailableBackend) GetProject(ctx context.Context, name string) (*project.Config, error) {
 	return nil, b.wrap()

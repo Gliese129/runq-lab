@@ -45,7 +45,7 @@ func (b *Backend) DetectOrphans(ctx context.Context, immediate bool) error {
 		}
 	}
 
-	rows, err := b.Store.ListTasks(ctx, store.TaskFilter{Target: b.Cfg.Name, Scope: b.Scope})
+	rows, err := b.Store.ListRuns(ctx, store.RunFilter{Target: b.Cfg.Name, Scope: b.Scope})
 	if err != nil {
 		return err
 	}
@@ -54,7 +54,7 @@ func (b *Backend) DetectOrphans(ctx context.Context, immediate bool) error {
 	// commit to early observations before the circuit breaker below can see
 	// the whole pattern.
 	now := time.Now()
-	var missing []store.TaskRow
+	var missing []store.Run
 	observed := 0
 	rootPrefix := strings.TrimSuffix(root, "/") + "/"
 	for _, tk := range rows {
@@ -77,7 +77,7 @@ func (b *Backend) DetectOrphans(ctx context.Context, immediate bool) error {
 			// Present: clear any stale mark and reset the strike counter.
 			observed++
 			b.clearStrike(tk.ID)
-			_ = b.Store.ClearTaskOrphaned(ctx, tk.ID)
+			_ = b.Store.ClearRunOrphaned(ctx, tk.ID)
 		case errors.Is(serr, fs.ErrNotExist):
 			observed++
 			missing = append(missing, tk)
@@ -100,7 +100,7 @@ func (b *Backend) DetectOrphans(ctx context.Context, immediate bool) error {
 
 	for _, tk := range missing {
 		if immediate || b.addStrike(tk.ID) >= 2 {
-			if merr := b.Store.MarkTaskOrphaned(ctx, tk.ID, now); merr != nil && err == nil {
+			if merr := b.Store.MarkRunOrphaned(ctx, tk.ID, now); merr != nil && err == nil {
 				err = merr
 			}
 		}

@@ -8,23 +8,40 @@ func BaseURL(listen string) string { return utils.DashboardBase(listen) }
 
 // Page paths mirror web/dashboard/src/plugins/router.ts.
 
-// JobURL is the job-detail page. Empty base → "" (no UI served).
-func JobURL(base, project, jobID string) string {
-	if base == "" || project == "" || jobID == "" {
+// FlowRunURL is a flow run's graph page. Empty base → "" (no UI served).
+func FlowRunURL(base, project, flowRunID string) string {
+	if base == "" || project == "" || flowRunID == "" {
 		return ""
 	}
-	return pageURL(base, "projects", project, jobID)
+	return pageURL(base, "projects", project, flowRunID)
 }
 
-// TaskURL is the task-detail page. Empty base → "".
-func TaskURL(base, project, jobID, taskID string) string {
-	if base == "" || project == "" || jobID == "" || taskID == "" {
+// ExperimentURL is a table's page; the id's prefix (ex-…) tells it from a
+// flow run's. Empty base → "".
+func ExperimentURL(base, project, experimentID string) string {
+	if base == "" || project == "" || experimentID == "" {
 		return ""
 	}
-	return pageURL(base, "projects", project, jobID, taskID)
+	return pageURL(base, "projects", project, experimentID)
 }
 
-// DraftURL is a draft's editor page. Empty base → "".
+// ProjectURL is a project's page. Empty base → "".
+func ProjectURL(base, project string) string {
+	if base == "" || project == "" {
+		return ""
+	}
+	return pageURL(base, "projects", project)
+}
+
+// RunURL is a run's page, inside the flow run it was born in. Empty base → "".
+func RunURL(base, project, flowRunID, runID string) string {
+	if base == "" || project == "" || flowRunID == "" || runID == "" {
+		return ""
+	}
+	return pageURL(base, "projects", project, flowRunID, runID)
+}
+
+// DraftURL is a draft's review page. Empty base → "".
 func DraftURL(base, draftID string) string {
 	if base == "" || draftID == "" {
 		return ""

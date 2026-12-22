@@ -9,9 +9,9 @@ import (
 	"github.com/gliese129/runq-lab/internal/store"
 )
 
-func taskRow(t *testing.T, st *store.Store, id string) *store.TaskRow {
+func taskRow(t *testing.T, st *store.Store, id string) *store.Run {
 	t.Helper()
-	row, err := st.GetTask(context.Background(), id)
+	row, err := st.GetRun(context.Background(), id)
 	if err != nil || row == nil {
 		t.Fatalf("get %s: %v", id, err)
 	}
@@ -40,7 +40,7 @@ func TestReopenedTaskReachesItsVerdict(t *testing.T) {
 	}
 
 	// reconcile: the wrapper says it still runs
-	if err := st.UpdateTaskStatus(ctx, "t1", "running", map[string]any{"status_source": "wrapper"}); err != nil {
+	if err := st.UpdateRunStatus(ctx, "t1", "running", map[string]any{"status_source": "wrapper"}); err != nil {
 		t.Fatalf("a provisional terminal must revive: %v", err)
 	}
 	s.ReopenTask(task)
@@ -66,7 +66,7 @@ func TestReopenAfterRestartRestoresQueueAndSlot(t *testing.T) {
 	ctx := context.Background()
 	seedJob(t, st, "j1", "test", 1)
 	seedTaskWithStatus(t, st, "j1", "t1", "pending")
-	if err := st.UpdateTaskStatus(ctx, "t1", "running", map[string]any{"status_source": "wrapper"}); err != nil {
+	if err := st.UpdateRunStatus(ctx, "t1", "running", map[string]any{"status_source": "wrapper"}); err != nil {
 		t.Fatal(err)
 	}
 	// the restarted lane's queue is empty: t1 was failed/inferred at boot
@@ -111,7 +111,7 @@ func TestSettledIsAbsorbing(t *testing.T) {
 	}
 	for _, c := range cases {
 		seedTaskWithStatus(t, st, "j1", c.id, "pending")
-		if _, err := st.DB().Exec(`UPDATE tasks SET status = ?, status_source = ?, finished_at = ? WHERE id = ?`,
+		if _, err := st.DB().Exec(`UPDATE runs SET status = ?, status_source = ?, finished_at = ? WHERE id = ?`,
 			c.status, c.source, c.finishedAt, c.id); err != nil {
 			t.Fatal(err)
 		}
@@ -120,21 +120,21 @@ func TestSettledIsAbsorbing(t *testing.T) {
 			t.Errorf("%s: Settled = %v", c.id, !c.revives)
 		}
 		for _, live := range []string{"running", "unknown", "pending"} {
-			err := st.UpdateTaskStatus(ctx, c.id, live, map[string]any{"status_source": "wrapper"})
+			err := st.UpdateRunStatus(ctx, c.id, live, map[string]any{"status_source": "wrapper"})
 			if c.revives && live == "running" {
 				if err != nil {
 					t.Errorf("%s → running: %v", c.id, err)
 				}
 				break
 			}
-			if !c.revives && !errors.Is(err, store.ErrTaskStatusConflict) {
+			if !c.revives && !errors.Is(err, store.ErrRunStatusConflict) {
 				t.Errorf("%s → %s must be refused, got %v", c.id, live, err)
 			}
 		}
 		// terminal → terminal stays allowed (a scheduler verdict corrected
 		// by the wrapper's)
 		if !c.revives && c.source == "scheduler" {
-			if err := st.UpdateTaskStatus(ctx, c.id, "success", map[string]any{"status_source": "wrapper"}); err != nil {
+			if err := st.UpdateRunStatus(ctx, c.id, "success", map[string]any{"status_source": "wrapper"}); err != nil {
 				t.Errorf("scheduler → wrapper terminal: %v", err)
 			}
 		}

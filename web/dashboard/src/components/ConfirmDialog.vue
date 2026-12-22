@@ -6,7 +6,7 @@
   >
     <v-card>
       <v-card-title class="text-subtitle-1">{{ opts.title }}</v-card-title>
-      <v-card-text v-if="opts.body" class="text-body-2">{{ opts.body }}</v-card-text>
+      <v-card-text v-if="opts.body" class="text-body-2" style="white-space: pre-line">{{ opts.body }}</v-card-text>
       <v-card-actions>
         <v-spacer />
         <v-btn variant="text" size="small" @click="settle(false)">

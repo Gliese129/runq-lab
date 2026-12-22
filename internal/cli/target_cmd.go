@@ -4,14 +4,10 @@ package cli
 //
 // target 是一等实体，它的动词理应住在一个屋檐下：
 //
-//	runq target add/ls/show/edit/check <name>   配置 CRUD（原 runq config add/...）
-//	runq target use <name> [-p]                 选择活动 target（原 config set-target）
-//	runq target connect <name>...               连接仪式（host key 信任 + 远端 CLI + forward）
-//	runq target disconnect <name>...            收掉 forward，remote_cli: false
-//	runq target rm <name>                       从 config.yaml 删除（仍被 project 使用时拒绝）
-//
-// `runq config` 回归纯键值心智（set/get/list）。顶层 `runq connect` 保留为
-// 别名——它是新用户的第一动作，值得一个短入口。
+//	runq target add/show/check <name>   配置（改已有的直接编辑 config.yaml）
+//	runq target connect <name>...        连接仪式（host key 信任 + 远端 CLI + forward）
+//	runq target disconnect <name>...     收掉 forward，remote_cli: false
+//	runq target rm <name>                从 config.yaml 删除（仍被 project 使用时拒绝）
 
 import (
 	"context"
@@ -97,9 +93,9 @@ var targetRmCmd = &cobra.Command{
 	Long: `Remove a target from config.yaml.
 
 Refused while a registered (not archived) project names the target as its
-home or in targets: — point those projects elsewhere first. Tasks already
-running there keep running until they finish; nothing new can be submitted.
-Old jobs stay listed and their logs stay readable. Removing the default
+home or in targets: — point those projects elsewhere first. Runs already
+there keep going until they finish; nothing new can be submitted. Old flow
+runs stay listed and their logs stay readable. Removing the default
 target leaves no default until you set one.`,
 	Args:         cobra.ExactArgs(1),
 	SilenceUsage: true,
@@ -134,10 +130,10 @@ func runTargetRm(cmd *cobra.Command, args []string) error {
 	}
 	fmt.Printf("✓ removed target %q\n", args[0])
 	if out.ActiveTasks > 0 {
-		fmt.Printf("  %d task(s) already there keep running until they finish\n", out.ActiveTasks)
+		fmt.Printf("  %d run(s) already there keep going until they finish\n", out.ActiveTasks)
 	}
 	if out.WasDefault {
-		fmt.Println("  it was the default target — set a new one: runq config set default_target <name>")
+		fmt.Println("  it was the default target — set default_target: in ~/.runq/config.yaml")
 	}
 	return nil
 }
@@ -145,6 +141,6 @@ func runTargetRm(cmd *cobra.Command, args []string) error {
 func init() {
 	targetCmd.AddCommand(configAddCmd, configShowCmd, configCheckCmd)
 	targetCmd.AddCommand(connectCmd, targetDisconnectCmd, targetRmCmd)
-	targetCmd.GroupID = groupManagement
+	targetCmd.GroupID = groupSetup
 	rootCmd.AddCommand(targetCmd)
 }

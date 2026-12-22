@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,7 +11,6 @@ import (
 	"time"
 
 	"github.com/gliese129/runq-lab/internal/backend"
-	"github.com/gliese129/runq-lab/internal/job"
 	"github.com/gliese129/runq-lab/internal/logfile"
 	"github.com/gliese129/runq-lab/internal/project"
 	"github.com/gliese129/runq-lab/internal/store"
@@ -72,6 +70,10 @@ func (e *APIError) Unwrap() error {
 		return backend.ErrNotFound
 	case backend.CodeNotSupported, backend.CodeNotImplemented:
 		return backend.ErrNotSupported
+	case "expired":
+		return backend.ErrDraftGone
+	case "changed":
+		return backend.ErrDraftConflict
 	}
 	return nil
 }
@@ -140,19 +142,17 @@ func (p *Proxy) Health(ctx context.Context) (map[string]any, error) {
 
 // ── Jobs ────────────────────────────────────────────────────────────────
 
-// RefreshJob forces a TTL-bypassing refresh (guarded by the 5min floor
-// server-side). The receipt is dropped here for Backend interface
-// compliance; --fresh flows use RefreshJobReceipt.
-func (p *Proxy) RefreshJob(ctx context.Context, jobID string) error {
-	_, err := p.RefreshJobReceipt(ctx, jobID)
+// RefreshFlowRun forces a TTL-bypassing refresh (guarded server-side by a
+// per-flow-run floor); RefreshFlowRunReceipt keeps the receipt.
+func (p *Proxy) RefreshFlowRun(ctx context.Context, flowRunID string) error {
+	_, err := p.RefreshFlowRunReceipt(ctx, flowRunID)
 	return err
 }
 
-// RefreshJobReceipt is RefreshJob keeping the D22 receipt: the CLI's
-// --fresh prints「x 秒前已刷新」when Refreshed is false.
-func (p *Proxy) RefreshJobReceipt(ctx context.Context, jobID string) (*RefreshReceipt, error) {
+// RefreshFlowRunReceipt is RefreshFlowRun keeping the receipt.
+func (p *Proxy) RefreshFlowRunReceipt(ctx context.Context, flowRunID string) (*RefreshReceipt, error) {
 	var receipt RefreshReceipt
-	if err := p.do(ctx, "POST", "/api/v1/jobs/"+url.PathEscape(jobID)+"/refresh", nil, &receipt); err != nil {
+	if err := p.do(ctx, "POST", "/api/v1/flow-runs/"+url.PathEscape(flowRunID)+"/refresh", nil, &receipt); err != nil {
 		return nil, err
 	}
 	return &receipt, nil
@@ -167,35 +167,42 @@ func (p *Proxy) RefreshTarget(ctx context.Context, name string) (*RefreshReceipt
 	return &receipt, nil
 }
 
-func (p *Proxy) ListJobs(ctx context.Context, projectScope string) ([]backend.JobSummary, error) {
-	q := url.Values{}
+func (p *Proxy) ListFlowRuns(ctx context.Context, projectScope string) ([]backend.FlowRunSummary, error) {
+	return p.listFlowRuns(ctx, projectScope, 0)
+}
+
+// ListAllFlowRuns is ListFlowRuns without its limit (the newest 200).
+func (p *Proxy) ListAllFlowRuns(ctx context.Context, projectScope string) ([]backend.FlowRunSummary, error) {
+	return p.listFlowRuns(ctx, projectScope, 1_000_000)
+}
+
+func (p *Proxy) listFlowRuns(ctx context.Context, projectScope string, limit int) ([]backend.FlowRunSummary, error) {
+	q := url.Values{"steps": {"live"}} // the folded steps say how many runs wait for an upstream
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
 	if projectScope != "" {
 		q.Set("project", projectScope)
 	}
 	if p.TargetFilter != "" {
 		q.Set("target", p.TargetFilter)
 	}
-	path := "/api/v1/jobs"
-	if len(q) > 0 {
-		path += "?" + q.Encode()
-	}
-	return getList[backend.JobSummary](p, ctx, path)
+	return getList[backend.FlowRunSummary](p, ctx, "/api/v1/flow-runs?"+q.Encode())
 }
 
-// ListArchivedJobs — v1 merged archived into GET /jobs?archived=true (D3).
-func (p *Proxy) ListArchivedJobs(ctx context.Context) ([]backend.JobSummary, error) {
+func (p *Proxy) ListArchivedFlowRuns(ctx context.Context) ([]backend.FlowRunSummary, error) {
 	q := url.Values{"archived": {"true"}}
 	if p.TargetFilter != "" {
 		q.Set("target", p.TargetFilter)
 	}
-	return getList[backend.JobSummary](p, ctx, "/api/v1/jobs?"+q.Encode())
+	return getList[backend.FlowRunSummary](p, ctx, "/api/v1/flow-runs?"+q.Encode())
 }
 
 // ListTasks — GET /tasks flat table (spec §5.5, D7): `runq ps <job_id>`.
 func (p *Proxy) ListTasks(ctx context.Context, opts backend.TaskListOptions) ([]backend.TaskView, int, error) {
 	q := url.Values{}
 	if opts.JobID != "" {
-		q.Set("job", opts.JobID)
+		q.Set("flow_run", opts.JobID)
 	}
 	if opts.Status != "" {
 		q.Set("status", opts.Status)
@@ -211,7 +218,7 @@ func (p *Proxy) ListTasks(ctx context.Context, opts backend.TaskListOptions) ([]
 		q.Set("limit", strconv.Itoa(opts.Limit))
 		q.Set("offset", strconv.Itoa(opts.Offset))
 	}
-	path := "/api/v1/tasks"
+	path := "/api/v1/runs"
 	if len(q) > 0 {
 		path += "?" + q.Encode()
 	}
@@ -226,45 +233,27 @@ func (p *Proxy) ListTasks(ctx context.Context, opts backend.TaskListOptions) ([]
 	return env.Items, total, nil
 }
 
-func (p *Proxy) PinVersion(ctx context.Context, jobRef, cell, taskID string) (string, error) {
-	var out struct {
-		Status string `json:"status"`
-	}
-	err := p.do(ctx, "PUT", "/api/v1/jobs/"+url.PathEscape(jobRef)+"/cells/"+url.PathEscape(cell)+"/pin", map[string]string{"task_id": taskID}, &out)
-	return out.Status, err
+func (p *Proxy) ArchiveFlowRun(ctx context.Context, flowRunID string) error {
+	return p.do(ctx, "POST", "/api/v1/flow-runs/"+url.PathEscape(flowRunID)+"/archive", nil, nil)
 }
 
-func (p *Proxy) RenameJob(ctx context.Context, ref, newName string) (string, error) {
-	var out struct {
-		ID string `json:"id"`
-	}
-	err := p.do(ctx, "POST", "/api/v1/jobs/"+url.PathEscape(ref)+"/rename", map[string]string{"new_name": newName}, &out)
-	return out.ID, err
+func (p *Proxy) UnarchiveFlowRun(ctx context.Context, flowRunID string) error {
+	return p.do(ctx, "POST", "/api/v1/flow-runs/"+url.PathEscape(flowRunID)+"/unarchive", nil, nil)
 }
 
-func (p *Proxy) ArchiveJob(ctx context.Context, jobID string) error {
-	return p.do(ctx, "POST", "/api/v1/jobs/"+url.PathEscape(jobID)+"/archive", nil, nil)
-}
-
-func (p *Proxy) UnarchiveJob(ctx context.Context, jobID string) error {
-	return p.do(ctx, "POST", "/api/v1/jobs/"+url.PathEscape(jobID)+"/unarchive", nil, nil)
-}
-
-func (p *Proxy) GetJob(ctx context.Context, jobID string) (*backend.JobDetail, error) {
-	var detail backend.JobDetail
-	if err := p.do(ctx, "GET", "/api/v1/jobs/"+url.PathEscape(jobID), nil, &detail); err != nil {
+func (p *Proxy) GetFlowRun(ctx context.Context, flowRunID string) (*backend.FlowRunDetail, error) {
+	var detail backend.FlowRunDetail
+	if err := p.do(ctx, "GET", "/api/v1/flow-runs/"+url.PathEscape(flowRunID), nil, &detail); err != nil {
 		return nil, err
 	}
-	if detail.Job.ID == "" {
-		return nil, fmt.Errorf("job %q: %w", jobID, backend.ErrNotFound)
+	if detail.FlowRun.ID == "" {
+		return nil, fmt.Errorf("flow run %q: %w", flowRunID, backend.ErrNotFound)
 	}
 	return &detail, nil
 }
 
-// CompareMetrics — GET /jobs/{id}/metrics?key= (D13 dual-mode, rows shape).
-// Server-side on purpose: the daemon routes to the owning target and reads
-// metrics through that target's FS.
-func (p *Proxy) CompareMetrics(ctx context.Context, jobID, key string, desc bool) ([]backend.CompareRow, error) {
+// CompareMetrics — GET /experiments/{id}/metrics?key= (rows shape).
+func (p *Proxy) CompareMetrics(ctx context.Context, experimentID, key string, desc bool) ([]backend.CompareRow, error) {
 	q := url.Values{"key": {key}}
 	if desc {
 		q.Set("order", "desc")
@@ -272,18 +261,18 @@ func (p *Proxy) CompareMetrics(ctx context.Context, jobID, key string, desc bool
 	var resp struct {
 		Rows []backend.CompareRow `json:"rows"`
 	}
-	if err := p.do(ctx, "GET", "/api/v1/jobs/"+url.PathEscape(jobID)+"/metrics?"+q.Encode(), nil, &resp); err != nil {
+	if err := p.do(ctx, "GET", "/api/v1/experiments/"+url.PathEscape(experimentID)+"/metrics?"+q.Encode(), nil, &resp); err != nil {
 		return nil, err
 	}
 	return resp.Rows, nil
 }
 
-// MetricKeys — GET /jobs/{id}/metrics without ?key= (discovery mode).
-func (p *Proxy) MetricKeys(ctx context.Context, jobID string) ([]string, error) {
+// MetricKeys — GET /experiments/{id}/metrics without ?key=.
+func (p *Proxy) MetricKeys(ctx context.Context, experimentID string) ([]string, error) {
 	var resp struct {
 		Keys []string `json:"keys"`
 	}
-	if err := p.do(ctx, "GET", "/api/v1/jobs/"+url.PathEscape(jobID)+"/metrics", nil, &resp); err != nil {
+	if err := p.do(ctx, "GET", "/api/v1/experiments/"+url.PathEscape(experimentID)+"/metrics", nil, &resp); err != nil {
 		return nil, err
 	}
 	return resp.Keys, nil
@@ -376,7 +365,7 @@ func (p *Proxy) MachineGPUStatus(ctx context.Context) ([]backend.GPUSlot, error)
 
 func (p *Proxy) GetTask(ctx context.Context, taskID string) (*backend.TaskView, error) {
 	var view backend.TaskView
-	if err := p.do(ctx, "GET", "/api/v1/tasks/"+url.PathEscape(taskID), nil, &view); err != nil {
+	if err := p.do(ctx, "GET", "/api/v1/runs/"+url.PathEscape(taskID), nil, &view); err != nil {
 		return nil, err
 	}
 	return &view, nil
@@ -385,7 +374,7 @@ func (p *Proxy) GetTask(ctx context.Context, taskID string) (*backend.TaskView, 
 // TaskMetrics is server-side: the daemon reads ingested metrics via the
 // owning lane (SQL). afterTS > 0 → ?after= incremental pull (spec §8.1.4).
 func (p *Proxy) TaskMetrics(ctx context.Context, taskID string, afterTS int64) ([]backend.MetricPoint, error) {
-	path := "/api/v1/tasks/" + url.PathEscape(taskID) + "/metrics"
+	path := "/api/v1/runs/" + url.PathEscape(taskID) + "/metrics"
 	if afterTS > 0 {
 		path += "?after=" + strconv.FormatInt(afterTS, 10)
 	}
@@ -415,7 +404,7 @@ func (p *Proxy) TaskMetricBuckets(ctx context.Context, taskID, key string, fromT
 		Buckets []workspace.PyramidBucket `json:"buckets"`
 		Source  string                    `json:"source"`
 	}
-	if err := p.do(ctx, "GET", "/api/v1/tasks/"+url.PathEscape(taskID)+"/metrics?"+q.Encode(), nil, &resp); err != nil {
+	if err := p.do(ctx, "GET", "/api/v1/runs/"+url.PathEscape(taskID)+"/metrics?"+q.Encode(), nil, &resp); err != nil {
 		return nil, "", err
 	}
 	return resp.Buckets, resp.Source, nil
@@ -430,7 +419,7 @@ func (p *Proxy) TaskLogRead(ctx context.Context, taskID string, offset int64, ma
 		"lines":  {strconv.Itoa(maxLines)},
 	}
 	var page backend.LogPage
-	if err := p.do(ctx, "GET", "/api/v1/tasks/"+url.PathEscape(taskID)+"/log?"+q.Encode(), nil, &page); err != nil {
+	if err := p.do(ctx, "GET", "/api/v1/runs/"+url.PathEscape(taskID)+"/log?"+q.Encode(), nil, &page); err != nil {
 		return nil, err
 	}
 	return &page, nil
@@ -440,7 +429,7 @@ func (p *Proxy) TaskLogRead(ctx context.Context, taskID string, offset int64, ma
 func (p *Proxy) TaskLogTail(ctx context.Context, taskID string, maxLines int) (*backend.LogPage, error) {
 	q := url.Values{"lines": {strconv.Itoa(maxLines)}}
 	var page backend.LogPage
-	if err := p.do(ctx, "GET", "/api/v1/tasks/"+url.PathEscape(taskID)+"/log?"+q.Encode(), nil, &page); err != nil {
+	if err := p.do(ctx, "GET", "/api/v1/runs/"+url.PathEscape(taskID)+"/log?"+q.Encode(), nil, &page); err != nil {
 		return nil, err
 	}
 	return &page, nil
@@ -459,7 +448,7 @@ func (p *Proxy) TaskLogPage(ctx context.Context, taskID string, req logfile.Page
 		q.Set("count_lines", "1")
 	}
 	var page backend.LogPage
-	if err := p.do(ctx, "GET", "/api/v1/tasks/"+url.PathEscape(taskID)+"/log?"+q.Encode(), nil, &page); err != nil {
+	if err := p.do(ctx, "GET", "/api/v1/runs/"+url.PathEscape(taskID)+"/log?"+q.Encode(), nil, &page); err != nil {
 		return nil, err
 	}
 	return &page, nil
@@ -480,14 +469,14 @@ func (p *Proxy) TaskLogGrep(ctx context.Context, taskID, pattern string, tail in
 	var resp struct {
 		Matches []backend.LogMatch `json:"matches"`
 	}
-	if err := p.do(ctx, "GET", "/api/v1/tasks/"+url.PathEscape(taskID)+"/log/grep?"+q.Encode(), nil, &resp); err != nil {
+	if err := p.do(ctx, "GET", "/api/v1/runs/"+url.PathEscape(taskID)+"/log/grep?"+q.Encode(), nil, &resp); err != nil {
 		return nil, err
 	}
 	return resp.Matches, nil
 }
 
-// JobLogSearch — GET /jobs/{id}/log/search?q= (capability: log_search).
-func (p *Proxy) JobLogSearch(ctx context.Context, jobID, query string) ([]backend.LogMatch, error) {
+// FlowRunLogSearch — GET /flow-runs/{id}/log/search?q=.
+func (p *Proxy) FlowRunLogSearch(ctx context.Context, flowRunID, query string) ([]backend.LogMatch, error) {
 	q := url.Values{"q": {query}}
 	var resp struct {
 		Matches []struct {
@@ -496,7 +485,7 @@ func (p *Proxy) JobLogSearch(ctx context.Context, jobID, query string) ([]backen
 			Text   string `json:"text"`
 		} `json:"matches"`
 	}
-	if err := p.do(ctx, "GET", "/api/v1/jobs/"+url.PathEscape(jobID)+"/log/search?"+q.Encode(), nil, &resp); err != nil {
+	if err := p.do(ctx, "GET", "/api/v1/flow-runs/"+url.PathEscape(flowRunID)+"/log/search?"+q.Encode(), nil, &resp); err != nil {
 		return nil, err
 	}
 	out := make([]backend.LogMatch, 0, len(resp.Matches))
@@ -506,21 +495,17 @@ func (p *Proxy) JobLogSearch(ctx context.Context, jobID, query string) ([]backen
 	return out, nil
 }
 
-// JobActivity — GET /jobs/{id}/activity (RQ2-1 §1): the daemon
-// decimates on the owning side; the proxy just relays the JSON.
-func (p *Proxy) JobActivity(ctx context.Context, jobID string) (*backend.JobActivity, error) {
+func (p *Proxy) FlowRunActivity(ctx context.Context, flowRunID string) (*backend.JobActivity, error) {
 	var out backend.JobActivity
-	if err := p.do(ctx, "GET", "/api/v1/jobs/"+url.PathEscape(jobID)+"/activity", nil, &out); err != nil {
+	if err := p.do(ctx, "GET", "/api/v1/flow-runs/"+url.PathEscape(flowRunID)+"/activity", nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-// JobResults — GET /jobs/{id}/results (RQ2-1 §A): the daemon assembles
-// the columnar wire from its store; the proxy just relays the JSON.
-func (p *Proxy) JobResults(ctx context.Context, jobID string) (*backend.JobResults, error) {
+func (p *Proxy) ExperimentResults(ctx context.Context, experimentID string) (*backend.JobResults, error) {
 	var out backend.JobResults
-	if err := p.do(ctx, "GET", "/api/v1/jobs/"+url.PathEscape(jobID)+"/results", nil, &out); err != nil {
+	if err := p.do(ctx, "GET", "/api/v1/experiments/"+url.PathEscape(experimentID)+"/results", nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -529,18 +514,22 @@ func (p *Proxy) JobResults(ctx context.Context, jobID string) (*backend.JobResul
 // ── Actions ─────────────────────────────────────────────────────────────
 
 func (p *Proxy) KillTask(ctx context.Context, taskID string) error {
-	return p.do(ctx, "POST", "/api/v1/tasks/"+url.PathEscape(taskID)+"/kill", nil, nil)
+	return p.do(ctx, "POST", "/api/v1/runs/"+url.PathEscape(taskID)+"/kill", nil, nil)
 }
 
-func (p *Proxy) KillJob(ctx context.Context, jobID string) error {
-	return p.do(ctx, "POST", "/api/v1/jobs/"+url.PathEscape(jobID)+"/kill", nil, nil)
+func (p *Proxy) KillFlowRun(ctx context.Context, flowRunID string) error {
+	return p.do(ctx, "POST", "/api/v1/flow-runs/"+url.PathEscape(flowRunID)+"/kill", nil, nil)
 }
 
-// KillJobOnTarget kills only the experiment's versions on target; the
-// service refuses (409) when it has none there. TargetFilter is a query
-// scope and never narrows a kill by itself — callers pass the target.
-func (p *Proxy) KillJobOnTarget(ctx context.Context, jobID, target string) error {
-	path := "/api/v1/jobs/" + url.PathEscape(jobID) + "/kill"
+// KillFlowRunAndShared also stops the runs other flow runs need.
+func (p *Proxy) KillFlowRunAndShared(ctx context.Context, flowRunID string) error {
+	return p.do(ctx, "POST", "/api/v1/flow-runs/"+url.PathEscape(flowRunID)+"/kill?shared=stop", nil, nil)
+}
+
+// KillJobOnTarget kills only a flow run's runs on target; the service
+// refuses (409) when it has none there.
+func (p *Proxy) KillJobOnTarget(ctx context.Context, flowRunID, target string) error {
+	path := "/api/v1/flow-runs/" + url.PathEscape(flowRunID) + "/kill"
 	if target != "" {
 		path += "?" + url.Values{"target": {target}}.Encode()
 	}
@@ -548,18 +537,6 @@ func (p *Proxy) KillJobOnTarget(ctx context.Context, jobID, target string) error
 }
 
 // ── Submit: only through a draft (POST /drafts, /drafts/{id}/submit) ──
-
-// errDraftOnly: the service takes jobs from drafts only; the CLI never
-// calls these (they keep Proxy a backend.Backend).
-var errDraftOnly = errors.New("submit through a draft: runq draft job.yaml, then runq submit dr…")
-
-func (p *Proxy) SubmitJob(context.Context, job.JobConfig, backend.SubmitOptions) (string, int, error) {
-	return "", 0, errDraftOnly
-}
-
-func (p *Proxy) PreviewSubmit(context.Context, job.JobConfig) (backend.PreviewResult, error) {
-	return backend.PreviewResult{}, errDraftOnly
-}
 
 // ── Projects ────────────────────────────────────────────────────────────
 
@@ -707,12 +684,9 @@ func (p *Proxy) SortSections(ctx context.Context, ref string) (int, error) {
 	return out.Moved, err
 }
 
-func (p *Proxy) MoveJob(ctx context.Context, jobRef, section string) (string, error) {
-	var out struct {
-		ID string `json:"id"`
-	}
-	err := p.do(ctx, "POST", "/api/v1/jobs/"+url.PathEscape(jobRef)+"/section", map[string]string{"section": section}, &out)
-	return out.ID, err
+func (p *Proxy) MoveFlow(ctx context.Context, projectRef, fromSection, flowName, toSection string) error {
+	return p.do(ctx, "POST", "/api/v1/projects/"+url.PathEscape(projectRef)+"/flows/move",
+		map[string]string{"from": fromSection, "flow": flowName, "to": toSection}, nil)
 }
 
 func (p *Proxy) MoveView(ctx context.Context, projectRef, view, section string) (string, error) {
@@ -723,12 +697,12 @@ func (p *Proxy) MoveView(ctx context.Context, projectRef, view, section string) 
 	return out.Project, err
 }
 
-func (p *Proxy) SetJobTags(ctx context.Context, ref string, list []string) (string, []string, error) {
+func (p *Proxy) SetExperimentTags(ctx context.Context, ref string, list []string) (string, []string, error) {
 	var out struct {
 		ID   string   `json:"id"`
 		Tags []string `json:"tags"`
 	}
-	err := p.do(ctx, "PUT", "/api/v1/jobs/"+url.PathEscape(ref)+"/tags", map[string]any{"tags": nonNilTags(list)}, &out)
+	err := p.do(ctx, "PUT", "/api/v1/experiments/"+url.PathEscape(ref)+"/tags", map[string]any{"tags": nonNilTags(list)}, &out)
 	return out.ID, out.Tags, err
 }
 
@@ -757,12 +731,6 @@ func nonNilTags(list []string) []string {
 	return list
 }
 
-func (p *Proxy) ExportJob(ctx context.Context, ref string) ([]byte, error) {
-	var out []byte
-	err := p.do(ctx, "GET", "/api/v1/jobs/"+url.PathEscape(ref)+"/export", nil, &out)
-	return out, err
-}
-
 // ── Drafts (rc6) ──
 
 func (p *Proxy) CreateDraft(ctx context.Context, req backend.DraftRequest) (*backend.DraftResult, error) {
@@ -771,33 +739,15 @@ func (p *Proxy) CreateDraft(ctx context.Context, req backend.DraftRequest) (*bac
 	return &out, err
 }
 
-func (p *Proxy) ListDrafts(ctx context.Context, project string) ([]backend.DraftView, error) {
-	var out struct {
-		Drafts []backend.DraftView `json:"drafts"`
-	}
-	path := "/api/v1/drafts"
-	if project != "" {
-		path += "?project=" + url.QueryEscape(project)
-	}
-	err := p.do(ctx, "GET", path, nil, &out)
-	return out.Drafts, err
-}
-
 func (p *Proxy) GetDraft(ctx context.Context, ref string) (*backend.DraftResult, error) {
 	var out backend.DraftResult
 	err := p.do(ctx, "GET", "/api/v1/drafts/"+url.PathEscape(ref), nil, &out)
 	return &out, err
 }
 
-func (p *Proxy) DraftYAML(ctx context.Context, ref string) ([]byte, error) {
-	var out []byte
-	err := p.do(ctx, "GET", "/api/v1/drafts/"+url.PathEscape(ref)+"?format=yaml", nil, &out)
-	return out, err
-}
-
-func (p *Proxy) EditDraft(ctx context.Context, ref, yamlText string) (*backend.DraftResult, error) {
+func (p *Proxy) EditDraft(ctx context.Context, id string, edit backend.DraftEdit) (*backend.DraftResult, error) {
 	var out backend.DraftResult
-	err := p.do(ctx, "PUT", "/api/v1/drafts/"+url.PathEscape(ref), map[string]string{"yaml": yamlText}, &out)
+	err := p.do(ctx, "PUT", "/api/v1/drafts/"+url.PathEscape(id), edit, &out)
 	return &out, err
 }
 
@@ -811,16 +761,41 @@ func (p *Proxy) DiscardDraft(ctx context.Context, ref string) error {
 	return p.do(ctx, "DELETE", "/api/v1/drafts/"+url.PathEscape(ref), nil, nil)
 }
 
-func (p *Proxy) ExpireDraft(ctx context.Context, ref, keep string) (*backend.DraftView, error) {
-	var out backend.DraftView
-	err := p.do(ctx, "PUT", "/api/v1/drafts/"+url.PathEscape(ref)+"/expiry", map[string]string{"keep": keep}, &out)
+// RerunDraft — POST /flow-runs/{id}/rerun: a draft running the flow run's
+// flow file again.
+func (p *Proxy) RerunDraft(ctx context.Context, req backend.RerunRequest) (*backend.DraftResult, error) {
+	var out backend.DraftResult
+	err := p.do(ctx, "POST", "/api/v1/flow-runs/"+url.PathEscape(req.FlowRun)+"/rerun", req, &out)
 	return &out, err
 }
 
+func (p *Proxy) ListExperiments(ctx context.Context, projectRef string) ([]backend.ExperimentView, error) {
+	return getList[backend.ExperimentView](p, ctx, "/api/v1/experiments?"+url.Values{"project": {projectRef}}.Encode())
+}
+
+func (p *Proxy) GetExperiment(ctx context.Context, ref string) (*backend.ExperimentView, error) {
+	var out backend.ExperimentView
+	if err := p.do(ctx, "GET", "/api/v1/experiments/"+url.PathEscape(ref), nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (p *Proxy) SelectFlowRun(ctx context.Context, ref, flowRunID string) error {
+	return p.do(ctx, "PUT", "/api/v1/experiments/"+url.PathEscape(ref)+"/selected", map[string]string{"flow_run": flowRunID}, nil)
+}
+
+func (p *Proxy) RunInputs(ctx context.Context, runRef string) ([]backend.InputView, error) {
+	var out struct {
+		Inputs []backend.InputView `json:"inputs"`
+	}
+	err := p.do(ctx, "GET", "/api/v1/runs/"+url.PathEscape(runRef)+"/inputs", nil, &out)
+	return out.Inputs, err
+}
+
 var (
-	_ backend.Drafter       = (*Proxy)(nil)
-	_ backend.JobExporter   = (*Proxy)(nil)
-	_ backend.Sectioner     = (*Proxy)(nil)
-	_ backend.JobRenamer    = (*Proxy)(nil)
-	_ backend.VersionPinner = (*Proxy)(nil)
+	_ backend.Backend      = (*Proxy)(nil)
+	_ backend.Drafter      = (*Proxy)(nil)
+	_ backend.Sectioner    = (*Proxy)(nil)
+	_ backend.Experimenter = (*Proxy)(nil)
 )

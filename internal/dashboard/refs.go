@@ -1,7 +1,7 @@
 package dashboard
 
-// One id resolver for /jobs/{id}… and /tasks/{id}…: a full id, a unique
-// prefix, or (tasks) <experiment>/<cell>[@vN]. Handler() rewrites the path
+// One id resolver for /flow-runs/{id}… and /runs/{id}…: a full id, a
+// unique prefix, or (runs) <ex-…>/#<n>[@vN]. Handler() rewrites the path
 // to the full id before routing, and the remote-CLI guard admits on the
 // same resolution — so the object the guard checked is the object the
 // handler acts on, whatever short form the client typed.
@@ -48,9 +48,9 @@ func pathRef(segs []string) (kind, ref string, ok bool) {
 		return "", "", false
 	}
 	switch segs[0] {
-	case "jobs":
+	case "flow-runs":
 		return "job", segs[1], true
-	case "tasks":
+	case "runs":
 		return "task", segs[1], true
 	}
 	return "", "", false

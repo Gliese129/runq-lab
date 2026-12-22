@@ -18,23 +18,27 @@ import (
 	"golang.org/x/term"
 )
 
-// ── runq logs（spec §7.2: GET /tasks/{id}/log, follow → SSE stream）──
+// ── runq logs（spec §7.2: GET /runs/{id}/log, follow → SSE stream）──
 //
 // v1 起日志一律走 daemon（远端任务经归属 target 的 FS 读取）；CLI 不再
 // 直接摸本地文件 —— fsnotify tail 已退役，remote 任务因此免费获得 logs -f。
 
 var logsCmd = &cobra.Command{
-	Use:   "logs <task_id>",
-	Short: "Show task output (tail; at a terminal, then follow)",
-	Long: `Print the tail of a task's log. At a terminal it then follows the log
+	Use:   "logs <tk-… | fr-… | name>",
+	Short: "A run's output; with fr-… the run that is going or failed",
+	Long: `Print the tail of a run's log. With a flow run (or a flow's name: its latest
+one), the log is that of the only run still going or failed; when there are
+several, they are listed to pick from. At a terminal it then follows the log
 until Ctrl-C; with stdout piped or captured (scripts, agents) it prints the
 tail and exits. --timeout <dur> follows for at most that long, terminal or not.`,
-	Example: `  runq logs a3f9              # last 200 lines, then follow at a terminal
-  runq logs a3f9 --no-follow  # print tail and exit
-  runq logs a3f9 --timeout 2m # follow for up to 2 minutes
-  runq logs a3f9 -n 500       # tail size
-  runq logs a3f9 --grep 'loss|throughput'          # last 200 matching lines
-  runq logs a3f9 --grep '^(DONE|LOAD)' -n 5        # last 5 matches (extended regex)`,
+	Example: `  runq logs fr-1a2b              # its running or failed run
+  runq logs tk-a3f9              # last 200 lines, then follow at a terminal
+  runq logs tk-a3f9 --no-follow  # print tail and exit
+  runq logs tk-a3f9 --timeout 2m # follow for up to 2 minutes
+  runq logs tk-a3f9 -n 500       # tail size
+  runq logs tk-a3f9 --grep 'loss|throughput'          # last 200 matching lines
+  runq logs tk-a3f9 --grep '^(DONE|LOAD)' -n 5        # last 5 matches (extended regex)
+  runq logs 'ex-7c8d/#3'                              # the run a table shows for cell #3`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		id := args[0]
@@ -54,10 +58,29 @@ tail and exits. --timeout <dur> follows for at most that long, terminal or not.`
 			}()
 		}
 
-		if err := consumerRetired(id); err != nil {
-			return err
+		switch kindOf(id) {
+		case refTable:
+			return fmt.Errorf("%s is a table; name one of its cells: runq logs '%s/#1'", id, id)
+		case refProject, refDraft:
+			return wrongRef("logs", "a run (tk-…) or a flow run (fr-…)", id)
 		}
 		return withBackend(cmd, func(be backend.Backend) error {
+			if kindOf(id) == refName {
+				fr, err := oneFlowRun(cmd.Context(), be, "logs", id)
+				if err != nil {
+					return err
+				}
+				id = fr
+			}
+			if kindOf(id) == refFlowRun {
+				d, err := be.GetFlowRun(cmd.Context(), id)
+				if err != nil {
+					return err
+				}
+				if id, err = logRun(d); err != nil {
+					return err
+				}
+			}
 			view, err := be.GetTask(cmd.Context(), id)
 			if err != nil {
 				return err
@@ -100,7 +123,7 @@ func logsFollow(noFollow bool, timeout time.Duration, tty bool) bool {
 	return !noFollow && (tty || timeout > 0)
 }
 
-// printLogGrep prints the last n lines of one task log that match an
+// printLogGrep prints the last n lines of one run log that match an
 // extended regex. The grep runs on the target that owns the log, so only
 // the matches travel — no follow (a filtered stream is a different tool).
 func printLogGrep(cmd *cobra.Command, be backend.Backend, taskID, pattern string, n int) error {
@@ -124,7 +147,7 @@ func printLogGrep(cmd *cobra.Command, be backend.Backend, taskID, pattern string
 	return nil
 }
 
-// followLogSSE consumes GET /tasks/{id}/log/stream (spec §6.3):
+// followLogSSE consumes GET /runs/{id}/log/stream (spec §6.3):
 // text/event-stream, events named "lines", data = LogPage JSON. The
 // next_offset of each page is the reconnect anchor — on stream end
 // (daemon restart, transient error) we resume from where we stopped.
@@ -132,7 +155,7 @@ func followLogSSE(cmd *cobra.Command, taskID string, offset int64) error {
 	// Timeout 0: a follow stream is open-ended; lifetime is ctx-controlled.
 	client := api.NewClientWithTimeout(getSocketPath(), 0)
 	for {
-		path := "/api/v1/tasks/" + taskID + "/log/stream?offset=" + strconv.FormatInt(offset, 10)
+		path := "/api/v1/runs/" + taskID + "/log/stream?offset=" + strconv.FormatInt(offset, 10)
 		resp, err := client.Do(cmd.Context(), "GET", path, nil)
 		if err != nil {
 			if cmd.Context().Err() != nil {
@@ -175,6 +198,6 @@ func init() {
 	logsCmd.Flags().IntP("lines", "n", logfile.DefaultPageLines, "Tail size (lines); with --grep, how many of the last matches")
 	logsCmd.Flags().String("grep", "", "Only lines matching this extended regex (grepped on the target; implies --no-follow)")
 
-	logsCmd.GroupID = groupCore
+	logsCmd.GroupID = groupDaily
 	rootCmd.AddCommand(logsCmd)
 }

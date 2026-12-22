@@ -17,7 +17,7 @@ type generationTestLane struct {
 	refreshCalls    int
 	reconcileCalls  int
 	listCalls       int
-	listedJobs      []JobSummary
+	listedJobs      []FlowRunSummary
 	forceCalls      int
 	forceReceipt    *RefreshReceipt
 	forceErr        error
@@ -29,7 +29,7 @@ func newGenerationTestLane() *generationTestLane {
 	return &generationTestLane{UnavailableBackend: NewUnavailableBackend(nil)}
 }
 
-func (l *generationTestLane) RefreshJob(_ context.Context, jobID string) error {
+func (l *generationTestLane) RefreshFlowRun(_ context.Context, jobID string) error {
 	l.refreshCalls++
 	if l.refreshErrByJob != nil {
 		return l.refreshErrByJob[jobID]
@@ -42,7 +42,7 @@ func (l *generationTestLane) ReconcileAll(context.Context) error {
 	return nil
 }
 
-func (l *generationTestLane) ListJobs(context.Context, string) ([]JobSummary, error) {
+func (l *generationTestLane) ListJobs(context.Context, string) ([]FlowRunSummary, error) {
 	l.listCalls++
 	return l.listedJobs, nil
 }
@@ -63,15 +63,15 @@ func seedGenerationJob(t *testing.T, st *store.Store, jobID string, generations 
 		`INSERT OR IGNORE INTO projects (name, config_json) VALUES ('p', '{}')`); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.InsertJob(ctx, &store.JobRow{
-		ID: jobID, ProjectName: "p", Status: "running", TotalTasks: len(generations),
+	if err := st.ImportFlowRun(ctx, store.FlowRun{
+		ID: jobID, ProjectName: "p", Status: "running", TotalRuns: len(generations),
 		CreatedAt: time.Now(), Target: "hpc",
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 	for i, generation := range generations {
-		if err := st.InsertTask(ctx, &store.TaskRow{
-			ID: jobID + "-t" + string(rune('a'+i)), JobID: jobID, ProjectName: "p",
+		if err := st.InsertRun(ctx, &store.Run{
+			ID: jobID + "-t" + string(rune('a'+i)), FlowRunID: jobID, ProjectName: "p",
 			Command: "true", ParamsJSON: "{}", Status: "running",
 			Target: "hpc", TargetGeneration: generation, ExternalID: "external",
 			EnqueuedAt: time.Now(),
@@ -105,7 +105,7 @@ func TestRefreshJobDoesNotLetEmptyActiveScopeHideRetiringFailure(t *testing.T) {
 	m := newGenerationMulti(t, st, active)
 	m.SetRetiringLane("hpc", "old", old)
 
-	err = m.RefreshJob(context.Background(), "job-retired-only")
+	err = m.RefreshFlowRun(context.Background(), "job-retired-only")
 	if !errors.Is(err, retiringErr) {
 		t.Fatalf("RefreshJob error = %v, want retiring failure", err)
 	}
@@ -133,10 +133,9 @@ func TestJobScopedStoreReadsDoNotRefreshGenerations(t *testing.T) {
 		read    func() error
 		wantErr bool
 	}{
-		{name: "GetJob", read: func() error { _, err := m.GetJob(ctx, "job-read"); return err }},
+		{name: "GetJob", read: func() error { _, err := m.GetFlowRun(ctx, "job-read"); return err }},
 		{name: "CompareMetrics", read: func() error { _, err := m.CompareMetrics(ctx, "job-read", "loss", false); return err }},
-		{name: "JobResults", read: func() error { _, err := m.JobResults(ctx, "job-read"); return err }},
-		{name: "ArchiveJob", read: func() error { return m.ArchiveJob(ctx, "job-read") }, wantErr: true},
+		{name: "ArchiveJob", read: func() error { return m.ArchiveFlowRun(ctx, "job-read") }, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -169,7 +168,7 @@ func TestJobListReadsSnapshotWithoutRefreshingGenerations(t *testing.T) {
 	m := newGenerationMulti(t, st, active)
 	m.SetRetiringLane("hpc", "old", old)
 
-	jobs, err := m.ListJobsForTarget(context.Background(), "hpc", "")
+	jobs, err := m.ListFlowRunsForTarget(context.Background(), "hpc", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +196,7 @@ func TestJobListAggregatesEveryObservationBeforePublishingFreshness(t *testing.T
 	active := newGenerationTestLane()
 	active.refreshErrByJob = map[string]error{"job-refresh-fails": failure}
 	m := newGenerationMulti(t, st, active)
-	jobs, err := m.ListJobs(context.Background(), "")
+	jobs, err := m.ListFlowRuns(context.Background(), "")
 	if err != nil || len(jobs) != 2 {
 		t.Fatalf("jobs = %+v, err %v", jobs, err)
 	}
@@ -215,13 +214,13 @@ func TestListJobsKeepsRemovedTargetHistoryWithoutLiveLane(t *testing.T) {
 
 	ctx := context.Background()
 	if _, err := st.DB().ExecContext(ctx,
-		`INSERT INTO projects (name, config_json) VALUES ('p', '{}')`); err != nil {
+		`INSERT INTO projects (name, id, config_json) VALUES ('p', 'pj-p', '{}')`); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.InsertJob(ctx, &store.JobRow{
+	if err := st.ImportFlowRun(ctx, store.FlowRun{
 		ID: "job-visible", ProjectName: "p", Status: "done", Target: "hpc",
 		CreatedAt: time.Now(),
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -233,7 +232,7 @@ func TestListJobsKeepsRemovedTargetHistoryWithoutLiveLane(t *testing.T) {
 	m.RemoveRetiringLane("hpc", "generation-a")
 	m.RemoveRetiringLane("hpc", "generation-b")
 
-	jobs, err := m.ListJobs(context.Background(), "")
+	jobs, err := m.ListFlowRuns(context.Background(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,17 +242,14 @@ func TestListJobsKeepsRemovedTargetHistoryWithoutLiveLane(t *testing.T) {
 	if first.listCalls != 0 || second.listCalls != 0 {
 		t.Fatalf("list calls first/second = %d/%d, want no live-lane dependency", first.listCalls, second.listCalls)
 	}
-	detail, err := m.GetJob(ctx, "job-visible")
-	if err != nil || detail == nil || detail.Job.ID != "job-visible" {
+	detail, err := m.GetFlowRun(ctx, "job-visible")
+	if err != nil || detail == nil || detail.FlowRun.ID != "job-visible" {
 		t.Fatalf("removed-target detail = %+v, err %v", detail, err)
 	}
-	if _, err := m.JobResults(ctx, "job-visible"); err != nil {
-		t.Fatalf("removed-target results: %v", err)
-	}
-	if err := m.ArchiveJob(ctx, "job-visible"); err != nil {
+	if err := m.ArchiveFlowRun(ctx, "job-visible"); err != nil {
 		t.Fatalf("archive removed-target history: %v", err)
 	}
-	if err := m.UnarchiveJob(ctx, "job-visible"); err != nil {
+	if err := m.UnarchiveFlowRun(ctx, "job-visible"); err != nil {
 		t.Fatalf("unarchive removed-target history: %v", err)
 	}
 }

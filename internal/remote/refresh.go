@@ -28,6 +28,17 @@ type statusFile struct {
 	ExitCode            *int   `json:"exit_code"`
 	StartedAt           int64  `json:"started_at"`
 	FinishedAt          int64  `json:"finished_at"`
+	// FailureDetail is why run.sh stopped on its own before the command
+	// (an upstream that did not succeed, a stopped pack); "" otherwise.
+	FailureDetail string `json:"failure_detail,omitempty"`
+}
+
+// wrapperFailureDetail carries run.sh's own failure reason onto a run it
+// settled as failed or killed.
+func wrapperFailureDetail(fields map[string]any, d Decision, sf statusFile) {
+	if sf.FailureDetail != "" && (d.Status == "failed" || d.Status == "killed") && d.Source == SourceWrapper {
+		fields["failure_detail"] = sf.FailureDetail
+	}
 }
 
 // readStatusObserved distinguishes an absent status file (a normal
@@ -93,19 +104,19 @@ func (b *Backend) SchedulerProbe(ctx context.Context, floor time.Duration) error
 	ttl := floor
 	b.passMu.Lock()
 	defer b.passMu.Unlock()
-	jobs, err := b.Store.ListJobs(ctx, "", b.Cfg.Name)
+	jobs, err := b.Store.ListFlowRuns(ctx, store.FlowRunListOptions{Target: b.Cfg.Name, Archived: "all"})
 	if err != nil {
 		return err
 	}
 	var ownedJobs map[string]bool
 	if b.Scope != nil {
 		ownedJobs = make(map[string]bool)
-		ownedTasks, lerr := b.Store.ListTasks(ctx, store.TaskFilter{Target: b.Cfg.Name, Scope: b.Scope})
+		ownedTasks, lerr := b.Store.ListRuns(ctx, store.RunFilter{Target: b.Cfg.Name, Scope: b.Scope})
 		if lerr != nil {
 			return lerr
 		}
 		for _, tk := range ownedTasks {
-			ownedJobs[tk.JobID] = true
+			ownedJobs[tk.FlowRunID] = true
 		}
 	}
 
@@ -119,12 +130,12 @@ func (b *Backend) SchedulerProbe(ctx context.Context, floor time.Duration) error
 	// A finished job whose outcome is partly a guess (an inferred failure
 	// within store.SettleGrace) stays in the pass: a late status.json or a
 	// scheduler that lists the job again can still correct it.
-	unsettled, uerr := b.Store.UnsettledJobIDs(ctx)
+	unsettled, uerr := b.Store.UnsettledFlowRunIDs(ctx)
 	if uerr != nil {
 		return uerr
 	}
 	for _, j := range jobs {
-		if store.IsTerminalJobStatus(j.Status) && !unsettled[j.ID] {
+		if store.IsTerminalFlowRunStatus(j.Status) && !unsettled[j.ID] {
 			continue
 		}
 		if b.Scope != nil && !ownedJobs[j.ID] {
@@ -180,7 +191,7 @@ func (b *Backend) SchedulerProbe(ctx context.Context, floor time.Duration) error
 // decides whether that suspicion is worth a SchedulerProbe. Cost model:
 // N running tasks = ≤3N stats over the existing connection.
 func (b *Backend) HeartbeatProbe(ctx context.Context, silenceAfter time.Duration) (silent []string, err error) {
-	rows, err := b.Store.ListTasks(ctx, store.TaskFilter{Status: "running", Target: b.Cfg.Name, Scope: b.Scope})
+	rows, err := b.Store.ListRuns(ctx, store.RunFilter{Status: "running", Target: b.Cfg.Name, Scope: b.Scope})
 	if err != nil {
 		return nil, err
 	}
@@ -218,14 +229,14 @@ func (b *Backend) HeartbeatProbe(ctx context.Context, silenceAfter time.Duration
 }
 
 // awaitingLaunch gates filesystem observations until dispatch has a durable handoff.
-func awaitingLaunch(tk store.TaskRow) bool {
+func awaitingLaunch(tk store.Run) bool {
 	return tk.Status == "submitting" && tk.ExternalID == ""
 }
 
 // Reload immediately before ingestion so stale observations cannot settle a
 // changed execution identity or status.
-func (b *Backend) reconcileObservationCurrent(ctx context.Context, loaded store.TaskRow) (bool, error) {
-	current, err := b.Store.GetTask(ctx, loaded.ID)
+func (b *Backend) reconcileObservationCurrent(ctx context.Context, loaded store.Run) (bool, error) {
+	current, err := b.Store.GetRun(ctx, loaded.ID)
 	if err != nil {
 		return false, err
 	}
@@ -242,7 +253,7 @@ func (b *Backend) reconcileObservationCurrent(ctx context.Context, loaded store.
 // process-local critical section shared by active and retiring lanes. Status
 // decisions still use durable CAS after this lock is released; this lock only
 // closes the non-transactional file-read/reset window.
-func (b *Backend) ingestLoadedTask(ctx context.Context, loaded store.TaskRow, final bool) (current bool, verifyErr, ingestErr error) {
+func (b *Backend) ingestLoadedTask(ctx context.Context, loaded store.Run, final bool) (current bool, verifyErr, ingestErr error) {
 	verifyErr = b.Store.WithTaskLock(loaded.ID, func() error {
 		var err error
 		current, err = b.reconcileObservationCurrent(ctx, loaded)
@@ -250,7 +261,7 @@ func (b *Backend) ingestLoadedTask(ctx context.Context, loaded store.TaskRow, fi
 			return err
 		}
 		_, ingestErr = ingest.ReapIncremental(ctx, b.Store, ingest.Target{
-			TaskID: loaded.ID, JobID: loaded.JobID, Dir: loaded.TaskDir, FS: rfs.WithContext(b.FS, ctx),
+			TaskID: loaded.ID, ExperimentID: loaded.ExperimentID, Dir: loaded.TaskDir, FS: rfs.WithContext(b.FS, ctx),
 		}, final)
 		return nil
 	})
@@ -263,7 +274,7 @@ func (b *Backend) ingestLoadedTask(ctx context.Context, loaded store.TaskRow, fi
 // other write — non-terminal moves, display-field refreshes, terminal-to-
 // terminal corrections (inferred→wrapper) — stays a direct store update,
 // because the scheduler only manages in-flight tasks.
-func (b *Backend) persistDecision(ctx context.Context, tk store.TaskRow, d Decision, fields map[string]any) error {
+func (b *Backend) persistDecision(ctx context.Context, tk store.Run, d Decision, fields map[string]any) error {
 	// INVARIANT (RQ-65 #5), enforced at THE funnel — every hard-final
 	// write from every entry point (reconcile, batch, marker scan, kill)
 	// passes through here, and a hard-final is the LAST write a task ever
@@ -303,14 +314,14 @@ func (b *Backend) persistDecision(ctx context.Context, tk store.TaskRow, d Decis
 	// The observation belongs to exactly the row identity loaded above. This
 	// fence survives the scheduler completion funnel because its metadata is
 	// carried in fields and consumed by the store as CAS predicates.
-	store.FenceTaskStatusUpdate(fields, tk)
+	store.FenceRunStatusUpdate(fields, tk)
 	if b.Finisher != nil && isTerminal(d.Status) && !isTerminal(tk.Status) {
 		b.Finisher.FinishTask(rowToTask(tk), scheduler.TaskStatus(d.Status), fields)
 		// READ-BACK verification (review round 6 #1): FinishTask is a void
 		// funnel — a failed DB terminal write inside it must not be taken
 		// as success, or the caller (marker scan) deletes the done marker
 		// and the verdict is lost forever. The DB is the truth: check it.
-		row, gerr := b.Store.GetTask(ctx, tk.ID)
+		row, gerr := b.Store.GetRun(ctx, tk.ID)
 		if gerr != nil {
 			return fmt.Errorf("verify terminal persist: %w", gerr)
 		}
@@ -325,8 +336,8 @@ func (b *Backend) persistDecision(ctx context.Context, tk store.TaskRow, d Decis
 		}
 		return nil
 	}
-	if err := b.Store.UpdateTaskStatus(ctx, tk.ID, d.Status, fields); err != nil {
-		if errors.Is(err, store.ErrTaskStatusConflict) {
+	if err := b.Store.UpdateRunStatus(ctx, tk.ID, d.Status, fields); err != nil {
+		if errors.Is(err, store.ErrRunStatusConflict) {
 			return nil // a newer durable status/attempt superseded this observation
 		}
 		return err
@@ -350,7 +361,7 @@ func (b *Backend) persistDecision(ctx context.Context, tk store.TaskRow, d Decis
 }
 
 // statusOf is a nil-safe row status reader for error messages.
-func statusOf(row *store.TaskRow) string {
+func statusOf(row *store.Run) string {
 	if row == nil {
 		return "missing"
 	}
@@ -451,7 +462,7 @@ func (b *Backend) reconcile(ctx context.Context, jobID string, probe bool) error
 // shares one across all jobs so listing-style commands (bare `qstat`) hit
 // the scheduler once; single-job callers pass memoRunner(b.shellRunClassified).
 func (b *Backend) reconcileWith(ctx context.Context, jobID string, probe bool, probeRun runner) error {
-	tasks, err := b.Store.ListTasks(ctx, store.TaskFilter{JobID: jobID, Scope: b.Scope})
+	tasks, err := b.Store.ListRuns(ctx, store.RunFilter{FlowRunID: jobID, Scope: b.Scope})
 	if err != nil {
 		return err
 	}
@@ -487,7 +498,7 @@ func (b *Backend) reconcileWith(ctx context.Context, jobID string, probe bool, p
 	// Record that a reconcile pass completed. This is the honesty contract
 	// of poll-based state: consumers (dashboard "data as of ...") can only
 	// be truthful about staleness if the reconcile time is a recorded fact.
-	if err := b.Store.TouchJobRefreshedAt(ctx, jobID, time.Now()); err != nil {
+	if err := b.Store.TouchFlowRunRefreshedAt(ctx, jobID, time.Now()); err != nil {
 		return fmt.Errorf("touch refreshed_at for job %s: %w", jobID, err)
 	}
 	// Mark the in-memory TTL caches so subsequent calls within the window
@@ -503,7 +514,7 @@ func (b *Backend) reconcileWith(ctx context.Context, jobID string, probe bool, p
 // batch probe results instead of per-task scheduler queries. ext_ids absent
 // from the batch map are treated as SchedGone (job left the scheduler queue).
 func (b *Backend) reconcileWithBatch(ctx context.Context, jobID string, signals map[string]ProbeResult) error {
-	tasks, err := b.Store.ListTasks(ctx, store.TaskFilter{JobID: jobID, Scope: b.Scope})
+	tasks, err := b.Store.ListRuns(ctx, store.RunFilter{FlowRunID: jobID, Scope: b.Scope})
 	if err != nil {
 		return err
 	}
@@ -533,7 +544,7 @@ func (b *Backend) reconcileWithBatch(ctx context.Context, jobID string, signals 
 		b.markProbed(jobID)
 		return fmt.Errorf("reconcile job %s incomplete: %w", jobID, errors.Join(pass.ingestErrs...))
 	}
-	if err := b.Store.TouchJobRefreshedAt(ctx, jobID, time.Now()); err != nil {
+	if err := b.Store.TouchFlowRunRefreshedAt(ctx, jobID, time.Now()); err != nil {
 		return fmt.Errorf("touch refreshed_at for job %s: %w", jobID, err)
 	}
 	b.markLocalScan(jobID)
@@ -553,15 +564,15 @@ type reconcilePass struct {
 // otherwise spend its whole pass on them before reaching the unfinished ones.
 const hardFinalTimingProbesPerPass = 3
 
-func isHardFinal(tk store.TaskRow) bool {
+func isHardFinal(tk store.Run) bool {
 	return isTerminal(tk.Status) && (tk.StatusSource == SourceWrapper || tk.StatusSource == SourceRunq)
 }
 
 // orderForReconcile puts tasks whose verdict can still change first. A pass that
 // runs out of budget must have spent it on them: they hold scheduler slots and
 // are what the user is waiting on, while a hard-final task's verdict is settled.
-func orderForReconcile(tasks []store.TaskRow) []store.TaskRow {
-	ordered := make([]store.TaskRow, 0, len(tasks))
+func orderForReconcile(tasks []store.Run) []store.Run {
+	ordered := make([]store.Run, 0, len(tasks))
 	for _, tk := range tasks {
 		if !isHardFinal(tk) {
 			ordered = append(ordered, tk)
@@ -579,8 +590,8 @@ func orderForReconcile(tasks []store.TaskRow) []store.TaskRow {
 // for its timing: only without scheduler finish evidence, once per task for this
 // daemon's lifetime (a scheduler that no longer lists the job has nothing more
 // to say), and within the pass's ration. A later pass takes the next few.
-func (b *Backend) claimTimingRepair(tk store.TaskRow, pass *reconcilePass) bool {
-	if tk.ExternalID == "" || b.Cfg.StatusTemplate == "" || pass.timingProbes >= hardFinalTimingProbesPerPass {
+func (b *Backend) claimTimingRepair(tk store.Run, pass *reconcilePass) bool {
+	if tk.ExternalID == "" || tk.SchedJobID != 0 || b.Cfg.StatusTemplate == "" || pass.timingProbes >= hardFinalTimingProbesPerPass {
 		return false
 	}
 	if _, known := store.CurrentTaskTimes(tk)["scheduler_finished_at"]; known {
@@ -600,7 +611,7 @@ func (b *Backend) claimTimingRepair(tk store.TaskRow, pass *reconcilePass) bool 
 	return true
 }
 
-func (b *Backend) forgetTimingRepair(tk store.TaskRow) {
+func (b *Backend) forgetTimingRepair(tk store.Run) {
 	b.probeMu.Lock()
 	defer b.probeMu.Unlock()
 	delete(b.timingRepairTried, tk.ID+"/"+tk.ExternalID)
@@ -610,7 +621,7 @@ func (b *Backend) forgetTimingRepair(tk store.TaskRow) {
 // this task only, so a kill or retry waits for one task rather than a whole
 // walk; ingestLoadedTask re-reads the row inside the lock, so a row that changed
 // after the pass listed it is skipped.
-func (b *Backend) reconcileTask(ctx context.Context, tk store.TaskRow, probe bool, probeRun runner, pass *reconcilePass) error {
+func (b *Backend) reconcileTask(ctx context.Context, tk store.Run, probe bool, probeRun runner, pass *reconcilePass) error {
 	b.lifecycleMu.Lock()
 	defer b.lifecycleMu.Unlock()
 	// Dispatch must publish its identity before files become evidence.
@@ -670,7 +681,12 @@ func (b *Backend) reconcileTask(ctx context.Context, tk store.TaskRow, probe boo
 			pass.observationErrs = append(pass.observationErrs, fmt.Errorf("probe task %s: %w", tk.ID, probeErr))
 		}
 	}
+	pr, ended, packErr := b.packObservation(ctx, tk, sf, pr)
+	if packErr != nil {
+		return fmt.Errorf("read the runs packed with %s: %w", tk.ID, packErr)
+	}
 	d := Reconcile(tk.Status, tk.StatusSource, Observed{
+		NeverReached:  ended,
 		WrapperStatus: sf.Status,
 		ExitCode:      sf.ExitCode,
 		Scheduler:     pr.Signal,
@@ -710,6 +726,10 @@ func (b *Backend) reconcileTask(ctx context.Context, tk store.TaskRow, probe boo
 		// clear the stamp.
 		fields["finished_at"] = nil
 	}
+	wrapperFailureDetail(fields, d, sf)
+	if ended && isTerminal(d.Status) && d.Status != tk.Status {
+		fields["failure_detail"] = packUnreachedDetail
+	}
 
 	if err := b.persistDecision(ctx, tk, d, fields); err != nil {
 		return fmt.Errorf("update task %s: %w", tk.ID, err)
@@ -718,7 +738,7 @@ func (b *Backend) reconcileTask(ctx context.Context, tk store.TaskRow, probe boo
 }
 
 // reconcileTaskBatch is reconcileTask for a pass with batch probe results.
-func (b *Backend) reconcileTaskBatch(ctx context.Context, tk store.TaskRow, signals map[string]ProbeResult, pass *reconcilePass) error {
+func (b *Backend) reconcileTaskBatch(ctx context.Context, tk store.Run, signals map[string]ProbeResult, pass *reconcilePass) error {
 	b.lifecycleMu.Lock()
 	defer b.lifecycleMu.Unlock()
 	// Same dispatch fence as the per-task probe variant.
@@ -747,7 +767,11 @@ func (b *Backend) reconcileTaskBatch(ctx context.Context, tk store.TaskRow, sign
 		pass.observationErrs = append(pass.observationErrs, fmt.Errorf("observe task %s: %w", tk.ID, statusErr))
 	}
 
-	timeFields := observationTimeFields(tk, sf, signals[tk.ExternalID])
+	jobTimes := signals[tk.ExternalID]
+	if tk.SchedJobID != 0 {
+		jobTimes = ProbeResult{} // the job's start and end are not this run's
+	}
+	timeFields := observationTimeFields(tk, sf, jobTimes)
 	if hardFinal {
 		if err := b.applyTimeOnly(ctx, tk, timeFields); err != nil {
 			return err
@@ -764,7 +788,12 @@ func (b *Backend) reconcileTaskBatch(ctx context.Context, tk store.TaskRow, sign
 		}
 	}
 
+	pr, ended, packErr := b.packObservation(ctx, tk, sf, pr)
+	if packErr != nil {
+		return fmt.Errorf("read the runs packed with %s: %w", tk.ID, packErr)
+	}
 	d := Reconcile(tk.Status, tk.StatusSource, Observed{
+		NeverReached:  ended,
 		WrapperStatus: sf.Status,
 		ExitCode:      sf.ExitCode,
 		Scheduler:     pr.Signal,
@@ -798,6 +827,10 @@ func (b *Backend) reconcileTaskBatch(ctx context.Context, tk store.TaskRow, sign
 		}
 	case !isTerminal(d.Status) && isTerminal(tk.Status):
 		fields["finished_at"] = nil
+	}
+	wrapperFailureDetail(fields, d, sf)
+	if ended && isTerminal(d.Status) && d.Status != tk.Status {
+		fields["failure_detail"] = packUnreachedDetail
 	}
 
 	if err := b.persistDecision(ctx, tk, d, fields); err != nil {

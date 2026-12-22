@@ -1,21 +1,17 @@
 package dashboard
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"mime"
 	"net/http"
-	"strings"
 
 	"github.com/gliese129/runq-lab/internal/backend"
-	"github.com/gliese129/runq-lab/internal/store"
 )
 
-// Draft endpoints (rc6). The CLI (`runq draft …`, `runq submit dr…`) and,
-// later, the dashboard's plan editor share them; every write is rev-checked.
+// Draft endpoints: the CLI (`runq draft`, `runq submit dr-…`) and the
+// draft page share them; every write is rev-checked. Drafts live in the
+// service's memory only (backend.DraftTTL).
 
 func (s *Server) drafter(w http.ResponseWriter) (backend.Drafter, bool) {
 	d, ok := s.backend.(backend.Drafter)
@@ -25,16 +21,15 @@ func (s *Server) drafter(w http.ResponseWriter) (backend.Drafter, bool) {
 	return d, ok
 }
 
-// writeDraftError maps draft conflicts to 409 {code: changed|submitted}
-// and misses to 404; anything else is a 400 (the plan is invalid).
+// writeDraftError maps a rev conflict to 409 {code: changed}, a draft that
+// is gone to 404 {code: expired}; anything else is a 400 (the plan is
+// invalid).
 func writeDraftError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, store.ErrDraftChanged):
+	case errors.Is(err, backend.ErrDraftConflict):
 		writeJSON(w, http.StatusConflict, backend.ErrorResponse{Error: err.Error(), Code: "changed"})
-	case errors.Is(err, store.ErrDraftSubmitted):
-		writeJSON(w, http.StatusConflict, backend.ErrorResponse{Error: err.Error(), Code: "submitted"})
-	case errors.Is(err, store.ErrDraftNotFound):
-		writeJSON(w, http.StatusNotFound, backend.ErrorResponse{Error: err.Error(), Code: "not_found"})
+	case errors.Is(err, backend.ErrDraftGone):
+		writeJSON(w, http.StatusNotFound, backend.ErrorResponse{Error: err.Error(), Code: "expired"})
 	case errors.Is(err, backend.ErrNoTargetConfigured): // the service's state, not the plan
 		writeError(w, err)
 	default:
@@ -60,41 +55,12 @@ func (s *Server) handleCreateDraft(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, res)
 }
 
-func (s *Server) handleListDrafts(w http.ResponseWriter, r *http.Request) {
-	d, ok := s.drafter(w)
-	if !ok {
-		return
-	}
-	list, err := d.ListDrafts(r.Context(), r.URL.Query().Get("project"))
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"drafts": list})
-}
-
 func (s *Server) handleGetDraft(w http.ResponseWriter, r *http.Request) {
 	d, ok := s.drafter(w)
 	if !ok {
 		return
 	}
-	if r.URL.Query().Get("format") == "yaml" {
-		out, err := d.DraftYAML(r.Context(), r.PathValue("id"))
-		if err != nil {
-			writeDraftError(w, err)
-			return
-		}
-		w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
-		_, _ = w.Write(out)
-		return
-	}
-	get := d.GetDraft
-	if p, ok := d.(interface {
-		GetDraftPreview(context.Context, string) (*backend.DraftResult, error)
-	}); ok && r.URL.Query().Get("preview") == "1" { // the draft page: open with the full preview
-		get = p.GetDraftPreview
-	}
-	res, err := get(r.Context(), r.PathValue("id"))
+	res, err := d.GetDraft(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeDraftError(w, err)
 		return
@@ -102,34 +68,18 @@ func (s *Server) handleGetDraft(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-// handleEditDraft — PUT /drafts/{id}: the draft's editable YAML, either as
-// the raw body (application/yaml) or as JSON {"yaml": "…"}.
+// handleEditDraft — PUT /drafts/{id} {rev, source?, shards?, pack?}.
 func (s *Server) handleEditDraft(w http.ResponseWriter, r *http.Request) {
 	d, ok := s.drafter(w)
 	if !ok {
 		return
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 10<<20))
-	if err != nil {
+	var edit backend.DraftEdit
+	if err := json.NewDecoder(r.Body).Decode(&edit); err != nil {
 		writeErrorStatus(w, http.StatusBadRequest, err)
 		return
 	}
-	text := string(raw)
-	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt == "application/json" {
-		var body struct {
-			YAML string `json:"yaml"`
-		}
-		if err := json.Unmarshal(raw, &body); err != nil {
-			writeErrorStatus(w, http.StatusBadRequest, err)
-			return
-		}
-		text = body.YAML
-	}
-	if strings.TrimSpace(text) == "" {
-		writeErrorStatus(w, http.StatusBadRequest, fmt.Errorf("empty draft yaml"))
-		return
-	}
-	res, err := d.EditDraft(r.Context(), r.PathValue("id"), text)
+	res, err := d.EditDraft(r.Context(), r.PathValue("id"), edit)
 	if err != nil {
 		writeDraftError(w, err)
 		return
@@ -142,49 +92,19 @@ func (s *Server) handleSubmitDraft(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var body backend.DraftSubmitOptions
+	var opts backend.DraftSubmitOptions
 	if r.ContentLength != 0 {
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && err != io.EOF {
+		if err := json.NewDecoder(r.Body).Decode(&opts); err != nil {
 			writeErrorStatus(w, http.StatusBadRequest, err)
 			return
 		}
 	}
-	res, err := d.SubmitDraft(r.Context(), r.PathValue("id"), body)
+	res, err := d.SubmitDraft(r.Context(), r.PathValue("id"), opts)
 	if err != nil {
-		if errors.Is(err, store.ErrDraftChanged) || errors.Is(err, store.ErrDraftNotFound) {
-			writeDraftError(w, err)
-			return
-		}
-		writeError(w, err) // submit failures keep their usual codes
+		writeDraftError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
-}
-
-// handleExpireDraft — PUT /drafts/{id}/expiry {"keep": "3d" | "never"}:
-// when the open draft is discarded.
-func (s *Server) handleExpireDraft(w http.ResponseWriter, r *http.Request) {
-	d, ok := s.drafter(w)
-	if !ok {
-		return
-	}
-	var body struct {
-		Keep string `json:"keep"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil {
-		writeErrorStatus(w, http.StatusBadRequest, err)
-		return
-	}
-	v, err := d.ExpireDraft(r.Context(), r.PathValue("id"), body.Keep)
-	if err != nil {
-		if errors.Is(err, store.ErrDraftNotFound) || errors.Is(err, store.ErrDraftSubmitted) {
-			writeDraftError(w, err)
-			return
-		}
-		writeErrorStatus(w, http.StatusBadRequest, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, v)
 }
 
 func (s *Server) handleDiscardDraft(w http.ResponseWriter, r *http.Request) {
@@ -197,4 +117,27 @@ func (s *Server) handleDiscardDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"message": "discarded"})
+}
+
+// handleRerunFlowRun — POST /flow-runs/{id}/rerun {runs?, all?}: a draft
+// that runs the flow run's flow file again (open its page to submit).
+func (s *Server) handleRerunFlowRun(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.drafter(w)
+	if !ok {
+		return
+	}
+	var req backend.RerunRequest
+	if r.ContentLength != 0 {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErrorStatus(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	req.FlowRun = r.PathValue("id")
+	res, err := d.RerunDraft(r.Context(), req)
+	if err != nil {
+		writeDraftError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, res)
 }

@@ -59,7 +59,11 @@ func (b *Backend) kill(ctx context.Context, target string, replay bool) (killed 
 
 	var problems []string
 	now := time.Now()
+	handled := map[int64]bool{} // scheduler jobs of packs already cancelled, or refused
 	for _, tk := range tasks {
+		if tk.SchedJobID != 0 && handled[tk.SchedJobID] {
+			continue
+		}
 		if replay && !tk.KillRequested {
 			continue
 		}
@@ -93,7 +97,7 @@ func (b *Backend) kill(ctx context.Context, target string, replay bool) (killed 
 			if xerr == nil {
 				// A definitive rejection leaves the provisional result in
 				// place, just as a direct kill does.
-				if _, err := b.Store.SetTaskKillRequested(ctx, tk.ID, false); err != nil {
+				if _, err := b.Store.SetRunKillRequested(ctx, tk.ID, false); err != nil {
 					return killed, err
 				}
 				if finisher, ok := b.Finisher.(interface{ ClearKillRequest(string) }); ok {
@@ -106,6 +110,7 @@ func (b *Backend) kill(ctx context.Context, target string, replay bool) (killed 
 			xerr = fmt.Errorf("exit status %d", code)
 		}
 		if xerr != nil {
+			handled[tk.SchedJobID] = true
 			opLog("KILL FAIL task=%s ext=%s\ncmd: %s\nerr: %v\noutput: %s", tk.ID, tk.ExternalID, cmd, xerr, out)
 			problems = append(problems, fmt.Sprintf(
 				"%s (ext id %s): cancel failed (may have already finished): %v %s",
@@ -117,12 +122,13 @@ func (b *Backend) kill(ctx context.Context, target string, replay bool) (killed 
 		// Route through the lifecycle funnel: with a Finisher wired this is
 		// FinishTask (queue + slot bookkeeping); without one it is the same
 		// direct DB write as before.
-		d := Decision{Status: "killed", Source: SourceRunq}
-		if uErr := b.persistDecision(ctx, tk, d,
-			map[string]any{"finished_at": nowUnix(), "status_source": SourceRunq}); uErr != nil {
+		// The runs packed with it were stopped too (settleCancelled).
+		stopped, uErr := b.settleCancelled(ctx, tk)
+		if uErr != nil {
 			return killed, fmt.Errorf("mark task %s killed: %w", tk.ID, uErr)
 		}
-		killed++
+		handled[tk.SchedJobID] = true
+		killed += len(stopped)
 	}
 
 	if len(problems) > 0 {
@@ -137,7 +143,7 @@ func (b *Backend) kill(ctx context.Context, target string, replay bool) (killed 
 func (b *Backend) ReconcileKillTask(ctx context.Context, taskID string) (ready bool, err error) {
 	b.lifecycleMu.Lock()
 	defer b.lifecycleMu.Unlock()
-	tk, err := b.Store.GetTask(ctx, taskID)
+	tk, err := b.Store.GetRun(ctx, taskID)
 	if err != nil || tk == nil {
 		return false, err
 	}
@@ -149,7 +155,11 @@ func (b *Backend) ReconcileKillTask(ctx context.Context, taskID string) (ready b
 	}
 	fsys := rfs.WithContext(b.FS, ctx)
 	if strings.Contains(tk.FailureDetail, launchReceiptMarker) {
-		r, err := readSubmitReceipt(fsys, tk.TaskDir)
+		dir, err := b.receiptDir(ctx, *tk)
+		if err != nil {
+			return false, err
+		}
+		r, err := readSubmitReceipt(fsys, dir)
 		if err != nil {
 			return false, err
 		}
@@ -165,28 +175,22 @@ func (b *Backend) ReconcileKillTask(ctx context.Context, taskID string) (ready b
 	if err != nil || !isTerminal(sf.Status) {
 		return err == nil, err
 	}
-	fields := observationTimeFields(*tk, sf, ProbeResult{})
-	fields["status_source"] = SourceWrapper
-	fields["finished_at"] = nowUnix()
-	if sf.FinishedAt > 0 {
-		fields["finished_at"] = sf.FinishedAt
-	}
-	return true, b.persistDecision(ctx, *tk, Decision{Status: sf.Status, Source: SourceWrapper}, fields)
+	return true, b.persistWrapperVerdict(ctx, *tk, sf)
 }
 
 // resolveTargets interprets target as a job id (returns all its tasks) or, if
 // no such job, a single task id. The returned jobID is non-empty only for the
 // job case, so the caller knows whether to refresh job aggregate status.
-func (b *Backend) resolveTargets(ctx context.Context, target string) ([]store.TaskRow, string, error) {
-	if job, err := b.Store.GetJob(ctx, target); err == nil && job != nil {
-		tasks, err := b.Store.ListTasks(ctx, store.TaskFilter{JobID: target, Scope: b.Scope})
+func (b *Backend) resolveTargets(ctx context.Context, target string) ([]store.Run, string, error) {
+	if job, err := b.Store.GetFlowRun(ctx, target); err == nil && job != nil {
+		tasks, err := b.Store.ListRuns(ctx, store.RunFilter{FlowRunID: target, Scope: b.Scope})
 		if err != nil {
 			return nil, "", err
 		}
 		return tasks, target, nil
 	}
 
-	tk, err := b.Store.GetTask(ctx, target)
+	tk, err := b.Store.GetRun(ctx, target)
 	if err != nil {
 		return nil, "", err
 	}
@@ -197,5 +201,5 @@ func (b *Backend) resolveTargets(ctx context.Context, target string) ([]store.Ta
 		return nil, "", fmt.Errorf("task %q belongs to target generation %q on %q, not this lane generation %q on %q",
 			target, tk.TargetGeneration, tk.Location, b.Scope.Generation, b.Scope.Location)
 	}
-	return []store.TaskRow{*tk}, tk.JobID, nil
+	return []store.Run{*tk}, tk.FlowRunID, nil
 }

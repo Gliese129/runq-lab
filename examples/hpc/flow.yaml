@@ -1,0 +1,32 @@
+# HPC example: model × benchmark evaluation, each benchmark with its walltime.
+#
+#     runq project project.yaml && runq draft flow.yaml
+#
+# The shape to remember:
+#   group, node_kind, h_rt are read by the target's submit_template only
+#     (scope: external in project.yaml): they change nothing about the cell.
+#   A benchmark and ITS walltime belong together → one mapping per benchmark.
+#
+# model(2) × 3 benchmarks = 6 runs:
+#   llama3-8b, qwen2-7b × (mmlu, 4h) (gsm8k, 2h) (humaneval, 1h)
+
+project: llm-eval
+params: {group: your-tsubame-group, node_kind: node_q, num_shots: 5}
+
+steps:
+  eval:
+    into: model × benchmark
+    tags: [eval]
+    sweep:
+      - {model: [llama3-8b, qwen2-7b], benchmark: [mmlu], h_rt: ["4:00:00"]}
+      - {model: [llama3-8b, qwen2-7b], benchmark: [gsm8k], h_rt: ["2:00:00"]}
+      - {model: [llama3-8b, qwen2-7b], benchmark: [humaneval], h_rt: ["1:00:00"]}
+    # no command: → the project's; GPUs per run come from project.yaml
+
+  summary:
+    command: python summarize.py {{@eval}}
+    params: {h_rt: "0:10:00"}
+    gpus: 0
+
+# Inside an advance reservation: add ar_id to params (and [[-ar {{param.ar_id}}]]
+# to submit_template; the tsubame preset has it).

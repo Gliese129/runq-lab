@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/gliese129/runq-lab/internal/config"
-	"github.com/gliese129/runq-lab/internal/job"
 	"github.com/gliese129/runq-lab/internal/project"
 	"github.com/gliese129/runq-lab/internal/rfs"
 	"github.com/gliese129/runq-lab/internal/store"
@@ -43,16 +42,16 @@ func seedLoggedTask(t *testing.T, st *store.Store, root, jobID, status string) s
 	t.Helper()
 	ctx := context.Background()
 	_, _ = st.DB().ExecContext(ctx, `INSERT OR IGNORE INTO projects(name, config_json) VALUES('p','{}')`)
-	if err := st.InsertJob(ctx, &store.JobRow{ID: jobID, ProjectName: "p", ConfigJSON: "{}", Status: "running", TotalTasks: 1, CreatedAt: time.Now()}); err != nil {
+	if err := st.ImportFlowRun(ctx, store.FlowRun{ID: jobID, ProjectName: "p", Status: "running", TotalRuns: 1, CreatedAt: time.Now()}, nil); err != nil {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(root, jobID, "tk-"+jobID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	row := store.TaskRow{ID: "tk-" + jobID, JobID: jobID, ProjectName: "p", Command: "c", ParamsJSON: "{}",
+	row := store.Run{ID: "tk-" + jobID, FlowRunID: jobID, ProjectName: "p", Command: "c", ParamsJSON: "{}",
 		Status: status, StatusSource: SourceSubmit, ExternalID: "55", TaskDir: dir, LogPath: filepath.Join(dir, "task.log"), EnqueuedAt: time.Now()}
-	if err := st.InsertTask(ctx, &row); err != nil {
+	if err := st.InsertRun(ctx, &row); err != nil {
 		t.Fatal(err)
 	}
 	return dir
@@ -93,11 +92,11 @@ func TestTerminalJobUsageMeasuredInBackground(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.usage.wg.Wait()
-	u, err := st.GetJobUsage(context.Background(), "jb1")
+	u, err := st.GetFlowRunUsage(context.Background(), "jb1")
 	if err != nil || u == nil {
 		t.Fatalf("job not measured: %+v %v", u, err)
 	}
-	if u.Bytes < 50000 || u.Files < 3 || u.TaskCount != 1 {
+	if u.Bytes < 50000 || u.Files < 3 || u.RunCount != 1 {
 		t.Fatalf("usage = %+v", u)
 	}
 }
@@ -112,8 +111,8 @@ func TestJobUsageMeasurementNeverBlocks(t *testing.T) {
 	fsys := &countingFS{LocalFS: rfs.NewLocalFS(), hold: make(chan struct{}), started: make(chan struct{})}
 	b := &Backend{Cfg: &config.TargetConfig{}, Store: st, FS: fsys, usage: newUsageMeasurer()}
 	ctx := context.Background()
-	tasksOf := func(job string) []store.TaskRow {
-		rows, _ := st.ListTasks(ctx, store.TaskFilter{JobID: job})
+	tasksOf := func(job string) []store.Run {
+		rows, _ := st.ListRuns(ctx, store.RunFilter{FlowRunID: job})
 		return rows
 	}
 
@@ -129,13 +128,13 @@ func TestJobUsageMeasurementNeverBlocks(t *testing.T) {
 	if n := fsys.execs.Load(); n != 1 {
 		t.Fatalf("execs while busy = %d, want 1", n)
 	}
-	if u, _ := st.GetJobUsage(ctx, "jbB"); u != nil {
+	if u, _ := st.GetFlowRunUsage(ctx, "jbB"); u != nil {
 		t.Fatal("jbB measured while jbA was in flight")
 	}
 	b.measureJobLater(ctx, "jbB", tasksOf("jbB"))
 	b.measureJobLater(ctx, "jbA", tasksOf("jbA")) // done: no second du
 	b.usage.wg.Wait()
-	if u, _ := st.GetJobUsage(ctx, "jbB"); u == nil {
+	if u, _ := st.GetFlowRunUsage(ctx, "jbB"); u == nil {
 		t.Fatal("jbB never measured")
 	}
 	if n := fsys.execs.Load(); n != 2 {
@@ -164,7 +163,7 @@ func TestFailedTaskLogDiskFullDetail(t *testing.T) {
 		if err := b.EnsureFresh(context.Background(), "jb1", 0); err != nil {
 			t.Fatal(err)
 		}
-		got, _ := st.GetTask(context.Background(), "tk-jb1")
+		got, _ := st.GetRun(context.Background(), "tk-jb1")
 		if got.Status != "failed" {
 			t.Fatalf("status = %s", got.Status)
 		}
@@ -208,7 +207,7 @@ func TestPreviewWarnsWhenEstimateExceedsFreeSpace(t *testing.T) {
 	ctx := context.Background()
 	st := openStore(t)
 	seedLoggedTask(t, st, t.TempDir(), "jbold", "success")
-	if err := st.UpsertJobUsage(ctx, store.JobUsage{JobID: "jbold", Bytes: 200 << 30, Files: 50, TaskCount: 1, MeasuredAt: time.Now()}); err != nil {
+	if err := st.UpsertFlowRunUsage(ctx, store.FlowRunUsage{FlowRunID: "jbold", Bytes: 200 << 30, Files: 50, RunCount: 1, MeasuredAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	calls := 0
@@ -233,7 +232,7 @@ func TestPreviewWarnsWhenEstimateExceedsFreeSpace(t *testing.T) {
 		t.Fatalf("unexpected warns %q", warns)
 	}
 	// Inodes: 1M-file tasks overflow the 990k free inodes.
-	if err := st.UpsertJobUsage(ctx, store.JobUsage{JobID: "jbold", Files: 1_000_000, TaskCount: 1, MeasuredAt: time.Now()}); err != nil {
+	if err := st.UpsertFlowRunUsage(ctx, store.FlowRunUsage{FlowRunID: "jbold", Files: 1_000_000, RunCount: 1, MeasuredAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	warns = b.diskWarnings(ctx, proj, "/gs/bs/lab/runq/pj1", 1)
@@ -247,7 +246,7 @@ func TestPreviewDiskWarningInTextAndFailedProbeSilent(t *testing.T) {
 	for _, probeWorks := range []bool{true, false} {
 		st := openStore(t)
 		seedLoggedTask(t, st, t.TempDir(), "jbold", "success")
-		_ = st.UpsertJobUsage(ctx, store.JobUsage{JobID: "jbold", Bytes: 200 << 30, Files: 1, TaskCount: 1, MeasuredAt: time.Now()})
+		_ = st.UpsertFlowRunUsage(ctx, store.FlowRunUsage{FlowRunID: "jbold", Bytes: 200 << 30, Files: 1, RunCount: 1, MeasuredAt: time.Now()})
 		calls := 0
 		run := dfRunner(&calls)
 		if !probeWorks {
@@ -258,7 +257,7 @@ func TestPreviewDiskWarningInTextAndFailedProbeSilent(t *testing.T) {
 		cfg := &config.TargetConfig{Name: "tsubame", Scheduler: "sge", DataPath: "/gs/bs/lab/runq", SubmitTemplate: "qsub {{run_sh}}", SubmitIDRegex: "([0-9]+)", KillTemplate: "qdel {{ext_id}}"}
 		b := &Backend{Cfg: cfg, Store: st, FS: newTestFSFromRunner(run)}
 		proj := &project.Config{ProjectName: "p", WorkingDir: t.TempDir(), CmdTemplate: "python train.py"}
-		text, _, err := b.CompilePreview(ctx, job.JobConfig{Project: "p"}, proj)
+		text, _, err := previewJob(b, ctx, testJob{Project: "p"}, proj)
 		if err != nil {
 			t.Fatalf("probeWorks=%v: preview failed: %v", probeWorks, err)
 		}

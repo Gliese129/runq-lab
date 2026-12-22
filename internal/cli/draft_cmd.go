@@ -7,457 +7,337 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
-	"time"
 
 	"github.com/gliese129/runq-lab/internal/backend"
 	"github.com/gliese129/runq-lab/internal/dashboard"
-	"github.com/gliese129/runq-lab/internal/preflight"
 	"github.com/gliese129/runq-lab/internal/utils"
 	"github.com/spf13/cobra"
-	"golang.org/x/term"
 )
 
+// ── runq draft (approach/draft-submit-two-stage, draft-ephemeral) ──
+
 var draftCmd = &cobra.Command{
-	Use:   "draft <job.yaml | -> | draft ps|show|edit|discard",
-	Short: "Plan an experiment (or an append to one) as an editable draft; submit it with runq submit dr…",
-	Long: `Create a draft from a job file ('-' reads stdin). The draft is the real,
-expanded plan — the same rows, names, rendered command and submit line that
-submitting would use — kept server-side as dr…. Nothing is synced, probed,
-queued or written to the repo. Edit it (from a file or in $EDITOR), then
-freeze it into a job with 'runq submit dr…'.
+	Use:   "draft <flow.yaml | -> | draft --from <fr-…>",
+	Short: "Plan a flow file: what runs, what is reused; split long runs (--shard), pack short ones (--pack)",
+	Long: `Expand a flow file ('-' reads stdin) into a draft: the run graph, what each
+cell does (run anew, or reuse an earlier run) and why, the checks, and how
+runs are grouped into scheduler jobs. It is exactly what submitting does.
 
-The project must be explicit: job.yaml 'project:' or -p. An open draft is
-discarded a day after its last edit; 'runq draft expire dr… 3d' (or never)
-keeps it longer.
+The project must be explicit: the file's project:, or -p.
 
---into ex… makes the draft an append to an existing experiment of the same
-project (-t may run it on another target). A cell is a row name: a row whose name the experiment has is a
-new version of that cell when its selected version failed or was killed, and
-is skipped when it succeeded or still runs (--rerun <cell> runs a succeeded
-one again). Such a row must keep the cell's params, except the ones only the
-scheduler reads (walltime, reservation id); a changed command is allowed and
-flagged.`,
-	Example: `  runq draft configs/runq/a1-batch1.yaml
-  runq draft job.yaml -s "KL 消融" -t tsubame
-  runq draft more-seeds.yaml --into ex6573   # add cells to an existing experiment
-  runq show dr8f2k --yaml > plan.yaml         # edit, then:
-  runq draft edit dr8f2k -f plan.yaml
-  runq submit dr8f2k`,
+--from runs a flow run's failed and killed runs again, with the flow file it
+was submitted with; of a run split into shards, only the shards that failed.
+What succeeded is reused, unless you name it with --run or force everything
+with --all. Runs that read a run that starts anew start anew too.
+
+--shard step=N splits each run of a step into N runs (the script reads
+RUNQ_SHARD and RUNQ_NUM_SHARDS; their results fill one cell). --pack step=N
+puts N runs of a step into one scheduler job, one after another: the job's time
+limit must cover all N, and they must ask the scheduler for the same things.
+The grouping belongs to the draft, never to the flow file.
+
+A draft lives in the runq service's memory: submitting or discarding ends it,
+and so does an hour without activity or a service restart.`,
+	Example: `  runq draft flows/lang-reward.yaml
+  runq draft flow.yaml --shard votes=3 --pack eval=9
+  runq draft --from fr-1a2b3c4d
+  runq draft --from fr-1a2b3c4d --run tk-5e6f7a8b
+  runq draft edit dr-8f2b0a1c -f flow.yaml
+  runq submit dr-8f2b0a1c`,
 	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if len(args) == 0 {
+		from, _ := cmd.Flags().GetString("from")
+		if len(args) == 0 && from == "" {
 			return cmd.Help()
 		}
-		src := args[0]
-		var data []byte
-		var err error
-		if src == "-" {
-			data, err = io.ReadAll(os.Stdin)
-		} else {
-			if src == "." {
-				src = "job.yaml"
-			}
-			data, err = os.ReadFile(src)
-		}
+		shards, pack, err := groupingFlags(cmd)
 		if err != nil {
 			return err
 		}
-		project, _ := cmd.Flags().GetString("project")
-		section, _ := cmd.Flags().GetString("section")
-		jsonOut, _ := cmd.Flags().GetBool("json")
-		into, _ := cmd.Flags().GetString("into")
-		rerun, _ := cmd.Flags().GetStringArray("rerun")
-		req := backend.DraftRequest{JobYAML: string(data), Project: project, Section: section, Target: explicitSubmitTarget(cmd),
-			Into: into, Rerun: rerun}
-		if src != "-" {
-			req.SourcePath = src
+		if from != "" {
+			return draftFrom(cmd, args, from, shards, pack)
 		}
+		for _, f := range []string{"all", "run"} {
+			if cmd.Flags().Changed(f) {
+				return fmt.Errorf("--%s picks runs of a flow run: use it with --from fr-…", f)
+			}
+		}
+		if k := kindOf(args[0]); k == refFlowRun {
+			return fmt.Errorf("to run %s again: runq draft --from %s [--run tk-… | --all]", args[0], args[0])
+		}
+		data, err := readSource(args[0])
+		if err != nil {
+			return err
+		}
+		req := backend.DraftRequest{Source: string(data), SourcePath: sourcePath(args[0]), Shards: shards, Pack: pack}
+		req.Project, _ = cmd.Flags().GetString("project")
+		req.Section, _ = cmd.Flags().GetString("section")
+		req.Target, _ = cmd.Flags().GetString("target")
 		return withDrafter(cmd, func(d backend.Drafter) error {
 			res, err := d.CreateDraft(cmd.Context(), req)
 			if err != nil {
 				return err
 			}
-			if jsonOut {
-				printJSONOr(cmd, res, func() any { return compactDraftResult(res) })
-				return nil
-			}
-			for _, w := range res.Warnings {
-				fmt.Fprintf(os.Stderr, "%s: %s\n", filepath.Base(src), w)
-			}
 			if w := projectFileWarning(cmd, res.Draft.Project); w != "" {
-				fmt.Fprintln(os.Stderr, w)
+				res.Warnings = append(res.Warnings, w)
 			}
-			fmt.Print(res.Preview)
-			fmt.Println()
-			fmt.Print(res.Table)
-			printDraftLine(res.Draft)
-			printDashboardLink(os.Stdout, dashboard.DraftURL(dashboardBase(cmd.Context(), d.(backend.Backend)), res.Draft.ID))
-			if res.Draft.Into != "" && res.Draft.Note == "" {
-				fmt.Println("tip: add note: to the job file to say why (shown next to the new versions)")
-			}
-			fmt.Printf("next: runq submit %s\n", res.Draft.ID)
-			return nil
+			return showDraftResult(cmd, d, res)
 		})
 	},
 }
 
-func printDraftLine(v backend.DraftView) {
-	fmt.Println(draftLine(v))
-}
-
-func draftLine(v backend.DraftView) string {
-	name := v.Name
-	if name == "" {
-		name = "(no name)"
+func draftFrom(cmd *cobra.Command, args []string, from string, shards, pack map[string]int) error {
+	if len(args) > 0 {
+		return fmt.Errorf("give a flow file or --from, not both: --from uses the flow file %s was submitted with", from)
 	}
-	line := fmt.Sprintf("draft %s (rev %d) · project %s · %q · %d run(s)", utils.IDColor(v.ID), v.Rev, v.Project, name, v.Rows)
-	if v.NeedsCode > 0 {
-		line += fmt.Sprintf(" · %d need code", v.NeedsCode)
-	}
-	if v.Into != "" {
-		line += " · into " + v.Into
-		if len(v.Rerun) > 0 {
-			line += " (rerun " + strings.Join(v.Rerun, ", ") + ")"
+	for _, f := range []string{"project", "section", "target"} {
+		if cmd.Flags().Changed(f) {
+			return fmt.Errorf("--from keeps the flow run's %s; to change it, runq export %s -o flow.yaml and draft the file", f, from)
 		}
 	}
-	return line
-}
-
-// submittedLine reports a draft submit (a new job, or an append).
-func submittedLine(res *backend.DraftSubmitResult) string {
-	switch {
-	case res.AlreadySubmitted:
-		return fmt.Sprintf("draft %s was already submitted as experiment %s (%d versions)", res.DraftID, utils.IDColor(res.JobID), res.TotalTasks)
-	case res.Append != nil:
-		return fmt.Sprintf("appended %d version(s) to experiment %s as submission %d (%s) from draft %s", res.Append.Submits(), utils.IDColor(res.JobID), res.Append.Batch, res.Append.Line(), res.DraftID)
+	if kindOf(from) != refFlowRun {
+		return wrongRef("--from", "a flow run (fr-…)", from)
 	}
-	return fmt.Sprintf("submitted experiment %s (%d versions) from draft %s", utils.IDColor(res.JobID), res.TotalTasks, res.DraftID)
-}
-
-// printPreflightWarnings lists a submit's preflight warnings — it went
-// through anyway; they say what may fail once it runs.
-func printPreflightWarnings(w io.Writer, warns []preflight.CheckResult) {
-	if len(warns) == 0 {
-		return
+	all, _ := cmd.Flags().GetBool("all")
+	runs, _ := cmd.Flags().GetStringArray("run")
+	if all && len(runs) > 0 {
+		return fmt.Errorf("give --all or --run, not both")
 	}
-	fmt.Fprintf(w, "preflight: %d warning(s) — submitted anyway; a smoke experiment tells you whether it runs\n", len(warns))
-	fmt.Fprint(w, preflight.Format(warns))
+	for _, r := range runs {
+		if kindOf(r) != refRun {
+			return wrongRef("--run", "a run (tk-…)", r)
+		}
+	}
+	req := backend.RerunRequest{FlowRun: from, Runs: runs, All: all, Shards: shards, Pack: pack}
+	return withDrafter(cmd, func(d backend.Drafter) error {
+		res, err := d.RerunDraft(cmd.Context(), req)
+		if err != nil {
+			return err
+		}
+		return showDraftResult(cmd, d, res)
+	})
 }
 
+func readSource(src string) ([]byte, error) {
+	if src == "-" {
+		return io.ReadAll(os.Stdin)
+	}
+	return os.ReadFile(src)
+}
+
+// sourcePath is the path recorded with a flow ("" for stdin): it names a
+// flow without name: and is what section rules on paths match.
+func sourcePath(arg string) string {
+	if arg == "-" {
+		return ""
+	}
+	return filepath.ToSlash(arg)
+}
+
+// showDraftResult prints a draft the same way wherever it comes from: made,
+// edited or shown.
+func showDraftResult(cmd *cobra.Command, d backend.Drafter, res *backend.DraftResult) error {
+	base := ""
+	if be, ok := d.(backend.Backend); ok {
+		base = dashboardBase(cmd.Context(), be)
+	}
+	url := dashboard.DraftURL(base, res.Draft.ID)
+	if jsonOut, _ := cmd.Flags().GetBool("json"); jsonOut {
+		printJSONOr(cmd, struct {
+			*backend.DraftResult
+			URL string `json:"url,omitempty"`
+		}{res, url}, func() any { return compactDraft(res, url) })
+		return nil
+	}
+	printDraft(os.Stdout, res, graphWidth())
+	if url != "" {
+		fmt.Printf("%s %s\n", padRight("review", 9), url)
+	}
+	fmt.Printf("%s runq submit %s\n", padRight("next", 9), res.Draft.ID)
+	return nil
+}
+
+// withDrafter runs fn with the draft service. A draft that is gone answers
+// in terms of what to do next.
 func withDrafter(cmd *cobra.Command, fn func(backend.Drafter) error) error {
 	return withBackend(cmd, func(be backend.Backend) error {
 		d, ok := be.(backend.Drafter)
 		if !ok {
 			return fmt.Errorf("this backend does not support drafts")
 		}
-		return fn(d)
+		return draftError(fn(d))
 	})
 }
 
-var draftPsCmd = &cobra.Command{
-	Use:   "ps",
-	Short: "List open drafts, newest first",
-	Args:  cobra.NoArgs,
-	RunE: func(cmd *cobra.Command, args []string) error {
-		project, _ := cmd.Flags().GetString("project")
-		jsonOut, _ := cmd.Flags().GetBool("json")
-		return withDrafter(cmd, func(d backend.Drafter) error {
-			list, err := d.ListDrafts(cmd.Context(), project)
-			if err != nil {
-				return err
-			}
-			if jsonOut {
-				printJSONOr(cmd, list, func() any { return compactDrafts(list) })
-				return nil
-			}
-			if len(list) == 0 {
-				fmt.Println("no open drafts")
-				return nil
-			}
-			w := newTable()
-			fmt.Fprintf(w, "DRAFT\tPROJECT\tNAME\tRUNS\tREV\tTARGET\tEXPIRES\tSOURCE\n")
-			for _, v := range list {
-				rev := fmt.Sprint(v.Rev)
-				if v.Edited {
-					rev += " (edited)"
-				}
-				fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n", utils.IDColor(v.ID), v.Project, v.Name, v.Rows, rev, v.Target, draftExpiry(v.ExpiresAt, time.Now()), v.SourcePath)
-			}
-			return w.Flush()
-		})
-	},
+func draftError(err error) error {
+	switch {
+	case errors.Is(err, backend.ErrDraftGone):
+		return errGone{err}
+	case errors.Is(err, backend.ErrDraftConflict):
+		return fmt.Errorf("%w; look at it again with runq show dr-…", err)
+	}
+	return err
 }
 
-// showDraft is `runq show dr…`: the plan table, or with --yaml the
-// editable form for `runq draft edit -f`.
-func showDraft(cmd *cobra.Command, args []string) error {
-	asYAML, _ := cmd.Flags().GetBool("yaml")
-	jsonOut, _ := cmd.Flags().GetBool("json")
+// errGone keeps the sentinel and says it in the CLI's words.
+type errGone struct{ error }
+
+func (e errGone) Unwrap() error { return e.error }
+func (e errGone) Error() string {
+	return "that draft is gone: it was submitted or discarded, sat idle for an hour, or the service restarted. Make it again: runq draft <flow.yaml>"
+}
+
+func showDraft(cmd *cobra.Command, id string) error {
 	return withDrafter(cmd, func(d backend.Drafter) error {
-		if asYAML {
-			out, err := d.DraftYAML(cmd.Context(), args[0])
-			if err != nil {
-				return err
-			}
-			_, err = os.Stdout.Write(out)
-			return err
-		}
-		res, err := d.GetDraft(cmd.Context(), args[0])
+		res, err := d.GetDraft(cmd.Context(), id)
 		if err != nil {
 			return err
 		}
-		if jsonOut {
-			printJSONOr(cmd, res, func() any { return compactDraftResult(res) })
-			return nil
+		if y, _ := cmd.Flags().GetBool("yaml"); y {
+			_, err := io.WriteString(os.Stdout, res.Source)
+			return err
 		}
-		printDraftLine(res.Draft)
-		if res.Draft.Status == "submitted" {
-			fmt.Printf("submitted as %s\n", res.Draft.JobID)
-		} else {
-			fmt.Printf("discarded %s\n", draftExpiry(res.Draft.ExpiresAt, time.Now()))
+		if p, _ := cmd.Flags().GetBool("preview"); p {
+			_, err := io.WriteString(os.Stdout, res.Preview)
+			return err
 		}
-		if res.Draft.Description != "" {
-			fmt.Println(res.Draft.Description)
-		}
-		if res.Draft.Note != "" {
-			fmt.Printf("note: %s\n", res.Draft.Note)
-		}
-		fmt.Println()
-		fmt.Print(res.Table)
-		if res.Append != nil {
-			fmt.Println()
-			fmt.Print(res.Append.Report())
-		}
-		return nil
+		return showDraftResult(cmd, d, res)
 	})
 }
 
 var draftEditCmd = &cobra.Command{
-	Use:   "edit <dr…> [-f file]",
-	Short: "Replace a draft's plan from a file (-f) or in $EDITOR",
-	Long: `Edit a draft. With -f, the file is the draft's editable YAML (start from
-'runq show dr… --yaml'); its rev: must be current. Without -f, the
-draft opens in $EDITOR (default vi); on save it is validated and stored. A
-failed save keeps the temporary file and prints its path. Rows, names,
-params, fixed_params, baseline, name and description are editable; project
-and target stay fixed (start a new draft for those).`,
+	Use:   "edit <dr-…> [-f flow.yaml] [--shard step=N] [--pack step=N]",
+	Short: "Replace a draft's flow file, or change its grouping into runs and jobs",
+	Long: `-f replaces the flow file the draft expands ('-' reads stdin); the file on disk
+stays as it is. --shard and --pack change the named steps (N=1 undoes it) and
+leave the others. Read the draft's current file with: runq show dr-… --yaml
+
+--rev N refuses if the draft has changed since you read rev N.`,
+	Example: `  runq draft edit dr-8f2b0a1c --shard votes=3 --pack eval=9
+  runq show dr-8f2b0a1c --yaml > flow.yaml && runq draft edit dr-8f2b0a1c -f flow.yaml`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if kindOf(args[0]) != refDraft {
+			return wrongRef("draft edit", "a draft (dr-…)", args[0])
+		}
+		shards, pack, err := groupingFlags(cmd)
+		if err != nil {
+			return err
+		}
 		file, _ := cmd.Flags().GetString("file")
+		if file == "" && shards == nil && pack == nil {
+			return fmt.Errorf("nothing to change: give -f <flow.yaml>, --shard step=N or --pack step=N")
+		}
+		var edit backend.DraftEdit
+		if file != "" {
+			data, err := readSource(file)
+			if err != nil {
+				return err
+			}
+			text := string(data)
+			edit.Source = &text
+		}
+		edit.Rev, _ = cmd.Flags().GetInt("rev")
 		return withDrafter(cmd, func(d backend.Drafter) error {
-			if file != "" {
-				var data []byte
-				var err error
-				if file == "-" {
-					data, err = io.ReadAll(os.Stdin)
-				} else {
-					data, err = os.ReadFile(file)
-				}
-				if err != nil {
-					return err
-				}
-				return saveDraftEdit(cmd, d, args[0], string(data), "")
-			}
-			if !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
-				return fmt.Errorf("no terminal; use: runq draft edit %s -f plan.yaml", args[0])
-			}
-			current, err := d.DraftYAML(cmd.Context(), args[0])
+			cur, err := d.GetDraft(cmd.Context(), args[0])
 			if err != nil {
 				return err
 			}
-			tmp, err := os.CreateTemp("", "runq-draft-*.yaml")
+			if edit.Rev == 0 {
+				edit.Rev = cur.Draft.Rev
+			}
+			edit.Shards = mergeGrouping(cur.Draft.Shards, shards)
+			edit.Pack = mergeGrouping(cur.Draft.Pack, pack)
+			res, err := d.EditDraft(cmd.Context(), args[0], edit)
 			if err != nil {
 				return err
 			}
-			if _, err := tmp.Write(current); err != nil {
-				tmp.Close()
-				return err
-			}
-			tmp.Close()
-			editor := os.Getenv("VISUAL")
-			if editor == "" {
-				editor = os.Getenv("EDITOR")
-			}
-			if editor == "" {
-				editor = "vi"
-			}
-			ed := exec.Command("sh", "-c", editor+` "$1"`, "sh", tmp.Name())
-			ed.Stdin, ed.Stdout, ed.Stderr = os.Stdin, os.Stdout, os.Stderr
-			if err := ed.Run(); err != nil {
-				return fmt.Errorf("editor: %w (your edits are in %s)", err, tmp.Name())
-			}
-			edited, err := os.ReadFile(tmp.Name())
-			if err != nil {
-				return err
-			}
-			if string(edited) == string(current) {
-				os.Remove(tmp.Name())
-				fmt.Println("no changes")
-				return nil
-			}
-			return saveDraftEdit(cmd, d, args[0], string(edited), tmp.Name())
+			return showDraftResult(cmd, d, res)
 		})
 	},
 }
 
-// saveDraftEdit stores an edit and prints the new plan; on failure a kept
-// temp file is named so the edits are not lost.
-func saveDraftEdit(cmd *cobra.Command, d backend.Drafter, ref, text, tmp string) error {
-	res, err := d.EditDraft(cmd.Context(), ref, text)
-	if err != nil {
-		hint := ""
-		if strings.Contains(err.Error(), "changed") {
-			hint = fmt.Sprintf("\nre-read it: runq show %s --yaml > plan.yaml", ref)
+// groupingFlags reads --shard and --pack (step=N, repeatable).
+func groupingFlags(cmd *cobra.Command) (shards, pack map[string]int, err error) {
+	s, _ := cmd.Flags().GetStringArray("shard")
+	p, _ := cmd.Flags().GetStringArray("pack")
+	if shards, err = parseGrouping("shard", s); err != nil {
+		return nil, nil, err
+	}
+	pack, err = parseGrouping("pack", p)
+	return shards, pack, err
+}
+
+func parseGrouping(flag string, terms []string) (map[string]int, error) {
+	if len(terms) == 0 {
+		return nil, nil
+	}
+	out := map[string]int{}
+	for _, t := range terms {
+		step, n, ok := strings.Cut(t, "=")
+		k, err := strconv.Atoi(strings.TrimSpace(n))
+		if step = strings.TrimSpace(step); !ok || err != nil || k < 1 || step == "" {
+			return nil, fmt.Errorf("--%s %q: write step=N with N ≥ 1 (1 = none), e.g. --%s eval=3", flag, t, flag)
 		}
-		if tmp != "" {
-			hint += "\nyour edits are kept in " + tmp
-		}
-		return fmt.Errorf("%w%s", err, hint)
+		out[step] = k
 	}
-	if tmp != "" {
-		os.Remove(tmp)
+	return out, nil
+}
+
+// mergeGrouping applies changes over the draft's grouping: the edit API
+// takes the whole grouping, the flags name only what changes. nil = no edit.
+func mergeGrouping(cur, change map[string]int) map[string]int {
+	if change == nil {
+		return nil
 	}
-	for _, w := range res.Warnings {
-		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
+	out := map[string]int{}
+	for k, v := range cur {
+		out[k] = v
 	}
-	printDraftLine(res.Draft)
-	fmt.Println()
-	fmt.Print(res.Table)
-	fmt.Printf("next: runq submit %s\n", res.Draft.ID)
-	return nil
+	for k, v := range change {
+		out[k] = v
+	}
+	return out
 }
 
 var draftDiscardCmd = &cobra.Command{
-	Use:   "discard <dr…>",
-	Short: "Delete an open draft",
+	Use:   "discard <dr-…>",
+	Short: "Throw a draft away now instead of letting it expire",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return withDrafter(cmd, func(d backend.Drafter) error {
 			if err := d.DiscardDraft(cmd.Context(), args[0]); err != nil {
 				return err
 			}
-			fmt.Printf("draft %s discarded\n", args[0])
+			fmt.Printf("discarded %s\n", args[0])
 			return nil
 		})
 	},
 }
 
-var draftExpireCmd = &cobra.Command{
-	Use:   "expire <dr…> <12h|3d|1w|never>",
-	Short: "Set when an open draft is discarded (default: a day after its last edit)",
-	Long: `An open draft is discarded a day after its last edit. Give a duration from
-now (12h, 3d, 1w) to keep it longer or shorter, or 'never' to keep it until
-it is discarded or submitted. A later edit only pushes the time out to a day
-from then, never earlier than what is set here.`,
-	Example: `  runq draft expire dr8f2k 3d
-  runq draft expire dr8f2k never`,
-	Args: cobra.ExactArgs(2),
-	RunE: func(cmd *cobra.Command, args []string) error {
-		jsonOut, _ := cmd.Flags().GetBool("json")
-		return withDrafter(cmd, func(d backend.Drafter) error {
-			v, err := d.ExpireDraft(cmd.Context(), args[0], args[1])
-			if err != nil {
-				return err
-			}
-			if jsonOut {
-				printJSONOr(cmd, v, func() any { return compactDraft(*v) })
-				return nil
-			}
-			fmt.Printf("draft %s: discarded %s\n", utils.IDColor(v.ID), draftExpiry(v.ExpiresAt, time.Now()))
-			return nil
-		})
-	},
-}
-
-// draftExpiry says when an open draft goes: "in 23h (2026-11-28 14:05)",
-// or "never" for a kept one.
-func draftExpiry(at int64, now time.Time) string {
-	if at == 0 {
-		return "never"
-	}
-	t := time.Unix(at, 0)
-	left := t.Sub(now).Round(time.Minute)
-	var in string
-	switch {
-	case left <= 0:
-		in = "now"
-	case left < time.Hour:
-		in = fmt.Sprintf("in %dm", int(left.Minutes()))
-	case left < 48*time.Hour:
-		in = fmt.Sprintf("in %dh", int(left.Hours()))
-	default:
-		in = fmt.Sprintf("in %dd", int(left.Hours()/24))
-	}
-	return fmt.Sprintf("%s (%s)", in, t.Format("2006-01-02 15:04"))
-}
-
-// submitDraft is `runq submit dr…`.
-func submitDraft(cmd *cobra.Command, ref string, opts backend.DraftSubmitOptions, jsonOut bool) error {
-	return withBackend(cmd, func(be backend.Backend) error {
-		d, ok := be.(backend.Drafter)
-		if !ok {
-			return errors.New("this backend does not support drafts")
-		}
-		res, err := d.SubmitDraft(cmd.Context(), ref, opts)
-		if err != nil {
-			return err
-		}
-		project, target, source := "", "", ""
-		if detail, err := be.GetJob(cmd.Context(), res.JobID); err == nil && detail != nil {
-			project, target, source = detail.Job.Project, detail.Job.Target, detail.Job.TargetSource
-		}
-		url := ""
-		if project != "" {
-			url = dashboard.JobURL(dashboardBase(cmd.Context(), be), project, res.JobID)
-		}
-		if jsonOut {
-			printJSONOr(cmd, struct {
-				*backend.DraftSubmitResult
-				Target string `json:"target,omitempty"`
-				URL    string `json:"url,omitempty"`
-			}{res, target, url}, func() any {
-				return struct {
-					JobID             string                  `json:"job_id"`
-					TotalTasks        int                     `json:"total_tasks"`
-					DraftID           string                  `json:"draft_id"`
-					AlreadySubmitted  bool                    `json:"already_submitted,omitempty"`
-					Append            *appendJSON             `json:"append,omitempty"`
-					PreflightWarnings []preflight.CheckResult `json:"preflight_warnings,omitempty"`
-					Target            string                  `json:"target,omitempty"`
-					URL               string                  `json:"url,omitempty"`
-				}{res.JobID, res.TotalTasks, res.DraftID, res.AlreadySubmitted, compactAppend(res.Append), res.PreflightWarnings, target, url}
-			})
-			return nil
-		}
-		fmt.Println(submittedLine(res))
-		printPreflightWarnings(os.Stdout, res.PreflightWarnings)
-		if target != "" {
-			fmt.Printf("target: %s (%s)\n", target, source)
-		}
-		printDashboardLink(os.Stdout, url)
-		printGPUHint(cmd.Context(), be)
-		return nil
-	})
+func addGroupingFlags(cmd *cobra.Command) {
+	cmd.Flags().StringArray("shard", nil, "step=N: split each run of the step into N runs (repeatable)")
+	cmd.Flags().StringArray("pack", nil, "step=N: N runs of the step per scheduler job (repeatable)")
 }
 
 func init() {
-	draftCmd.Flags().StringP("project", "p", "", "project (name or id); default: the job file's project:")
-	draftCmd.Flags().StringP("section", "s", "", "section to file the experiment under (must exist)")
-	draftCmd.Flags().StringP("target", "t", "", "execution target override (-t > job.target > project.target)")
-	draftCmd.Flags().String("into", "", "append to this experiment (ex…) instead of creating one; failed cells get a new version, succeeded ones are skipped")
-	draftCmd.Flags().StringArray("rerun", nil, "with --into: run this succeeded cell again (repeatable)")
-	draftCmd.Flags().Bool("rerun-failed", false, "")
-	retireFlag(draftCmd, "rerun-failed", "with --into, failed and killed cells get a new version by default; --rerun <cell> runs a succeeded one again")
-	addJSONFlags(draftCmd, "output JSON (compact: draft, plan table, warnings)")
-	draftPsCmd.Flags().StringP("project", "p", "", "only this project")
-	addJSONFlags(draftPsCmd, "output JSON")
-	draftEditCmd.Flags().StringP("file", "f", "", "the edited draft YAML ('-' = stdin)")
-	addJSONFlags(draftExpireCmd, "output JSON")
-	draftCmd.AddCommand(draftPsCmd, draftEditCmd, draftDiscardCmd, draftExpireCmd)
-	draftCmd.GroupID = groupCore
+	draftCmd.Flags().StringP("project", "p", "", "project (name or pj-…); default: the flow file's project:")
+	draftCmd.Flags().StringP("section", "s", "", "section to file the flow under (must exist); default: section:, else the project's rules")
+	draftCmd.Flags().StringP("target", "t", "", "run on this target instead of the flow file's or the project's")
+	draftCmd.Flags().String("from", "", "run this flow run (fr-…) again")
+	draftCmd.Flags().Bool("all", false, "with --from: every run again, also what succeeded")
+	draftCmd.Flags().StringArray("run", nil, "with --from: this run (tk-…) again although it succeeded, along with the failed ones (repeatable)")
+	addGroupingFlags(draftCmd)
+	addJSONFlags(draftCmd, "output JSON")
+	draftEditCmd.Flags().StringP("file", "f", "", "the new flow file ('-' = stdin)")
+	addGroupingFlags(draftEditCmd)
+	draftEditCmd.Flags().Int("rev", 0, "refuse unless the draft is still at this rev")
+	addJSONFlags(draftEditCmd, "output JSON")
+	draftCmd.AddCommand(draftEditCmd, draftDiscardCmd)
+	draftCmd.GroupID = groupAdvanced
 	rootCmd.AddCommand(draftCmd)
 }
 
@@ -476,7 +356,7 @@ func projectFileWarning(cmd *cobra.Command, project string) string {
 		}
 		sum := sha256.Sum256(data)
 		if hex.EncodeToString(sum[:]) != cfg.SourceSHA {
-			out = fmt.Sprintf("warning: %s changed since project %s was registered; apply it with: runq project %s", cfg.SourcePath, project, utils.ShellQuote(cfg.SourcePath))
+			out = fmt.Sprintf("%s changed since project %s was registered; apply it with: runq project %s", cfg.SourcePath, project, utils.ShellQuote(cfg.SourcePath))
 		}
 		return nil
 	})

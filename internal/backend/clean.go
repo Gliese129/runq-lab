@@ -22,7 +22,7 @@ import (
 // artifacts live on. A resolution error makes the action DB-only; it must
 // never fall through to the client's local filesystem. nil means everything
 // is local (single-lane callers and tests).
-func PerformClean(ctx context.Context, st *store.Store, fsFor func(store.TaskRow) (rfs.FS, error), opts CleanOptions) (*CleanResult, error) {
+func PerformClean(ctx context.Context, st *store.Store, fsFor func(store.Run) (rfs.FS, error), opts CleanOptions) (*CleanResult, error) {
 	tasks, reason, err := collectCleanTargets(ctx, st, opts)
 	if err != nil {
 		return nil, fmt.Errorf("query tasks: %w", err)
@@ -31,7 +31,7 @@ func PerformClean(ctx context.Context, st *store.Store, fsFor func(store.TaskRow
 	// Deduplicate (selectors may overlap).
 	seen := make(map[string]bool)
 	type tagged struct {
-		task   store.TaskRow
+		task   store.Run
 		reason string
 	}
 	var unique []tagged
@@ -53,7 +53,7 @@ func PerformClean(ctx context.Context, st *store.Store, fsFor func(store.TaskRow
 		for _, u := range unique {
 			if why := cleanBlocker(u.task, &u.task); why != "" {
 				if store.IsTerminalTaskStatus(u.task.Status) {
-					held = append(held, CleanSkip{TaskID: u.task.ID, JobID: u.task.JobID, Status: u.task.Status, Reason: why})
+					held = append(held, CleanSkip{TaskID: u.task.ID, JobID: u.task.FlowRunID, Status: u.task.Status, Reason: why})
 				}
 				continue
 			}
@@ -85,7 +85,7 @@ func PerformClean(ctx context.Context, st *store.Store, fsFor func(store.TaskRow
 	if serr != nil {
 		stats = map[string]store.TaskCleanStat{} // preview degrades, never blocks
 	}
-	resolveFS := func(task store.TaskRow) (rfs.FS, error) {
+	resolveFS := func(task store.Run) (rfs.FS, error) {
 		if fsFor == nil {
 			return nil, nil // local semantics
 		}
@@ -106,7 +106,7 @@ func PerformClean(ctx context.Context, st *store.Store, fsFor func(store.TaskRow
 		stat := stats[u.task.ID]
 		preview = append(preview, CleanPreviewItem{
 			TaskID:       u.task.ID,
-			JobID:        u.task.JobID,
+			JobID:        u.task.FlowRunID,
 			Project:      u.task.ProjectName,
 			Status:       u.task.Status,
 			FinishedAt:   finishedUnix,
@@ -119,7 +119,7 @@ func PerformClean(ctx context.Context, st *store.Store, fsFor func(store.TaskRow
 	}
 
 	if opts.Checkpoints {
-		rows := make([]store.TaskRow, 0, len(unique))
+		rows := make([]store.Run, 0, len(unique))
 		for _, u := range unique {
 			rows = append(rows, u.task)
 		}
@@ -145,7 +145,7 @@ func PerformClean(ctx context.Context, st *store.Store, fsFor func(store.TaskRow
 	// Track which tasks had their DB row deleted so we can clean files
 	// in phase 2.
 	type dbDeleted struct {
-		task   store.TaskRow
+		task   store.Run
 		action CleanAction
 	}
 	var deleted []dbDeleted
@@ -156,7 +156,7 @@ func PerformClean(ctx context.Context, st *store.Store, fsFor func(store.TaskRow
 		// absorbing (store.SettledSQL), so the files removed after commit
 		// belong to a version no status write can revive.
 		settled, cutoff := store.SettledSQL(time.Now())
-		res, err := tx.ExecContext(ctx, "DELETE FROM tasks WHERE id = ? AND "+settled, u.task.ID, cutoff)
+		res, err := tx.ExecContext(ctx, "DELETE FROM runs WHERE id = ? AND "+settled, u.task.ID, cutoff)
 		if err != nil {
 			return nil, fmt.Errorf("delete task %q during clean: %w", u.task.ID, err)
 		}
@@ -170,55 +170,55 @@ func PerformClean(ctx context.Context, st *store.Store, fsFor func(store.TaskRow
 		deleted = append(deleted, dbDeleted{u.task, preview[i].Action})
 	}
 
-	// The experiments that lost versions get the same refresh as after an
-	// append or a pick: picks of deleted versions go, every cell selects
-	// among what is left, and the status follows.
-	synced := map[string]bool{}
+	// Every flow run that held a deleted run loses it (and what it read);
+	// a settled flow run left with no runs goes too (only the target's, with
+	// a target filter).
+	touched := map[string]bool{}
 	for _, d := range deleted {
-		if synced[d.task.JobID] {
-			continue
+		rows, err := tx.QueryContext(ctx, `SELECT flow_run_id FROM flow_run_members WHERE run_id = ?`, d.task.ID)
+		if err != nil {
+			return nil, err
 		}
-		synced[d.task.JobID] = true
-		if err := store.SyncJobAfterDeleteTx(ctx, tx, d.task.JobID); err != nil {
-			return nil, fmt.Errorf("refresh job %q during clean: %w", d.task.JobID, err)
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			touched[id] = true
+		}
+		rows.Close()
+		for _, q := range []string{`DELETE FROM flow_run_members WHERE run_id = ?`, `DELETE FROM run_inputs WHERE run_id = ?`} {
+			if _, err := tx.ExecContext(ctx, q, d.task.ID); err != nil {
+				return nil, fmt.Errorf("drop records of run %s during clean: %w", d.task.ID, err)
+			}
 		}
 	}
-
-	// Delete orphan jobs (terminal jobs with no remaining tasks) within the
-	// same tx. The terminal-status guard mirrors store.DeleteOrphanJobs —
-	// never remove pending/running/paused jobs that just haven't spawned
-	// tasks yet. When a target filter is active, only delete orphan jobs
-	// matching that target so `clean --target X` can't accidentally remove
-	// another target's empty terminal jobs.
+	orphanSQL := fmt.Sprintf(`DELETE FROM flow_runs WHERE status IN %s AND NOT EXISTS (SELECT 1 FROM flow_run_members m WHERE m.flow_run_id = flow_runs.id)`,
+		store.TerminalFlowRunStatusesSQL())
 	var res sql.Result
 	if opts.Target != "" {
-		res, err = tx.ExecContext(ctx,
-			fmt.Sprintf("DELETE FROM jobs WHERE status IN %s AND target = ? AND id NOT IN (SELECT DISTINCT job_id FROM tasks)",
-				store.TerminalJobStatusesSQL()),
-			opts.Target)
+		res, err = tx.ExecContext(ctx, orphanSQL+" AND target = ?", opts.Target)
 	} else {
-		res, err = tx.ExecContext(ctx,
-			fmt.Sprintf("DELETE FROM jobs WHERE status IN %s AND id NOT IN (SELECT DISTINCT job_id FROM tasks)",
-				store.TerminalJobStatusesSQL()))
+		res, err = tx.ExecContext(ctx, orphanSQL)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("delete orphan jobs during clean: %w", err)
+		return nil, fmt.Errorf("delete empty flow runs during clean: %w", err)
 	}
 	deletedJobs := int64(0)
 	if res != nil {
-		deletedJobs, err = res.RowsAffected()
-		if err != nil {
-			return nil, fmt.Errorf("count deleted jobs during clean: %w", err)
-		}
-	}
-	for _, q := range append([]string{store.DeleteOrphanBatchesSQL}, store.DeleteOrphanCellsSQL...) {
-		if _, err := tx.ExecContext(ctx, q); err != nil {
-			return nil, fmt.Errorf("delete records of orphan jobs during clean: %w", err)
+		if deletedJobs, err = res.RowsAffected(); err != nil {
+			return nil, fmt.Errorf("count deleted flow runs during clean: %w", err)
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit clean tx: %w", err)
+	}
+	for id := range touched {
+		if _, _, err := st.RefreshFlowRun(ctx, id, false); err != nil && !strings.Contains(err.Error(), "not found") {
+			return nil, fmt.Errorf("refresh flow run %s after clean: %w", id, err)
+		}
 	}
 
 	// ── Phase 2: file deletion (after successful commit) ──
@@ -230,7 +230,7 @@ func PerformClean(ctx context.Context, st *store.Store, fsFor func(store.TaskRow
 	var failures []string
 	type remoteGroup struct {
 		fs   rfs.FS
-		rows []store.TaskRow
+		rows []store.Run
 	}
 	remoteByGeneration := map[string]*remoteGroup{}
 	for _, d := range deleted {
@@ -291,7 +291,7 @@ func PerformClean(ctx context.Context, st *store.Store, fsFor func(store.TaskRow
 // store.SettledSQL inside that statement (the row, once gone, cannot come
 // back); the checkpoints clean keeps the row and re-reads it right before
 // its rm. Settled is absorbing, so nothing can revive it in between.
-func cleanBlocker(selected store.TaskRow, current *store.TaskRow) string {
+func cleanBlocker(selected store.Run, current *store.Run) string {
 	now := time.Now()
 	switch {
 	case current == nil:
@@ -318,8 +318,8 @@ func sourceOrNone(source string) string {
 
 // collectCleanTargets gathers tasks matching the opts selectors.
 // Returns parallel slices of tasks and their selection reasons.
-func collectCleanTargets(ctx context.Context, st *store.Store, opts CleanOptions) ([]store.TaskRow, []string, error) {
-	var tasks []store.TaskRow
+func collectCleanTargets(ctx context.Context, st *store.Store, opts CleanOptions) ([]store.Run, []string, error) {
+	var tasks []store.Run
 	var reasons []string
 
 	if opts.Orphan {
@@ -328,7 +328,7 @@ func collectCleanTargets(ctx context.Context, st *store.Store, opts CleanOptions
 		// this code runs on the
 		// client, where a remote target's path is unobservable and a blind
 		// os.Stat would misclassify every remote task as orphaned.
-		rows, err := st.ListOrphanedTasks(ctx, opts.Target)
+		rows, err := st.ListOrphanedRuns(ctx, opts.Target)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -343,7 +343,7 @@ func collectCleanTargets(ctx context.Context, st *store.Store, opts CleanOptions
 
 	// Exact-set selector: the execute phase of the interactive clean flow.
 	for _, id := range opts.TaskIDs {
-		tk, err := st.GetTask(ctx, id)
+		tk, err := st.GetRun(ctx, id)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -354,7 +354,7 @@ func collectCleanTargets(ctx context.Context, st *store.Store, opts CleanOptions
 	}
 
 	if opts.Archived {
-		rows, err := st.ListArchivedTasks(ctx)
+		rows, err := st.ListArchivedRuns(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -365,7 +365,7 @@ func collectCleanTargets(ctx context.Context, st *store.Store, opts CleanOptions
 	}
 
 	if opts.JobID != "" {
-		rows, err := st.ListTasks(ctx, store.TaskFilter{JobID: opts.JobID})
+		rows, err := st.ListRuns(ctx, store.RunFilter{FlowRunID: opts.JobID})
 		if err != nil {
 			return nil, nil, err
 		}
@@ -376,7 +376,7 @@ func collectCleanTargets(ctx context.Context, st *store.Store, opts CleanOptions
 	}
 
 	if opts.TaskID != "" {
-		t, err := st.GetTask(ctx, opts.TaskID)
+		t, err := st.GetRun(ctx, opts.TaskID)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -389,7 +389,7 @@ func collectCleanTargets(ctx context.Context, st *store.Store, opts CleanOptions
 	// When only --older-than is given (no other selector), fall back to
 	// finished-before-cutoff query — this preserves the original behavior.
 	if !opts.Orphan && !opts.Archived && opts.JobID == "" && opts.TaskID == "" && opts.OlderThan != nil {
-		rows, err := st.ListFinishedTasksBefore(ctx, *opts.OlderThan)
+		rows, err := st.ListFinishedRunsBefore(ctx, *opts.OlderThan)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -405,7 +405,7 @@ func collectCleanTargets(ctx context.Context, st *store.Store, opts CleanOptions
 	// requested compute target so `clean --target X` cannot accidentally
 	// delete tasks from other targets.
 	if opts.Target != "" {
-		var filtered []store.TaskRow
+		var filtered []store.Run
 		var filteredReasons []string
 		for i, t := range tasks {
 			if t.Target == opts.Target {
@@ -427,7 +427,7 @@ func collectCleanTargets(ctx context.Context, st *store.Store, opts CleanOptions
 // SSH stat at preview time would violate the zero-touch selection
 // contract — a remote task with a dir is assumed deletable; rm -rf on an
 // already-gone dir is a harmless no-op.
-func classifyAction(t store.TaskRow, fsys rfs.FS) CleanAction {
+func classifyAction(t store.Run, fsys rfs.FS) CleanAction {
 	if t.TaskDir == "" {
 		return CleanActionDBOnly
 	}
@@ -447,7 +447,7 @@ func classifyAction(t store.TaskRow, fsys rfs.FS) CleanAction {
 // command-line budget). Freed bytes are the LEDGER's estimate
 // (checkpoints + metrics ingest size): honest enough for the summary
 // line, and per-dir du over SSH would cost a round trip per task.
-func cleanRemoteArtifacts(ctx context.Context, fsys rfs.FS, rows []store.TaskRow, stats map[string]store.TaskCleanStat) (int64, []string) {
+func cleanRemoteArtifacts(ctx context.Context, fsys rfs.FS, rows []store.Run, stats map[string]store.TaskCleanStat) (int64, []string) {
 	var paths []string
 	var failures []string
 	freedOf := map[string]int64{} // path → ledger bytes, counted once its rm succeeds
@@ -497,7 +497,7 @@ func cleanRemoteArtifacts(ctx context.Context, fsys rfs.FS, rows []store.TaskRow
 
 // cleanTaskArtifacts removes the task's workspace directory and log file.
 // Returns freed bytes and the first error encountered (if any).
-func cleanTaskArtifacts(t store.TaskRow) (int64, error) {
+func cleanTaskArtifacts(t store.Run) (int64, error) {
 	var freed int64
 	var firstErr error
 	if t.TaskDir != "" {

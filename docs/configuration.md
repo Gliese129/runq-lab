@@ -1,19 +1,16 @@
-# Configuration reference — project.yaml & job.yaml
+# Configuration reference — project.yaml & flow.yaml
 
-A project is a codebase and how it runs; each experiment has its own job file.
+- **project.yaml** is a code base and how it runs: the code directory, the target, the
+  environment, defaults. Registered with `runq project <file>`; runq reads it only then, so
+  run the command again after an edit (`runq draft` warns when the file has changed).
+- **A flow file** (`flows/<name>.yaml`) is one study: steps, what they sweep and read, and
+  the tables they fill.
+- `~/.runq/config.yaml` holds the targets ([hpc.md](./hpc.md)).
+
 One directory may hold several projects (say, training and evaluation with different
-environments): give each its own file (`train.project.yaml`, `eval.project.yaml`) and
-register it with `runq project <file>`. runq reads the file only then: after an
-edit, run `runq project <file>` again (`runq draft` warns when it has changed).
+environments): give each its own file (`train.project.yaml`, `eval.project.yaml`).
 
-- **project.yaml** holds the code directory, source/default target and stable execution defaults.
-- **job.yaml** holds the experiment's command, optional target and overrides, and parameters.
-- The dashboard reads locally recorded state and results, with stop and archive operations.
-  Configure and submit with files and the CLI.
-
-Execution target: **explicit `-t` > job.target > project.target**.
-default_target in ~/.runq/config.yaml never chooses a submission target; queries cover every target unless you pass `-t`.
-The source target remains project.target when execution is overridden.
+A flow runs on `-t` > the flow's `target:` > the project's `target:`.
 
 ## project.yaml
 
@@ -22,13 +19,12 @@ project_name: resnet50
 target: server-a                   # authoritative project filesystem
 targets: [server-a, server-b]      # allowed submit/sync destinations
 working_dir: /home/user/experiments/resnet50   # must exist at submit time
-command: python train.py       # params reach the code via ctx.params; add
-                                # {{args}} or {{lr}} only if the script wants them as flags
-environment:                    # injected into every task; in HPC mode also
+command: python train.py {{args}}   # optional: for steps without a command:
+environment:                    # exported into every run; in HPC mode also
   WANDB_PROJECT: resnet-exp     # prefixed onto the submit command, so
                                 # $VAR references in submit_template resolve
 
-params:                         # optional submission constraints
+params:                         # optional: what each param is
   - {name: lr, type: float}
   - {name: optimizer, type: str, choices: [adam, sgd]}
   - {name: h_rt, type: str, scope: external}  # only the scheduler reads it
@@ -39,18 +35,18 @@ defaults:
   gpus_per_task: 1
 
 setup_command: hf download {{base_model}}   # optional; runs ONCE per submit,
-                                # before anything is persisted; may reference
-                                # fixed params only; failure aborts cleanly
+                                # before anything is persisted; may use the
+                                # flow's shared params; failure aborts
 
-job_name: "rq-{{task_id}}"      # HPC scheduler job name template; exposed to
-                                # submit_template as {{name}}, always sanitized
-                                # (scheduler-safe charset, never digit-first)
+job_name: "rq-{{run_id}}"       # the scheduler job name ({{name}} in submit_template):
+                                # params, {{project}}, {{step}}, {{run_id}},
+                                # {{flow_run_id}}; always sanitized. Shown: the default
 
-# Secrets: <working_dir>/.env is sourced at task start and NEVER stored by
+# Secrets: <working_dir>/.env is sourced at each run's start and NEVER stored by
 # runq (explicit environment: wins). There is no env_file key anymore.
 
 # wandb:                        # optional; runq writes wandb_config.json per
-#   project: my-experiment      # task; the SDK folds it into ctx.wandb_like_cfg
+#   project: my-experiment      # run; the SDK folds it into ctx.wandb_like_cfg
 #   entity: my-team
 #   tags: [vision, baseline]
 #   mode: online
@@ -86,27 +82,20 @@ selected by the whitelist are overwritten and stale selected files are
 deleted, while every other destination file is untouched. `.runq/` and `.git/`
 are never traversed. Symbolic links selected for sync are rejected explicitly.
 
-### command placeholders
+### Params: `scope`, `type`, `choices`
 
-| Placeholder | Expands to |
-|---|---|
-| `{{args}}` | `--key=value` for every param not otherwise consumed |
-| `{{lr}}` (any param name) | that parameter's value, anywhere — even inside quoted strings |
-| `{{project}}`, `{{task_id}}` | identity of the current project / version |
+Any param of a flow may be used without being declared. Declaring one says more about it:
 
-You can mix: `python train.py --lr {{lr}} {{args}}`. Command placeholders are optional:
-parameters not referenced by the command remain in params.json for `ctx.params`.
-Dry-run lists them once as an informational hint. Missing explicit placeholders still fail.
-`{{param.*}}` belongs to scheduler templates, not the command renderer.
+- `scope: experiment` (the default): it makes the cell.
+- `scope: infra`: it reaches the command but only changes how a cell runs (parallelism,
+  GPU memory fraction, workers). A cell stays the same cell when it changes.
+- `scope: external`: only the scheduler reads it (walltime, reservation, node kind). It
+  stays out of the command and of the cell. Params that the target's `submit_template`
+  uses are external by themselves.
+- `type` (`int`, `float`, `bool`) and a nonempty `choices` are checked at the draft.
+- `style: flag` makes `{{args}}` write `--debug_flag` when it is true, and nothing otherwise.
 
-`choices` is always a constraint when nonempty, including in legacy files with `strict: false`.
-Defaults belong in code and are always written out: `ctx.params.get("lr", 1e-3)`
-(a bare `ctx.params.get("lr")` raises), or `ctx.params["lr"]` for a required param.
-params.json contains only supplied values.
-Legacy parameter `default/min/max/include/glob/strict` fields are ignored and no longer written.
-Project command is optional if the experiment provides one. Legacy project `command_template` remains
-readable; specifying both names is an error, and serialization writes only `command`.
-Labels belong in the experiment `name`, not in params.
+Default values belong in code: argparse defaults, or `ctx.params.get("lr", 1e-3)`.
 
 ### Python environments
 
@@ -114,174 +103,160 @@ Labels belong in the experiment `name`, not in params.
 python_env: { type: uv, path: .venv }      # or { type: venv, path: .venv } / { type: conda, name: myenv }
 ```
 
-runq activates it around the version's command. Without `python_env` the command
-runs with whatever `PATH` the version inherits (`environment:`, `setup_command`,
+runq activates it around the run's command. Without `python_env` the command
+runs with whatever `PATH` the run inherits (`environment:`, `setup_command`,
 `.env`); nothing is auto-detected.
 
-## Experiment command
+## flow.yaml
 
 ```yaml
-project: resnet50
-command: python smoke.py
-# target: server-b             # omit for project default; -t wins
-fixed_params: {lr: 0.001, optimizer: adam}
+project: resnet50               # required; runq draft -p overrides it
+section: optimizer study        # an existing section; default: the project's rules, else unsorted
+name: optimizer                 # default: the file's name without .yaml
+description: Does SGD catch up with Adam once the batch size is right?
+target: server-a                # default: the project's
+params: {epochs: 5}             # shared by every step
+env: {OMP_NUM_THREADS: "8"}     # over the project's environment:
+gpus: 1                         # per run; default: the project's gpus_per_task
+timeout: 6h                     # default: the project's
+
+steps:
+  prep:
+    command: python prepare.py --out $RUNQ_OUTPUT_DIR
+  train:
+    into: training              # the table it fills; unique within the flow
+    description: final training loss per recipe
+    tags: [train]
+    baseline: {optimizer: adam, lr: 0.001}   # params that name one cell; default: the first
+    sweep: {optimizer: [adam, sgd], lr: [0.001, 0.01]}
+    command: python train.py --data {{@prep}}/outputs {{args}}
+    params: {epochs: 10}        # over the shared params
+    gpus: 4                     # gpus, timeout and env over the flow's
+  eval:
+    into: evaluation
+    sweep: {run: "@train[*]", split: [val, test]}
+    command: python evaluate.py --ckpt {{run}}/checkpoints/last.json --split {{split}}
+  ready: {wait: ["@train", "@eval"]}
+  report:
+    command: python report.py {{@eval[split=test]}}
+    after: ["@ready"]
 ```
 
-A job-level `preflight:` is ignored with a warning (see Preflight below).
-Resources and environment continue to use `overrides`.
-Preview, preflight and submission use the same effective configuration. Submitted experiments save
-command, execution target, its selection source and the merged project snapshot.
-Cross-target preview reports pending code sync; it checks destination files as they currently exist.
-`runq draft` does not submit or sync; register project changes first with `runq project <file>`.
+Unknown fields are errors. `runq draft <file>` shows the expansion; nothing is
+submitted or synced by it. Annotated files to copy: [examples/](../examples/).
 
-## job.yaml
+### Steps
+
+A step has a `command:` (or uses the project's) and becomes one run per combination of its
+sweep, or a single run without one. With `into:` its runs fill a table, otherwise they
+are in none. `baseline:`, `tags:` and `description:` belong to the table.
+
+A step with only `wait:` is a **join**: it runs nothing, and whoever waits for it waits for
+everything it lists.
+
+### Command placeholders
+
+| Placeholder | Expands to |
+|---|---|
+| `{{lr}}` (any param) | its value, anywhere, even inside quoted strings; a param without a value is an error |
+| `{{args}}` | `--key=value` for every param the command does not name, except external ones |
+| `{{@step}}` | the directory of each run of that step, separated by spaces |
+| `{{@step[lr=0.01]}}` | only the runs with these params: `[lr=0.01, split=[val, test]]`, or `[lr={{lr}}]` for this run's own value |
+| `{{@tk-5e6f7a8b}}` | the directory of a run the project already has |
+
+Every param is also in the run's `params.json` and `ctx.params`, named or not.
+`{{param.x}}` belongs to the target's `submit_template`.
+
+A step that names several runs gets several directories, so `{{@train}}/outputs` is right
+for one run only; for more, pass `{{@train}}` and let the script add the subpath.
+
+### Sweep
+
+A mapping is a grid: the product of its axes. A list of mappings is several grids side by
+side, for values that belong together or rows that do not form a grid:
 
 ```yaml
-project: resnet50
-description: "LR × optimizer sweep with tied batch/worker configs"
-name: lr × optimizer           # display name, free text; `runq rename` changes it
-note: first run                 # optional: why this submission — for --into, what
-                                # it fixes ("OOM: timeout 2h → 4h"); shown next to
-                                # the versions it made
-section: lr ablation            # optional; an existing section (`runq section ls`).
-                                # Omitted: the project's rules decide, else unsorted
-tags: [train, imagenet]         # optional: what cuts across sections (kind of run,
-                                # benchmark); lower-case words. A new experiment's;
-                                # `runq tag <ex…> <tag…>` changes them later
-
-fixed_params:                   # constants for every task (a sweep value of the
-  seed: 42                      # same name overrides). A job with fixed_params
-  data: data/train.jsonl        # and no sweep: is a single task.
-
-sweep:                          # a LIST of blocks; blocks combine via
-  - method: grid                # CROSS-PRODUCT (documented semantics)
-    parameters:
-      lr: [0.001, 0.01, 0.1]    # grid = cartesian product within the block
-      optimizer: [adam, sgd]
-  - method: list                # list = zip 1-to-1; all lists same length.
-    parameters:                 # Use for values that BELONG TOGETHER:
-      batch_size: [32, 64, 128] # (batch, workers), (benchmark, walltime),
-      num_workers: [4, 8, 16]   # (model, its parser)
-# grid(3×2)=6 × list(3) = 18 tasks
-
-overrides:                      # optional per-job overrides of project defaults
-  gpus_per_task: 4
-  env:
-    WANDB_RUN_GROUP: sweep-v2   # runq's default group (the experiment's name)
-                                # and WANDB_TAGS (the sweep keys) yield to yours
+sweep:
+  - {benchmark: [mmlu], h_rt: ["4:00:00"], model: [a, b]}
+  - {benchmark: [gsm8k], h_rt: ["2:00:00"], model: [a, b]}
 ```
 
-### Named cells: `cells:` instead of `sweep:`
+An axis may be a reference, `run: "@train[*]"`: one value per run of that step (a filter
+works here too). The combination then has the experiment params of that run, as columns of
+its own table; an axis of the same name is an error. Two combinations with the same
+experiment params are an error.
 
-An experiment is the table the researcher will compare: a handful of named
-cells, each changing one or two things from a baseline. List them as rows
-instead of a sweep (an experiment has one or the other):
+### Dependencies
 
-```yaml
-project: tij-guru-a1
-name: A1 batch 1
-description: no code change, ~380 node_f h   # shown under the plan table
-baseline: B0                                 # optional; default = first row
-fixed_params: { lr: 0.000001, beta: 0.01, seed: s1, std: on }
-cells:
-  - { cell: B0 }                             # every row = fixed_params + its own keys
-  - { cell: "B0'", seed: s2 }
-  - { cell: R1 lr, lr: 0.000002 }
-  - { cell: R5 Dr.GRPO, std: off, needs_code: [std] }
-```
+Every reference is also a dependency, see [concepts.md](./concepts.md#dependencies).
+`after: ["@step"]` (or `"@tk-…"`) waits without reading anything; use it when the command
+names no directory of the run it has to wait for.
 
-- `cell` (required, unique in the file) names the row: it is the CELL column of
-  `runq ps <ex…>`, the W&B run name, and the cell's identity — the same name in
-  a later `--into` draft is the same cell again (a new version), and must keep
-  its params apart from scheduler-only ones. `needs_code` (optional, param
-  names) notes that the row needs a code change first; the preview lists such
-  rows, and submitting does not wait for them. Neither key becomes a param.
-  The older spelling `tasks:` / `run:` still parses, with a warning.
-- Sweep rows get names too: what differs from the baseline row
-  (`kl=0.1, seed=2`), and `base` for the baseline itself. Scheduler params
-  (`scope: external`, or read by the target's `submit_template`) and infra
-  params (`scope: infra`) are left out of the name, so sweep rows that differ
-  only in them are a plan error.
-- A param's `scope` says what it is to a cell: `experiment` (the default) makes
-  the cell; `infra` reaches the command but only changes how the cell runs
-  (parallelism, GPUs, memory fraction, output directory), so versions of one
-  cell may differ in it; `external` is read only by the scheduler (walltime,
-  reservation, node kind) and stays out of the command. The older spelling
-  `scheduler` means `external`.
-- `runq export <ex…> [-o file]` writes an experiment back in this form —
-  fixed_params from the baseline, each row only what differs, one row per cell
-  from the version it shows. It is a snapshot: runq's ledger keeps the full
-  record (every version, each submission's command).
+### Grouping into scheduler jobs
 
-### Choosing grid vs list
-
-Ask: "does every value of A make sense with every value of B?" Yes → same
-grid block. "Is B *determined by* A (walltime by benchmark, parser by
-model)?" → zip them in one list block. Never flatten a grid×zip structure
-into one giant hand-written zip table — let the blocks express it.
+Not in the file: `runq draft flow.yaml --shard prep=4 --pack eval=8`, or on the draft's
+page. `--shard` splits each run of the step into N, which read `RUNQ_SHARD` (0-based) and
+`RUNQ_NUM_SHARDS`. `--pack` runs N of them one after another in one scheduler job; see
+[hpc.md](./hpc.md#packed-runs).
 
 ## Secrets
 
 Never put tokens in `command` or `environment:`. Put them in
-`working_dir/.env` — sourced at each version's start, never written to the
+`working_dir/.env` — sourced at each run's start, never written to the
 DB, logs, or UIs.
 
 ## Storage layout
 
-Version workspaces live under `<data>/<project_id>/<job_id>/<task_id>/`. `<data>`
-is the target's `data_path` when set, else `<working_dir>/.runq`:
+A run lives in `<data>/<pj-…>/<fr-…>/<tk-…>/`. `<data>` is the target's `data_path` when set,
+else `<working_dir>/.runq`:
 
 ```yaml
 # ~/.runq/config.yaml
 targets:
   - name: tsubame
-    data_path: /gs/bs/tga-xxx/runq   # path on the target; pre-rc6 key: workspace
+    data_path: /gs/bs/tga-xxx/runq   # path on the target
 ```
 
-With `data_path`, `<working_dir>/.runq/<project_id>` links to the project's data
-directory. Project and experiment directories carry an empty `0-<name>` marker. A
-top-level `data_path` still applies to local targets, as a fallback.
+A top-level `data_path` still applies to local targets, as a fallback.
 
-| Path (per version) | What |
+| Path (per run) | What |
 |---|---|
-| `params.json` | the exact sweep-expanded parameters |
-| `metrics.jsonl` | per-step metric stream (SDK `report`) — dashboard curves |
-| `results.jsonl` | result records (SDK `record(metrics, **axes)`) — `runq view --experiment` and the dashboard results view |
-| `links.json` | external pages reported by SDK `runq.link` (e.g. the W&B run) |
-| `results.<producer>.jsonl` | results a scoring script recorded for the version (`runq.experiment()`) |
-| `outputs/` | `RUNQ_OUTPUT_DIR` / `ctx.output_dir` — write training outputs here |
-| `checkpoints/` | `RUNQ_CHECKPOINT_DIR` / `ctx.checkpoint_dir` — stable across retries |
-| (version root) | `WANDB_DIR` / `ctx.wandb_dir` — W&B creates its own `wandb/` under it |
-| `run.sh` / `status.json` | HPC only: generated wrapper + self-reported status |
+| `params.json` | its params |
+| `metrics.jsonl` | curves (SDK `log`) |
+| `results.jsonl` | result rows (SDK `result`) |
+| `results.<producer>.jsonl` | rows another script wrote for it (SDK `read_run` / `experiment`) |
+| `links.json` | external pages (SDK `link`, e.g. the W&B run) |
+| `outputs/` | `RUNQ_OUTPUT_DIR` / `ctx.output_dir` — write outputs here |
+| `checkpoints/` | `RUNQ_CHECKPOINT_DIR` / `ctx.checkpoint_dir` |
+| (the directory itself) | `WANDB_DIR` / `ctx.wandb_dir` — W&B creates its own `wandb/` under it |
+| `run.sh` / `status.json` | the generated wrapper and the status it reports |
 
-To keep version workspaces on bulk storage, set `data_path` on the target (above).
-`RUNQ_OUTPUT_DIR`, `RUNQ_CHECKPOINT_DIR` and `WANDB_DIR` always point into the
-task directory; setting them in `environment:` or `overrides.env` is an error.
+`RUNQ_OUTPUT_DIR`, `RUNQ_CHECKPOINT_DIR` and `WANDB_DIR` always point into the run's
+directory; setting them in `environment:` or `env:` is an error.
 Pass runq's paths to scripts that take an output flag
 (`--output_dir $RUNQ_OUTPUT_DIR`). runq creates the directories on the target
 before submitting; preflight warns when it could not.
 
 ## Preflight
 
-Every `runq draft` and every `runq submit dr…` runs six checks against the
+Every `runq draft` and every `runq submit dr-…` runs six checks against the
 target. They only **warn** — nothing is ever blocked, and there is nothing to
-switch off. They look for deterministic problems; whether the experiment actually runs
-(imports, data, GPUs) is a smoke experiment's question: submit one with small
-`fixed_params` to know.
+switch off. They look for deterministic problems; whether the code actually runs
+(imports, data, GPUs) shows in a short run on an interactive node.
 
 | Check | Warns when |
 |---|---|
 | `entry` | the script the command runs (`*.py` / `*.sh`, relative to `working_dir`) does not exist |
 | `interpreter` | the configured python (`python_env` venv's `bin/python`, an absolute path, or `python` on `PATH` inside the env) is missing or not executable |
-| `env_activation` | `python_env` does not activate in a non-interactive shell — the shell class compute nodes give the version (a conda set up only in `~/.bashrc` fails here) |
-| `data_dirs` | the version data directory's nearest existing parent is not writable |
+| `env_activation` | `python_env` does not activate in a non-interactive shell — the shell class compute nodes give a run (a conda set up only in `~/.bashrc` fails here) |
+| `data_dirs` | the data directory's nearest existing parent is not writable |
 | `huggingface` | a repo listed under `preflight.hf` is not in the target's HF cache (files only; the warning carries the `huggingface-cli download` command) |
 | `shell_syntax` | `bash -n` rejects the generated run.sh or the submit line |
 
 The first five run as one shell on the target (login node for HPC); only the env
 activation takes a second or two. A check that cannot run there (timeout, an
 `hpc: preflight_local: false` target for the activation) reports `skipped`.
-`runq draft` shows every result; `runq submit dr…` prints the warnings (`--json`:
+`runq draft` shows every result; `runq submit dr-…` prints the warnings (`--json`:
 `preflight_warnings`).
 
 ```yaml
@@ -292,9 +267,7 @@ preflight:
 `hf:` is the only key. `preflight.enabled`, `imports` and `extra_run` are retired:
 `runq project <file>` warns and drops them.
 
-## Views and scoring scripts
+## Views
 
-Views are project-scoped YAML files saved with `runq view <file.yaml>`. An experiment's
-`consumers:` key is ignored with a warning: scoring scripts run on their own and
-read the experiment with `runq.experiment()`. See [views.md](views.md). A version runs
-once and is never restarted in place; to run the cell again with `runq draft job.yaml --into <ex…>` (same cell name) — it becomes the cell's next version.
+Views are YAML files saved per project with `runq view <file.yaml>`: see
+[views.md](views.md).

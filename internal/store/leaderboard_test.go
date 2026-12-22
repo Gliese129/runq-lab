@@ -15,24 +15,19 @@ func TestMetricLeaderboard(t *testing.T) {
 	ctx := context.Background()
 
 	if _, err := st.DB().ExecContext(ctx,
-		`INSERT INTO projects(name, config_json) VALUES('p','{}')`); err != nil {
+		`INSERT INTO projects (name, id, config_json) VALUES ('p', 'pj-p', '{}')`); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	job := JobRow{ID: "j", ProjectName: "p", ConfigJSON: "{}", Status: "pending", TotalTasks: 3, CreatedAt: now}
-	mk := func(id, params string) TaskRow {
-		return TaskRow{ID: id, JobID: "j", ProjectName: "p", Command: "c", ParamsJSON: params, Status: "success", EnqueuedAt: now}
+	mk := func(id, params string) Run {
+		return Run{ID: id, ProjectName: "p", Command: "c", ParamsJSON: params, Status: "success", EnqueuedAt: now}
 	}
-	if err := st.InsertJobWithTasks(ctx, &job, []TaskRow{
-		mk("t1", `{"lr":0.1}`), mk("t2", `{"lr":0.2}`), mk("t3", `{"lr":0.3}`),
-	}); err != nil {
-		t.Fatalf("InsertJobWithTasks: %v", err)
-	}
+	seedTable(t, st, "j", mk("t1", `{"lr":0.1}`), mk("t2", `{"lr":0.2}`), mk("t3", `{"lr":0.3}`))
 	// t1: loss {0.3, 0.2} → min 0.2, max 0.3.  t2: loss 0.5.  t3: no loss metric.
 	// (summary era: the streaming reduction already produced min/max.)
 	if err := st.MergeMetricSummaries(ctx, []MetricSummaryRow{
-		{TaskID: "t1", JobID: "j", Key: "loss", Min: 0.2, Max: 0.3, Last: 0.2, LastTS: 2, Count: 2},
-		{TaskID: "t2", JobID: "j", Key: "loss", Min: 0.5, Max: 0.5, Last: 0.5, LastTS: 1, Count: 1},
+		{RunID: "t1", ExperimentID: "j", Key: "loss", Min: 0.2, Max: 0.3, Last: 0.2, LastTS: 2, Count: 2},
+		{RunID: "t2", ExperimentID: "j", Key: "loss", Min: 0.5, Max: 0.5, Last: 0.5, LastTS: 1, Count: 1},
 	}); err != nil {
 		t.Fatal(err)
 	}

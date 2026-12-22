@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -34,6 +35,7 @@ func TestSaveGlobalPreservesCommentsAndHPC(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.DefaultTarget = "a"
+	cfg.SSHFilesystemAliases = map[string][]string{"login.example.org": {"64:ff9b::c000:207"}}
 	if err := SaveGlobal(cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -48,6 +50,13 @@ func TestSaveGlobalPreservesCommentsAndHPC(t *testing.T) {
 	}
 	if !strings.Contains(text, "hpc:") || !strings.Contains(text, "legacy") {
 		t.Errorf("unmanaged hpc section lost:\n%s", text)
+	}
+	after, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aliases := after.SSHFilesystemAliases["login.example.org"]; !slices.Equal(aliases, []string{"64:ff9b::c000:207"}) {
+		t.Errorf("SSH filesystem aliases after saving = %v", aliases)
 	}
 }
 

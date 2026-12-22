@@ -60,6 +60,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, type Component } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { ChartSpec, ViewResult } from '@/types/views'
+import { usePreferences } from '@/composables/usePreferences'
 import { useSnackbar } from '@/composables/useSnackbar'
 import { PAPER_THEME, screenTheme, type WidthPreset } from './chartGeom'
 import ChartThemeScope from './ChartThemeScope.vue'
@@ -139,7 +140,12 @@ const tip = computed(() => {
 })
 
 // Small multiples need the room of a double column.
-const width = ref<WidthPreset>(props.spec.facet ? 'double' : 'single')
+const { getChartWide, setChartWide } = usePreferences()
+const widthKey = computed(() => `${props.project}/${props.view || props.result.name}/${props.index}:${props.spec.template}:${chartName.value}`)
+const width = computed<WidthPreset>({
+  get: () => (getChartWide(widthKey.value) ?? !!props.spec.facet ? 'double' : 'single'),
+  set: (w) => setChartWide(widthKey.value, w === 'double'),
+})
 const chart = ref<{ svg: SVGSVGElement | null } | null>(null)
 
 const fileBase = computed(() => `${props.view || props.result.name}-${props.index + 1}-${props.spec.template}`)

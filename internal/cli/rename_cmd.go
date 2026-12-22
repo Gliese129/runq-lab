@@ -9,33 +9,24 @@ import (
 )
 
 var renameCmd = &cobra.Command{
-	Use:   "rename <jb…|pj…|project-name> <new-name>",
-	Short: "Rename an experiment or a project (ids never change)",
-	Long: `Rename a job or a project. Both are "immutable id + renamable name":
-the id keeps naming directories and links, so a rename moves nothing.
+	Use:   "rename <pj-… | project-name> <new-name>",
+	Short: "Rename a project (its id never changes)",
+	Long: `Rename a project. Its id goes on naming directories and links, so nothing
+moves. Set project_name: in project.yaml to the new name too, or the next
+'runq project' refuses the file.
 
-A job reference is its id or a unique id prefix (jb…). Anything else is a
-project: its id, a unique id prefix (pj…), or its current name.`,
-	Example: `  runq rename jb7817 "A1 原始基线"
-  runq rename pj3f2a kl-ablation
+Flows and tables are named by the flow file (name:, into:): a new name there
+is a new flow or table, with no history to reuse.`,
+	Example: `  runq rename pj-3f2a kl-ablation
   runq rename tij-slime-guru-a1-tmp tij-guru-a1`,
 	Args: cobra.ExactArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		ref, newName := args[0], strings.TrimSpace(args[1])
+		if k := kindOf(ref); k != refProject && k != refName {
+			return fmt.Errorf("rename takes a project (pj-… or its name); %s is %s, named by its flow file (name:, into:)", ref, k)
+		}
 		return withBackend(cmd, func(be backend.Backend) error {
 			ctx := cmd.Context()
-			if isExperimentRef(ref) {
-				renamer, ok := be.(backend.JobRenamer)
-				if !ok {
-					return fmt.Errorf("this backend cannot rename experiments")
-				}
-				id, err := renamer.RenameJob(ctx, ref, newName)
-				if err != nil {
-					return err
-				}
-				fmt.Printf("experiment %s renamed to %q\n", id, newName)
-				return nil
-			}
 			before, err := be.GetProject(ctx, ref)
 			if err != nil {
 				return err
@@ -50,6 +41,6 @@ project: its id, a unique id prefix (pj…), or its current name.`,
 }
 
 func init() {
-	renameCmd.GroupID = groupManagement
+	renameCmd.GroupID = groupSetup
 	rootCmd.AddCommand(renameCmd)
 }

@@ -194,9 +194,8 @@ def test_result_refuses_mixed_series_and_scalars(clean_env, tmp_path, monkeypatc
 
 
 def test_version_result_takes_series(clean_env, tmp_path):
-    from runq._job import _task
-    v = _task(tmp_path, {"id": "tk1", "task_dir": str(tmp_path / "tk1")}, "score")
-    (tmp_path / "tk1").mkdir()
+    (tmp_path / "params.json").write_text("{}")
+    v = runq.read_run(tmp_path, producer="score")
     v.result({"pass": stats.pass_at_k(np.ones((2, 2), bool))}, section="s")
     assert [r["axes"]["k"] for r in _lines(v.results_file)] == [1, 2]
 
@@ -245,14 +244,14 @@ def test_unlinked_log_does_not_forward_and_result_is_not_mirrored(clean_env, tmp
 
 def test_link_writes_where_the_results_are(clean_env, tmp_path, monkeypatch):
     monkeypatch.setenv("RUNQ_TASK_ID", "tk1")
-    monkeypatch.setenv("RUNQ_EXPERIMENT_ID", "ex9")
-    monkeypatch.setenv("RUNQ_CELL", "A1")
+    monkeypatch.setenv("RUNQ_EXPERIMENT_ID", "ex-9")
+    monkeypatch.setenv("RUNQ_CELL_NUMBER", "3")
     monkeypatch.setenv("RUNQ_VERSION", "2")
     monkeypatch.setenv("RUNQ_METRICS_FILE", str(tmp_path / "metrics.jsonl"))
     runq.context()
     run = FakeRun()
     runq.link("wandb", run)
-    assert run.summary == {"runq": "ex9/A1@v2"}
+    assert run.summary == {"runq": "ex-9/#3@v2"}
     monkeypatch.setenv("RUNQ_RESULTS_URL", "http://127.0.0.1:8077/#/projects/p/ex9")
     runq.link("wandb", run)
     assert run.summary == {"runq": "http://127.0.0.1:8077/#/projects/p/ex9"}

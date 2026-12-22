@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import type { JobSummary } from '@/types/api'
+import type { FlowRunSummary } from '@/types/api'
 import { isStale, lastReads, staleTargets } from './freshness'
 
 const job = (target: string, status: string, stale: boolean, refreshed_at?: number) =>
-  ({ target, status, stale, refreshed_at }) as JobSummary
+  ({ target, status, stale, refreshed_at }) as FlowRunSummary
 
 describe('freshness', () => {
   it('marks only live experiments the backend calls stale', () => {

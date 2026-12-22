@@ -77,7 +77,7 @@ type Backend struct {
 	Cfg *config.TargetConfig
 	// Generation stamps the tasks this lane submits (its config's semantic
 	// hash, or the user config's for a synthesized local lane); Location
-	// is the filesystem they land on (config.FilesystemID).
+	// is the filesystem they land on (config.FilesystemIDs).
 	Generation string
 	Location   string
 	// Scope is this lane's generation-ownership predicate (RQ-75): EVERY
@@ -94,6 +94,12 @@ type Backend struct {
 	// (retry, slot release, queue). nil = legacy direct-DB-write mode, used
 	// by tests and any path not yet running under a per-target scheduler.
 	Finisher TaskFinisher
+
+	// Upstreams, when set, gives each run its upstream runs: Launch then
+	// queues a run behind them natively or holds it in runq's queue
+	// (deps.go). nil = every run submits on its own.
+	Upstreams UpstreamSource
+	depGate   depGate
 
 	// HOME restoration (RQ-76 ①): the login node's absolute $HOME,
 	// resolved ONCE per lane and baked into run.sh as `export HOME=...`
@@ -324,15 +330,16 @@ func (b *Backend) doneDir() string {
 // rowToTask builds the minimal scheduler.Task that FinishTask needs from a
 // store row. Only lifecycle-relevant fields are populated (retry decision,
 // queue/job bookkeeping) — this is a projection, not a full rehydration.
-func rowToTask(tk store.TaskRow) *scheduler.Task {
+func rowToTask(tk store.Run) *scheduler.Task {
 	return &scheduler.Task{
 		ID:      tk.ID,
-		JobID:   tk.JobID,
+		JobID:   tk.FlowRunID,
 		TaskDir: tk.TaskDir,
 		LogPath: tk.LogPath,
 		// Informational only (restore/display); staleness is handled by
 		// lifecycleMu serialization, not by id comparison.
 		ExternalID: tk.ExternalID,
+		SchedJobID: tk.SchedJobID,
 	}
 }
 
@@ -352,14 +359,15 @@ func (b *Backend) refreshJobStatus(ctx context.Context, jobID string) error {
 	// Deliberately UNscoped (review round 3): the job aggregate must see
 	// ALL generations' tasks — a lane judging terminality from only its
 	// own subset would close a job whose other-generation tasks still run.
-	status, tasks, err := b.Store.RefreshJob(ctx, jobID, false)
+	status, tasks, err := b.Store.RefreshFlowRun(ctx, jobID, false)
 	if err != nil {
 		return err
 	}
-	if store.IsTerminalJobStatus(status) {
+	if store.IsTerminalFlowRunStatus(status) {
 		b.measureJobLater(ctx, jobID, tasks)
 	}
-	return nil
+	// Later flow runs that reused these runs move with them.
+	return b.Store.RefreshReusers(ctx, jobID)
 }
 
 // nowUnix is a seam for tests; production uses the wall clock.

@@ -25,7 +25,7 @@ func TestLaunchUntrackedMarksUnknown(t *testing.T) {
 	if qt := q.Get(task.ID); qt == nil || qt.Status != StatusUnknown {
 		t.Fatalf("queue status = %v, want unknown", qt)
 	}
-	row, _ := s.store.GetTask(context.Background(), task.ID)
+	row, _ := s.store.GetRun(context.Background(), task.ID)
 	if !strings.Contains(row.FailureDetail, "interrupted mid-flight") {
 		t.Errorf("failure_detail missing cause: %q", row.FailureDetail)
 	}
@@ -50,7 +50,7 @@ func TestUnknownSettledByVerdict(t *testing.T) {
 	if got := taskStatus(t, s, task.ID); got != "success" {
 		t.Fatalf("db status = %q, want success", got)
 	}
-	row, _ := s.store.GetTask(context.Background(), task.ID)
+	row, _ := s.store.GetRun(context.Background(), task.ID)
 	if row.FailureDetail != "" {
 		t.Errorf("stale submit evidence survived into terminal: %q", row.FailureDetail)
 	}
@@ -71,7 +71,7 @@ func TestTransientLaunchLeavesVisibleNote(t *testing.T) {
 	if got := taskStatus(t, s, task.ID); got != "pending" {
 		t.Fatalf("db status = %q, want pending (transient must requeue)", got)
 	}
-	row, _ := s.store.GetTask(context.Background(), task.ID)
+	row, _ := s.store.GetRun(context.Background(), task.ID)
 	if !strings.Contains(row.FailureDetail, "i/o timeout") ||
 		!strings.Contains(row.FailureDetail, "retry") {
 		t.Errorf("transient note missing/wrong: %q", row.FailureDetail)
@@ -125,7 +125,7 @@ func TestRejectedStillFailsPermanently(t *testing.T) {
 	if got := taskStatus(t, s, task.ID); got != "failed" {
 		t.Fatalf("db status = %q, want failed", got)
 	}
-	row, _ := s.store.GetTask(context.Background(), task.ID)
+	row, _ := s.store.GetRun(context.Background(), task.ID)
 	if !strings.Contains(row.FailureDetail, "invalid group") {
 		t.Errorf("rejection evidence missing: %q", row.FailureDetail)
 	}

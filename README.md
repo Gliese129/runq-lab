@@ -1,26 +1,27 @@
 # runq-lab
 
-Run ablation sweeps on HPC clusters — built to be driven by AI agents.
+Run ablation studies on HPC clusters — built to be driven by AI agents.
 
 ![runq overview poster](assets/poster-en.png)
 
 ## What it is
 
-You (or your coding agent) describe an experiment in a small `job.yaml`;
-runq expands the sweep, submits one scheduler job per cell, tracks every version,
-and keeps each cell's log, params and outputs together. The researcher watches
-a dashboard; the agent drives the CLI.
+You (or your coding agent) describe a study in one flow file: the steps
+(prepare → train → eval → report), what each sweeps, and which table it fills.
+runq expands it, hands the whole chain to the scheduler in order, and keeps
+every run's log, params and outputs together. The researcher watches a
+dashboard; the agent drives the CLI.
 
-- **A project is a code base. An experiment is one experiment.** Smoke tests, resumes,
-  a different reservation — each is just another `job.yaml` (it can carry its
-  own `command` and `target`), not another project.
-- **No plumbing for ablation axes.** Every swept value is written to the
-  version's `params.json`; training code reads it with `ctx.params.get("kl", 0.0)`.
-  Defaults live in your code. Delete the few `runq` lines before publishing
-  and nothing else changes.
-- **No wrapper scripts.** Environment, setup commands, output/checkpoint
-  directories, retries, cross-machine code sync and scheduler resources are
-  declared in YAML, so the command stays `python train.py`.
+- **A table is the unit.** You say which table a step fills; runq keeps its
+  cells, and for every number which run it came from and what that run read.
+- **Edit the file, draft it again.** A new seed, a missing baseline or a
+  failed cell is the same file: runq reuses what succeeded and runs the rest.
+- **References are dependencies.** `{{@train}}` in a command is that run's
+  directory, and makes the step wait for it. The cluster holds the chain, so it
+  moves on while your computer is off.
+- **No wrapper scripts.** Environment, setup commands, output and checkpoint
+  directories, cross-machine code sync and scheduler resources are declared in
+  YAML, so the command stays `python train.py --kl 0.1`.
 - **Cheap for agents.** One way to do each thing, `--json` everywhere,
   `runq draft` previews for free, `runq logs --grep` returns only matching lines,
   and a built-in skill (`runq skill install`) teaches the rules.
@@ -78,33 +79,44 @@ defaults: { gpus_per_task: 2, timeout: 12h }
 ```
 
 ```yaml
-# job.yaml — one experiment
+# flows/kl.yaml — one study
 project: grpo
-name: kl ablation
-fixed_params: { model: qwen3-8b }
-sweep:
-  - method: grid
-    parameters: { kl: [0.0, 0.05, 0.1], seed: [1, 2] }   # 6 tasks
+params: { group: my-group, node_kind: node_f, h_rt: "12:00:00" }   # read by qsub
+steps:
+  train:
+    into: train                                    # the table its cells fill
+    sweep: { kl: [0.0, 0.05, 0.1], seed: [1, 2] }  # 6 cells
+    command: python train.py --kl {{kl}} --seed {{seed}}
+  eval:
+    into: eval
+    params: { node_kind: node_q, h_rt: "1:00:00" }
+    sweep: { run: "@train[*]", bench: [math, code] }   # 12 cells; each waits for its train run
+    command: python eval.py --ckpt {{run}}/checkpoints/last --bench {{bench}}
 ```
 
 ```bash
 runq project project.yaml
-runq draft job.yaml                    # the plan: tasks, target, rendered command → dr… (nothing submitted)
-runq submit dr… --json                 # {"job_id": "ex…", "total_tasks": 6}
-runq ps <job_id> --json --fresh        # task states
-runq logs <task_id> --grep 'loss' -n 20
-runq kill <job_id>
+runq draft flows/kl.yaml               # the plan: graph, what runs and why → dr-… (nothing submitted)
+runq submit dr-… --note "first pass"   # → fr-…, the flow run
+runq ps fr-…                           # each run: status, what it waits on
+runq logs tk-… --grep 'loss' -n 20
+runq show ex-…                         # the table
+runq draft --from fr-…                 # the failed part again
+runq kill fr-…
 ```
 
 ```python
 # train.py
-import runq
+import argparse, runq
+p = argparse.ArgumentParser()
+p.add_argument("--kl", type=float, default=0.0)
+p.add_argument("--seed", type=int, default=0)
+args = p.parse_args()
 ctx = runq.context()
-kl = ctx.params.get("kl", 0.0)          # default lives in code
 ...
-runq.log({"loss": loss}, step=step)  # dashboard curves
-runq.result({"acc": acc}, kl=kl, seed=ctx.params.get("seed", 0))  # one comparable row per cell
-# write outputs to ctx.output_dir, checkpoints to ctx.checkpoint_dir (kept across retries)
+runq.log({"loss": loss}, step=step)            # dashboard curves
+runq.result({"acc": acc}, section="val")       # the row the table shows
+# write outputs to ctx.output_dir, checkpoints to ctx.checkpoint_dir
 ```
 
 Walkthrough: [docs/getting-started.md](./docs/getting-started.md) ·
@@ -113,45 +125,43 @@ HPC details (templates, reservations, sync): [docs/hpc.md](./docs/hpc.md)
 ## Everyday commands
 
 ```bash
-runq draft job.yaml · runq submit dr…  # plan / submit
-runq ps [job_id] --json [--fresh]     # jobs, or one job's tasks
-runq show <task_id>                   # status, failure evidence (JSON; --detail: command, dirs)
-runq logs <task_id> --no-follow -n 200
-runq logs <task_id> --grep '<regex>' -n 20
-runq view --experiment <job_id> --json       # rows written by runq.result
-runq kill <task_id|job_id>
-runq draft job.yaml                  # after fixing a failed task, plan and submit a new one
-runq clean --experiment <job_id> --show      # preview; deletion is irreversible
+runq draft flow.yaml · runq submit dr-…    # plan / submit
+runq ps [fr-…] [--json] [--fresh]         # flow runs, or the runs of one
+runq show fr-… | ex-… | tk-…              # graph and failures | table | one run
+runq wait fr-… --max 8h --json            # until something changes, fails or ends
+runq logs tk-… --grep '<regex>' -n 20
+runq view --experiment ex-…               # rows written by runq.result
+runq draft --from fr-…                    # run the failed part again
+runq kill fr-…                            # stop a flow run
+runq clean --run tk-… --show              # preview; deletion is irreversible
 ```
 
-Structured commands provide JSON output. Experiment IDs look like `ex…`, versions `tk…`.
-Reusable progress/paper tables and scoring scripts: [views and runq.experiment()](docs/views.md).
+Every id says what it is: `fr-…` flow run, `tk-…` run, `ex-…` table, `dr-…` draft,
+`pj-…` project. Progress and paper tables: [docs/views.md](docs/views.md).
 Full reference: [docs/cli.md](./docs/cli.md)
 
 ## For agents
 
 Run `runq skill install` once per machine. The short version:
 
-- Plan with `runq draft`, then `runq submit dr…` when it matches.
-- Express variations of an experiment as job files under the existing project.
-- Check state with one `runq ps <job> --json` when there is a reason to look.
-- From tool calls, read logs with `--no-follow` or `--grep`.
+- Plan with `runq draft`, then `runq submit dr-…` when it runs what you meant.
+- Grow a study by editing its flow file; a new question is a new flow file.
+- Check state with one `runq ps fr-… --json` when there is a reason to look, and wait
+  with `runq wait`.
 - When runq and the scheduler disagree, report "unconfirmed" with both observations.
-- Declare environment, directories, retries and sync in YAML so the command stays
-  `python train.py`.
 - Look at real outputs (generations, losses) before reporting a rate or widening a sweep.
-- Keep experiment files together and edit or parametrize them rather than copying.
 
 ## Documentation
 
 | Doc | What |
 |---|---|
-| [docs/getting-started.md](./docs/getting-started.md) | First sweep end to end |
-| [docs/concepts.md](./docs/concepts.md) | Projects, experiments, versions, targets, the service |
-| [docs/configuration.md](./docs/configuration.md) | project.yaml / job.yaml reference |
+| [docs/getting-started.md](./docs/getting-started.md) | First study end to end |
+| [docs/concepts.md](./docs/concepts.md) | Projects, flows, tables, cells, runs, reuse, the service |
+| [docs/configuration.md](./docs/configuration.md) | project.yaml / flow.yaml reference |
 | [docs/hpc.md](./docs/hpc.md) | HPC targets, templates, reservations, sync |
 | [docs/cli.md](./docs/cli.md) | Every command and flag |
 | [docs/sdk_reference.md](./docs/sdk_reference.md) | Python SDK |
+| [docs/views.md](./docs/views.md) | Progress and paper tables, charts |
 | [examples/](./examples/) | Annotated configs |
 | [CHANGELOG.md](./CHANGELOG.md) | What changed per release |
 

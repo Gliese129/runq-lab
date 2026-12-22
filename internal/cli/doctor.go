@@ -36,7 +36,7 @@ import (
 // cp 到 HPC 的二进制在登录节点上查的就是登录节点。mode 二分已死。
 
 func init() {
-	doctorCmd.GroupID = groupDiag
+	doctorCmd.GroupID = groupSetup
 	rootCmd.AddCommand(doctorCmd)
 }
 

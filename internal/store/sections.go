@@ -14,15 +14,11 @@ import (
 	"github.com/gliese129/runq-lab/internal/utils"
 )
 
-// Sections organize a project's jobs (rc6). They carry no execution config.
-// "unsorted" is virtual (section_id NULL); "smoke" is a real, built-in row
-// created per project together with a default `name: *smoke*` rule.
-const (
-	SectionUnsorted = "unsorted"
-	SectionSmoke    = "smoke"
-)
+// Sections organize a project's flows. They carry no execution config.
+// SectionUnsorted is the one every project has; it is virtual (no row).
+const SectionUnsorted = "unsorted"
 
-// Rule kinds: match the job name, or the job file path as passed to submit.
+// Rule kinds: match the flow's name, or its file's path as passed to submit.
 const (
 	RuleName = "name"
 	RulePath = "path"
@@ -39,7 +35,7 @@ type Section struct {
 	ID      string        `json:"id,omitempty"` // "" for unsorted
 	Name    string        `json:"name"`
 	Builtin bool          `json:"builtin"`
-	Jobs    int           `json:"jobs"`
+	Flows   int           `json:"flows"`
 	Rules   []SectionRule `json:"rules,omitempty"`
 }
 
@@ -59,31 +55,6 @@ func (s *Store) projectID(ctx context.Context, project string) (string, error) {
 	return id.String, err
 }
 
-// ensureSmoke creates the built-in smoke section (and its default rule) the
-// first time a project needs it. Deleting the rule later sticks: the rule
-// is only created together with the section.
-func (s *Store) ensureSmoke(ctx context.Context, projectID string) error {
-	var n int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sections WHERE project_id = ? AND builtin = ?`, projectID, SectionSmoke).Scan(&n); err != nil || n > 0 {
-		return err
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	id := "sc" + utils.GenerateID()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO sections (id, project_id, name, builtin, position, created_at) VALUES (?, ?, ?, ?, 0, ?)`,
-		id, projectID, SectionSmoke, SectionSmoke, time.Now().Unix()); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO section_rules (project_id, section_id, kind, pattern, position) VALUES (?, ?, ?, ?, 0)`,
-		projectID, id, RuleName, "*smoke*"); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
 // ListSections returns unsorted first, then the project's sections in
 // order, each with its job count and rules.
 func (s *Store) ListSections(ctx context.Context, project string) ([]Section, error) {
@@ -91,17 +62,14 @@ func (s *Store) ListSections(ctx context.Context, project string) ([]Section, er
 	if err != nil {
 		return nil, err
 	}
-	if err := s.ensureSmoke(ctx, pid); err != nil {
-		return nil, err
-	}
-	// counts are of live (unarchived) experiments, as the section tabs list
+	// counts are of live (unarchived) flows
 	var unsorted int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE project_name = ? AND (section_id IS NULL OR section_id = '') AND archived_at IS NULL`, project).Scan(&unsorted); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM flows WHERE project_id = ? AND section_id = '' AND archived_at IS NULL`, pid).Scan(&unsorted); err != nil {
 		return nil, err
 	}
-	out := []Section{{Name: SectionUnsorted, Builtin: true, Jobs: unsorted}}
+	out := []Section{{Name: SectionUnsorted, Builtin: true, Flows: unsorted}}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT s.id, s.name, s.builtin != '', (SELECT COUNT(*) FROM jobs j WHERE j.section_id = s.id AND j.archived_at IS NULL)
+		SELECT s.id, s.name, (SELECT COUNT(*) FROM flows f WHERE f.section_id = s.id AND f.archived_at IS NULL)
 		FROM sections s WHERE s.project_id = ? ORDER BY s.position, s.created_at, s.name`, pid)
 	if err != nil {
 		return nil, err
@@ -109,7 +77,7 @@ func (s *Store) ListSections(ctx context.Context, project string) ([]Section, er
 	index := map[string]int{}
 	for rows.Next() {
 		var sec Section
-		if err := rows.Scan(&sec.ID, &sec.Name, &sec.Builtin, &sec.Jobs); err != nil {
+		if err := rows.Scan(&sec.ID, &sec.Name, &sec.Flows); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -164,9 +132,6 @@ func (s *Store) CreateSection(ctx context.Context, project, name string) (*Secti
 	if err != nil {
 		return nil, err
 	}
-	if err := s.ensureSmoke(ctx, pid); err != nil {
-		return nil, err
-	}
 	var pos int
 	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(position), 0) + 1 FROM sections WHERE project_id = ?`, pid).Scan(&pos)
 	id := "sc" + utils.GenerateID()
@@ -185,9 +150,6 @@ func (s *Store) CreateSection(ctx context.Context, project, name string) (*Secti
 func (s *Store) OrderSections(ctx context.Context, project string, names []string) error {
 	pid, err := s.projectID(ctx, project)
 	if err != nil {
-		return err
-	}
-	if err := s.ensureSmoke(ctx, pid); err != nil {
 		return err
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT id, name FROM sections WHERE project_id = ?`, pid)
@@ -230,16 +192,14 @@ func (s *Store) OrderSections(ctx context.Context, project string, names []strin
 	return tx.Commit()
 }
 
-// RemoveSection deletes a non-built-in section; its jobs become unsorted
+// RemoveSection deletes a section; its flows become unsorted
 // and its rules go with it.
 func (s *Store) RemoveSection(ctx context.Context, project, name string) (int, error) {
 	id, err := s.ResolveSection(ctx, project, name)
 	if err != nil {
 		return 0, err
 	}
-	var builtin string
-	_ = s.db.QueryRowContext(ctx, `SELECT builtin FROM sections WHERE id = ?`, id).Scan(&builtin)
-	if id == "" || builtin != "" {
+	if id == "" {
 		return 0, fmt.Errorf("section %q is built in and cannot be removed", name)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -247,7 +207,7 @@ func (s *Store) RemoveSection(ctx context.Context, project, name string) (int, e
 		return 0, err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `UPDATE jobs SET section_id = NULL WHERE section_id = ?`, id)
+	res, err := tx.ExecContext(ctx, `UPDATE flows SET section_id = '' WHERE section_id = ?`, id)
 	if err != nil {
 		return 0, err
 	}
@@ -344,9 +304,6 @@ func (s *Store) MatchSection(ctx context.Context, project, jobName, sourcePath s
 	if err != nil {
 		return "", nil, err
 	}
-	if err := s.ensureSmoke(ctx, pid); err != nil {
-		return "", nil, err
-	}
 	rules, err := s.listRules(ctx, pid)
 	if err != nil {
 		return "", nil, err
@@ -411,65 +368,70 @@ func globRegexp(pattern string) (*regexp.Regexp, error) {
 	return re, nil
 }
 
-// SetJobSection moves jobs (ids or unique prefixes) of one project into
-// section ("unsorted" clears it). Returns the resolved job ids.
-func (s *Store) SetJobSection(ctx context.Context, section string, refs []string) ([]string, error) {
-	var ids []string
-	project := ""
-	for _, ref := range refs {
-		j, err := s.ResolveJobRef(ctx, ref)
-		if err != nil {
-			return nil, err
-		}
-		if project != "" && j.ProjectName != project {
-			return nil, fmt.Errorf("jobs %s and %s belong to different projects; move them separately", ids[0], j.ID)
-		}
-		project = j.ProjectName
-		ids = append(ids, j.ID)
-	}
-	if len(ids) == 0 {
-		return nil, fmt.Errorf("no jobs given")
-	}
-	sid, err := s.ResolveSection(ctx, project, section)
+// MoveFlow moves a flow (named by its section and name) to another
+// section ("unsorted" = none). Flows are referred to by section + name, so
+// a flow of the same name may not already sit in the destination.
+func (s *Store) MoveFlow(ctx context.Context, project, fromSection, name, toSection string) error {
+	pid, err := s.projectID(ctx, project)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	for _, id := range ids {
-		if _, err := s.db.ExecContext(ctx, `UPDATE jobs SET section_id = ? WHERE id = ?`, nullIfEmpty(sid), id); err != nil {
-			return nil, err
+	from, err := s.ResolveSection(ctx, project, fromSection)
+	if err != nil {
+		return err
+	}
+	to, err := s.ResolveSection(ctx, project, toSection)
+	if err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE flows SET section_id = ? WHERE project_id = ? AND section_id = ? AND name = ?`, to, pid, from, name)
+	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return fmt.Errorf("section %q already has a flow named %q", toSection, name)
 		}
+		return err
 	}
-	return ids, nil
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("no flow %q in section %q of %s: %w", name, fromSection, project, ErrRefNotFound)
+	}
+	return nil
 }
 
-// SortUnsorted re-applies the project's rules to its unsorted jobs (by
-// name; job file paths are not recorded). Returns how many moved.
+// SortUnsorted re-applies the project's rules to its unsorted flows (by
+// name and file path). Returns how many moved.
 func (s *Store) SortUnsorted(ctx context.Context, project string) (int, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, COALESCE(note, '') FROM jobs WHERE project_name = ? AND (section_id IS NULL OR section_id = '')`, project)
+	pid, err := s.projectID(ctx, project)
 	if err != nil {
 		return 0, err
 	}
-	type pending struct{ id, name string }
-	var jobs []pending
+	rows, err := s.db.QueryContext(ctx, `SELECT id, name, source_path FROM flows WHERE project_id = ? AND section_id = ''`, pid)
+	if err != nil {
+		return 0, err
+	}
+	type pending struct{ id, name, path string }
+	var flows []pending
 	for rows.Next() {
 		var p pending
-		if err := rows.Scan(&p.id, &p.name); err != nil {
+		if err := rows.Scan(&p.id, &p.name, &p.path); err != nil {
 			rows.Close()
 			return 0, err
 		}
-		jobs = append(jobs, p)
+		flows = append(flows, p)
 	}
 	rows.Close()
 	moved := 0
-	for _, j := range jobs {
-		sid, _, err := s.MatchSection(ctx, project, j.name, "")
+	for _, f := range flows {
+		sid, _, err := s.MatchSection(ctx, project, f.name, f.path)
 		if err != nil {
 			return moved, err
 		}
 		if sid == "" {
 			continue
 		}
-		if _, err := s.db.ExecContext(ctx, `UPDATE jobs SET section_id = ? WHERE id = ?`, sid, j.id); err != nil {
+		if _, err := s.db.ExecContext(ctx, `UPDATE flows SET section_id = ? WHERE id = ?`, sid, f.id); err != nil {
+			if strings.Contains(err.Error(), "UNIQUE") {
+				continue // a flow of that name already sits there: leave it unsorted
+			}
 			return moved, err
 		}
 		moved++
@@ -490,46 +452,12 @@ func likePrefix(ref string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(ref) + "%"
 }
 
-// ResolveJobRef finds a job by id or unique id prefix.
-func (s *Store) ResolveJobRef(ctx context.Context, ref string) (*JobRow, error) {
+// resolveID finds an id in table by exact id or unique id prefix.
+func (s *Store) resolveID(ctx context.Context, table, kind, ref string) (string, error) {
 	if ref == "" {
-		return nil, fmt.Errorf("job %q: %w", ref, ErrRefNotFound)
+		return "", fmt.Errorf("%s %q: %w", kind, ref, ErrRefNotFound)
 	}
-	if j, err := s.GetJob(ctx, ref); err != nil || j != nil {
-		return j, err
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM jobs WHERE id LIKE ? ESCAPE '\' AND `+prefixOf+` ORDER BY id LIMIT 6`, likePrefix(ref), ref, ref)
-	if err != nil {
-		return nil, err
-	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	rows.Close()
-	switch len(ids) {
-	case 0:
-		return nil, fmt.Errorf("job %q: %w", ref, ErrRefNotFound)
-	case 1:
-		return s.GetJob(ctx, ids[0])
-	}
-	return nil, &AmbiguousRefError{Kind: "job", Ref: ref, IDs: ids}
-}
-
-// ResolveTaskRef resolves a task by exact id or unique id prefix.
-func (s *Store) ResolveTaskRef(ctx context.Context, ref string) (string, error) {
-	if exp, cell, ok := strings.Cut(ref, "/"); ok {
-		return s.resolveVersionRef(ctx, exp, cell)
-	}
-	if ref == "" {
-		return "", fmt.Errorf("task %q: %w", ref, ErrRefNotFound)
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM tasks WHERE id = ? OR (id LIKE ? ESCAPE '\' AND `+prefixOf+`) ORDER BY id = ? DESC, id LIMIT 6`, ref, likePrefix(ref), ref, ref, ref)
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM `+table+` WHERE id = ? OR (id LIKE ? ESCAPE '\' AND `+prefixOf+`) ORDER BY id = ? DESC, id LIMIT 6`, ref, likePrefix(ref), ref, ref, ref)
 	if err != nil {
 		return "", err
 	}
@@ -547,11 +475,39 @@ func (s *Store) ResolveTaskRef(ctx context.Context, ref string) (string, error) 
 	}
 	switch len(ids) {
 	case 0:
-		return "", fmt.Errorf("task %q: %w", ref, ErrRefNotFound)
+		return "", fmt.Errorf("%s %q: %w", kind, ref, ErrRefNotFound)
 	case 1:
 		return ids[0], nil
 	}
-	return "", &AmbiguousRefError{Kind: "task", Ref: ref, IDs: ids}
+	return "", &AmbiguousRefError{Kind: kind, Ref: ref, IDs: ids}
+}
+
+// ResolveFlowRunRef finds a flow run by id or unique id prefix.
+func (s *Store) ResolveFlowRunRef(ctx context.Context, ref string) (*FlowRun, error) {
+	id, err := s.resolveID(ctx, "flow_runs", "flow run", ref)
+	if err != nil {
+		return nil, err
+	}
+	return s.GetFlowRun(ctx, id)
+}
+
+// ResolveExperimentRef finds a table by id or unique id prefix.
+func (s *Store) ResolveExperimentRef(ctx context.Context, ref string) (*Experiment, error) {
+	id, err := s.resolveID(ctx, "experiments", "table", ref)
+	if err != nil {
+		return nil, err
+	}
+	return s.GetExperiment(ctx, id)
+}
+
+// ResolveRunRef resolves a run by exact id or unique id prefix, or a cell
+// version written <ex-…>/#<n>[@vN] (without @vN: the version the table
+// shows; with shards, the first shard).
+func (s *Store) ResolveRunRef(ctx context.Context, ref string) (string, error) {
+	if exp, cell, ok := strings.Cut(ref, "/"); ok {
+		return s.resolveVersionRef(ctx, exp, cell)
+	}
+	return s.resolveID(ctx, "runs", "run", ref)
 }
 
 // AmbiguousRefError: an id prefix matches several ids (at most 6 listed).
@@ -564,53 +520,43 @@ func (e *AmbiguousRefError) Error() string {
 	return fmt.Sprintf("%s %q is ambiguous: %s", e.Kind, e.Ref, strings.Join(e.IDs, ", "))
 }
 
-// resolveVersionRef resolves <experiment>/<cell>[@vN]: version N of the cell
-// (1 = its first; numbers are never reused), or its selected version
-// without @vN. A deleted version is an error, never another version.
+// resolveVersionRef resolves <ex-…>/#n[@vN].
 func (s *Store) resolveVersionRef(ctx context.Context, expRef, cellRef string) (string, error) {
-	j, err := s.ResolveJobRef(ctx, expRef)
+	e, err := s.ResolveExperimentRef(ctx, expRef)
 	if err != nil {
 		return "", err
 	}
-	name, n := cellRef, 0
-	if at := strings.LastIndex(cellRef, "@v"); at >= 0 {
-		if k, err := strconv.Atoi(cellRef[at+2:]); err == nil && k > 0 {
-			name, n = cellRef[:at], k
+	name, n := strings.TrimPrefix(cellRef, "#"), 0
+	if at := strings.LastIndex(name, "@v"); at >= 0 {
+		if k, err := strconv.Atoi(name[at+2:]); err == nil && k > 0 {
+			name, n = name[:at], k
 		}
 	}
-	tasks, err := s.JobTasksInOrder(ctx, j.ID)
+	ord, err := strconv.Atoi(name)
+	if err != nil || ord <= 0 {
+		return "", fmt.Errorf("cell %q: write #<number> (cells have no names): %w", cellRef, ErrRefNotFound)
+	}
+	var cellID string
+	var last int
+	err = s.db.QueryRowContext(ctx, `SELECT id, last_version FROM cells WHERE experiment_id = ? AND ordinal = ?`, e.ID, ord).Scan(&cellID, &last)
+	if err == sql.ErrNoRows {
+		return "", fmt.Errorf("%s has no cell #%d: %w", e.ID, ord, ErrRefNotFound)
+	}
 	if err != nil {
 		return "", err
 	}
-	picks, err := s.CellPicks(ctx, j.ID)
-	if err != nil {
-		return "", err
+	q := `SELECT id FROM runs WHERE cell_id = ? AND id IN (SELECT run_id FROM shown_runs) ORDER BY shard_index LIMIT 1`
+	args := []any{cellID}
+	if n > 0 {
+		q, args = `SELECT id FROM runs WHERE cell_id = ? AND version = ? ORDER BY shard_index LIMIT 1`, []any{cellID, n}
 	}
-	last, err := s.CellLastVersions(ctx, j.ID)
-	if err != nil {
-		return "", err
+	var id string
+	err = s.db.QueryRowContext(ctx, q, args...).Scan(&id)
+	if err == sql.ErrNoRows {
+		if n > 0 && n <= last {
+			return "", fmt.Errorf("version %d of cell #%d of %s was deleted: %w", n, ord, e.ID, ErrRefNotFound)
+		}
+		return "", fmt.Errorf("cell #%d of %s has no version %d: %w", ord, e.ID, n, ErrRefNotFound)
 	}
-	for _, c := range GroupCells(tasks, picks) {
-		if c.Name != name {
-			continue
-		}
-		if n == 0 {
-			return c.Selected, nil
-		}
-		var have []string
-		for _, v := range c.Versions {
-			if v.Version == n {
-				return v.ID, nil
-			}
-			have = append(have, fmt.Sprintf("v%d", v.Version))
-		}
-		if n <= last[name] {
-			return "", fmt.Errorf("version %d of cell %q of %s was deleted (versions left: %s): %w", n, name, j.ID, strings.Join(have, ", "), ErrRefNotFound)
-		}
-		return "", fmt.Errorf("cell %q of %s has no version %d (versions: %s): %w", name, j.ID, n, strings.Join(have, ", "), ErrRefNotFound)
-	}
-	if n > 0 && last[name] >= n {
-		return "", fmt.Errorf("version %d of cell %q of %s was deleted (no versions left): %w", n, name, j.ID, ErrRefNotFound)
-	}
-	return "", fmt.Errorf("%s has no cell %q: %w", j.ID, name, ErrRefNotFound)
+	return id, err
 }

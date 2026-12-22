@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"slices"
 	"sync/atomic"
 	"time"
 )
@@ -28,9 +29,11 @@ import (
 type LaneScope struct {
 	Target     string
 	Generation string
-	// Location is the filesystem this lane reads (config.FilesystemID).
-	Location string
-	retiring atomic.Bool
+	// Location is the canonical stamp. LocationAliases are other stamps for
+	// the same filesystem (config.FilesystemIDs).
+	Location        string
+	LocationAliases []string
+	retiring        atomic.Bool
 }
 
 // ReadsFiles reports whether this lane reads and writes the task's files
@@ -38,11 +41,11 @@ type LaneScope struct {
 // filesystem, whatever generation submitted it — a config edit that moves
 // no file leaves them readable. A task without a recorded location falls
 // back to generation ownership.
-func (s *LaneScope) ReadsFiles(t TaskRow) bool {
+func (s *LaneScope) ReadsFiles(t Run) bool {
 	if t.Location == "" || s.Location == "" {
 		return s.Owns(t.Target, t.TargetGeneration)
 	}
-	return t.Target == s.Target && t.Location == s.Location
+	return t.Target == s.Target && s.OnFilesystem(t.Location)
 }
 
 // NewLaneScope builds a scope; retiring lanes call MarkRetiring.
@@ -82,15 +85,17 @@ func (s *LaneScope) Owns(target, generation string) bool {
 // only versions on the filesystem it reads. An ssh alias that now resolves
 // to another host keeps the generation but not the location; that
 // version's status, results and scheduler id belong to the old host.
-func (s *LaneScope) OwnsTask(t TaskRow) bool {
+func (s *LaneScope) OwnsTask(t Run) bool {
 	if s == nil {
 		return true
 	}
-	return s.Owns(t.Target, t.TargetGeneration) && s.onFilesystem(t.Location)
+	return s.Owns(t.Target, t.TargetGeneration) && s.OnFilesystem(t.Location)
 }
 
-func (s *LaneScope) onFilesystem(location string) bool {
-	return location == "" || s.Location == "" || location == s.Location
+// OnFilesystem accepts equivalent stamps and preserves compatibility with rows
+// and lanes that have no location stamp.
+func (s *LaneScope) OnFilesystem(location string) bool {
+	return location == "" || s.Location == "" || location == s.Location || slices.Contains(s.LocationAliases, location)
 }
 
 // whereClause renders the ownership predicate: the lane's target (an
@@ -106,8 +111,13 @@ func (s *LaneScope) whereClause() (string, []any) {
 		cl, args = "target = ? AND COALESCE(target_generation,'') = ?", []any{s.Target, s.Generation}
 	}
 	if s.Location != "" {
-		cl += " AND (COALESCE(location,'') = '' OR location = ?)"
+		cl += " AND COALESCE(location,'') IN ('', ?"
 		args = append(args, s.Location)
+		for _, alias := range s.LocationAliases {
+			cl += ", ?"
+			args = append(args, alias)
+		}
+		cl += ")"
 	}
 	return cl, args
 }
@@ -204,7 +214,7 @@ func (s *Store) CountUnfinishedGenerationTasks(ctx context.Context, target, gene
 	// and the sweep must not close the lane until that has happened.
 	settled, cutoff := SettledSQL(time.Now())
 	err := s.db.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM tasks
+		SELECT COUNT(*) FROM runs
 		WHERE target = ? AND target_generation = ?
 		  AND (status NOT IN ('success', 'failed', 'killed') OR (kill_requested = 1 AND NOT `+settled+`))`,
 		target, generation, cutoff).Scan(&n)
@@ -214,7 +224,7 @@ func (s *Store) CountUnfinishedGenerationTasks(ctx context.Context, target, gene
 // RestampTask assigns an existing execution to its owning configuration generation.
 func (s *Store) RestampTask(ctx context.Context, taskID, generation string) error {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE tasks SET target_generation = ? WHERE id = ?`, generation, taskID)
+		`UPDATE runs SET target_generation = ? WHERE id = ?`, generation, taskID)
 	return err
 }
 
@@ -223,7 +233,7 @@ func (s *Store) RestampTask(ctx context.Context, taskID, generation string) erro
 // config). Returns the number of migrated rows.
 func (s *Store) RestampPendingTasks(ctx context.Context, target, newGeneration string) (int64, error) {
 	res, err := s.db.ExecContext(ctx, `
-		UPDATE tasks SET target_generation = ?
+		UPDATE runs SET target_generation = ?
 		WHERE target = ? AND status = 'pending'
 		  AND (external_id IS NULL OR external_id = '')`,
 		newGeneration, target)
@@ -239,7 +249,7 @@ func (s *Store) RestampPendingTasks(ctx context.Context, target, newGeneration s
 // them to their real outcome. Returns the stopped task ids.
 func (s *Store) StopPendingTasks(ctx context.Context, target, reason string) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id FROM tasks
+		SELECT id FROM runs
 		WHERE target = ? AND status = 'pending'
 		  AND (external_id IS NULL OR external_id = '')`, target)
 	if err != nil {
@@ -264,7 +274,7 @@ func (s *Store) StopPendingTasks(ctx context.Context, target, reason string) ([]
 	now := time.Now().Unix()
 	for _, id := range ids {
 		if _, err := s.db.ExecContext(ctx, `
-			UPDATE tasks SET status = 'killed', status_source = 'runq',
+			UPDATE runs SET status = 'killed', status_source = 'runq',
 				failure_detail = ?, finished_at = ?
 			WHERE id = ? AND status = 'pending'`, reason, now, id); err != nil {
 			return ids, err

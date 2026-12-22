@@ -38,7 +38,7 @@ class ParamDict(dict):
     ``learning_rate``, code says ``lr``").
 
     ``params.get("kl", 0.0)`` must name its default. The default is what the
-    task runs with whenever a job does not set the param, so it belongs in
+    run uses whenever its flow does not set the param, so it belongs in
     the code, in plain sight; a bare ``get("kl")`` would silently yield None
     and change behaviour without anyone deciding it.
     """
@@ -47,7 +47,7 @@ class ParamDict(dict):
         if default is _NO_DEFAULT:
             raise TypeError(
                 f"runq: ctx.params.get({key!r}) needs an explicit default, e.g. "
-                f"ctx.params.get({key!r}, 0.0) — it is what this task uses when the job "
+                f"ctx.params.get({key!r}, 0.0) — it is what this run uses when the flow "
                 f"does not set {key!r}. Use ctx.params[{key!r}] if the param is required."
             )
         return super().get(key, default)
@@ -66,9 +66,9 @@ class ParamDict(dict):
 
 @dataclass
 class Context:
-    """Per-task runtime context.
+    """What a run knows about itself.
 
-    Populated from `RUNQ_*` env vars (set by runq for the task) plus a
+    Populated from `RUNQ_*` env vars (set by runq for the run) plus a
     local `params.json`. Lazy users mostly interact via module-level helpers
     (`runq.log`, `runq.result`, ...) which pull state from the
     singleton; this struct is the canonical home of all SDK state.
@@ -78,11 +78,18 @@ class Context:
     """
 
     mode: str                                 # "task" / "manual"
-    task_id: str
-    experiment_id: str = ""                   # ex… (RUNQ_EXPERIMENT_ID)
-    cell: str = ""                            # the cell's name (RUNQ_CELL)
-    version: int = 1                          # this version's number in its cell
+    task_id: str                              # the run's id, tk-… (also ctx.run_id)
     project: str = ""
+    flow: str = ""                            # the flow's name
+    flow_run_id: str = ""                     # fr-…: the submit that started this run
+    step: str = ""                            # the flow step it is a run of
+    # Its place in a table; "" / 0 for a step without into:.
+    experiment_id: str = ""                   # the table, ex-…
+    cell: str = ""                            # "#3"
+    version: int = 0                          # v1 = the cell's first run
+    # Its slice of the cell, when the step was split with --shard.
+    shard: int = 0                            # 0-based
+    num_shards: int = 1
 
     # Filesystem paths (None when the relevant env var wasn't set).
     task_dir: Path | None = None
@@ -109,11 +116,18 @@ class Context:
     # NO auto-increment counter: pass step explicitly when you want one.
     current_step: int | None = None
 
-    # Deterministic seed derived from the experiment and cell (else the
-    # task id): different per cell, the same for every version of a cell.
+    # Deterministic seed derived from the table and cell (from the step and
+    # its params for a run in no table): different per cell, the same when
+    # the cell runs again, and the same in every shard of it (add ctx.shard
+    # where shards must draw different samples).
     seed: int = 0
 
     # ---- convenience accessors ----
+
+    @property
+    def run_id(self) -> str:
+        """The run's id (``tk-…``)."""
+        return self.task_id
 
     @property
     def job_id(self) -> str:
@@ -139,11 +153,12 @@ class Context:
             {
                 "project": <project wandb.project> or runq project or "runq",
                 "entity":  <project wandb.entity>          # only when configured
-                "tags":    <project wandb.tags> + sweep keys
+                "tags":    <project wandb.tags> + names of the swept params
                 "mode":    <project wandb.mode>; "disabled" on RANK > 0
-                "id":      task_id,  "resume": "allow",    # retries continue one run
-                "name":    run name ("R1 lr", "kl=0.1, seed=2") or f"{experiment_id}/{task_id}",
-                "group":   experiment name or experiment_id,
+                "id":      run id (tk-…),  "resume": "allow",
+                "name":    what tells the run from its step's others ("kl=0.1 seed=2",
+                           else the step's name); " v2" when the cell runs again
+                "group":   the flow's name,
                 "config":  dict(params),
             }
 
@@ -157,27 +172,15 @@ class Context:
         """
         sweep_keys_raw = os.environ.get("RUNQ_SWEEP_KEYS", "")
         sweep_keys = [k.strip() for k in sweep_keys_raw.split(",") if k.strip()] if sweep_keys_raw else []
-        # RUNQ_JOB_NOTE: tasks submitted before rc6.
-        job_name = os.environ.get("RUNQ_JOB_NAME") or os.environ.get("RUNQ_JOB_NOTE", "")
-
-        run_name = os.environ.get("RUNQ_CELL") or os.environ.get("RUNQ_RUN_NAME", "")
-        version = os.environ.get("RUNQ_VERSION", "")
-        if run_name:
-            # A cell's later versions are "<cell> #N"; the W&B id stays the task id.
-            name = f"{run_name} #{version}" if version not in ("", "1") else run_name
-        elif sweep_keys and self.params:
-            parts = [f"{k}={self.params[k]}" for k in sweep_keys if k in self.params]
-            name = "_".join(parts) if parts else (f"{self.experiment_id}/{self.task_id}" if self.experiment_id else self.task_id)
-        else:
-            name = f"{self.experiment_id}/{self.task_id}" if self.experiment_id else self.task_id
-
-        group = job_name if job_name else (self.experiment_id or None)
+        name = os.environ.get("RUNQ_RUN_NAME") or self.task_id
+        if self.version > 1:
+            name += f" v{self.version}"
         project_cfg = _load_wandb_project_cfg()
 
         cfg: dict[str, Any] = {
             "project": project_cfg.get("project") or self.project or "runq",
             "name": name,
-            "group": group,
+            "group": self.flow or None,
             "id": self.task_id,
             "resume": "allow",
             "config": dict(self.params or {}),
@@ -319,10 +322,15 @@ def context() -> Context:
     _ctx = Context(
         mode=mode,
         task_id=task_id,
-        experiment_id=env.get("RUNQ_EXPERIMENT_ID") or env.get("RUNQ_JOB_ID", ""),
-        cell=env.get("RUNQ_CELL") or env.get("RUNQ_RUN_NAME", ""),
-        version=_int_or_zero(env.get("RUNQ_VERSION")) or 1,
         project=env.get("RUNQ_PROJECT_NAME", ""),
+        flow=env.get("RUNQ_JOB_NAME", ""),
+        flow_run_id=env.get("RUNQ_FLOW_RUN_ID", ""),
+        step=env.get("RUNQ_STEP", ""),
+        experiment_id=env.get("RUNQ_EXPERIMENT_ID", ""),
+        cell=f"#{env['RUNQ_CELL_NUMBER']}" if env.get("RUNQ_CELL_NUMBER") else "",
+        version=_int_or_zero(env.get("RUNQ_VERSION")),
+        shard=_int_or_zero(env.get("RUNQ_SHARD")),
+        num_shards=_int_or_zero(env.get("RUNQ_NUM_SHARDS")) or 1,
         task_dir=task_dir,
         checkpoint_dir=checkpoint_dir,
         output_dir=output_dir,
@@ -416,8 +424,13 @@ def _reset_for_tests() -> None:
 
 
 def _seed(env, task_id: str) -> int:
-    """sha256 of "<experiment>/<cell>" (or the task id), mod 2**32."""
-    exp = env.get("RUNQ_EXPERIMENT_ID") or env.get("RUNQ_JOB_ID", "")
-    cell = env.get("RUNQ_CELL") or env.get("RUNQ_RUN_NAME", "")
-    key = f"{exp}/{cell}" if exp and cell else task_id
+    """sha256 of "<table>/<cell>" — of the project, flow, step and params for
+    a run in no table, of the run id outside runq — mod 2**32."""
+    table, cell, params = (env.get(k, "") for k in ("RUNQ_EXPERIMENT_ID", "RUNQ_CELL_NUMBER", "RUNQ_CELL_KEY"))
+    if table and cell:
+        key = f"{table}/#{cell}"
+    elif params:
+        key = "/".join([env.get("RUNQ_PROJECT_NAME", ""), env.get("RUNQ_JOB_NAME", ""), env.get("RUNQ_STEP", ""), params])
+    else:
+        key = task_id
     return int(hashlib.sha256(key.encode()).hexdigest(), 16) % (2**32)

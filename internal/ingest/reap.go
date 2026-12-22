@@ -20,8 +20,10 @@ import (
 // Target identifies the task workspace whose SDK outputs should be ingested.
 type Target struct {
 	TaskID string
-	JobID  string
-	Dir    string
+	// ExperimentID is the run's table ("" = none): results and summaries
+	// carry it for table-level reads.
+	ExperimentID string
+	Dir          string
 
 	// FS is the filesystem Dir lives on. nil = local (os semantics). Remote
 	// backends pass their rfs.SSHFS so metrics.jsonl on the cluster is
@@ -108,7 +110,7 @@ func (c *collector) line(lineBytes []byte) {
 			agg, ok := c.aggs[e.Key]
 			if !ok {
 				c.aggs[e.Key] = &store.MetricSummaryRow{
-					TaskID: c.target.TaskID, JobID: c.target.JobID, Key: e.Key,
+					RunID: c.target.TaskID, ExperimentID: c.target.ExperimentID, Key: e.Key,
 					Min: *v, Max: *v, Last: *v, LastTS: e.TS, Count: 1,
 				}
 			} else {
@@ -185,7 +187,7 @@ func (c *resultCollector) line(lineBytes []byte) {
 	}
 	// Every snapshot participates in the latest-record projection.
 	c.rows = append(c.rows, store.ResultRecordRow{
-		TaskID: c.target.TaskID, JobID: c.target.JobID,
+		RunID: c.target.TaskID, ExperimentID: c.target.ExperimentID,
 		TS: rl.TS, AxesJSON: axes, MetricsJSON: metrics, IndexJSON: index, Section: rl.Section,
 	})
 }
@@ -320,7 +322,7 @@ func ReapIncremental(ctx context.Context, st *store.Store, target Target, final 
 	if merr == nil && rerr == nil && lerr == nil {
 		var output, heartbeat *int64
 		logPath := path.Join(target.Dir, "log.txt")
-		if task, err := st.GetTask(ctx, target.TaskID); err == nil && task != nil && task.LogPath != "" {
+		if task, err := st.GetRun(ctx, target.TaskID); err == nil && task != nil && task.LogPath != "" {
 			logPath = task.LogPath
 		}
 		if fi, err := fsys.Stat(logPath); err == nil {

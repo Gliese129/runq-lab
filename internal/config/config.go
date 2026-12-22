@@ -50,6 +50,9 @@ type GlobalConfig struct {
 	// Target type is inferred from fields: gpus → local, scheduler → HPC.
 	// SSH section determines filesystem: present → SSHFS, absent → LocalFS.
 	Targets []TargetConfig `yaml:"targets,omitempty"`
+	// SSHFilesystemAliases lists alternate hosts for each canonical SSH host.
+	// A lane uses aliases only for its own SSH user and port.
+	SSHFilesystemAliases map[string][]string `yaml:"ssh_filesystem_aliases,omitempty"`
 
 	// Generation is the SEMANTIC content hash of config.yaml at Load time
 	// (RQ-75, computed by genfile — reformatting and comments do not move
@@ -147,6 +150,9 @@ type TargetConfig struct {
 	// SubmitIDRegex extracts the external job ID from submit output.
 	// Must contain exactly one capture group.
 	SubmitIDRegex string `yaml:"submit_id_regex,omitempty" json:"submit_id_regex,omitempty"`
+	// DepsSeparator joins upstream job ids for {{deps}} in submit_template:
+	// "," (default, SGE/UGE -hold_jid) or ":" (Slurm/PBS afterok).
+	DepsSeparator string `yaml:"deps_separator,omitempty" json:"deps_separator,omitempty"`
 	// StatusTemplate probes a single task's scheduler state. Var: {{ext_id}}.
 	StatusTemplate string `yaml:"status_template,omitempty" json:"status_template,omitempty"`
 	// StatusParser is an optional pipeline that normalizes status_template output.
@@ -189,26 +195,37 @@ func (t *TargetConfig) Type() string {
 	return TargetTypeLocal
 }
 
-// FilesystemID names the filesystem this target's files live on: the SSH
-// endpoint (user@host:port, default port 22), or this controller's own
-// disk. Two configs with one FilesystemID see the same files, whatever
-// else (templates, limits, keys) differs. resolve, when given, maps the
-// configured endpoint to the one OpenSSH really uses (rfs.EffectiveSSH),
-// so an alias or an omitted user names the same filesystem.
-func (t TargetConfig) FilesystemID(controllerID string, resolve func(host string, port int, user, jump string) (string, string, int, bool)) string {
+// FilesystemIDs returns the location for new tasks and its equivalent stored
+// locations. The SSH host-key alias, if set, is the canonical host. Explicit
+// aliases also cover dial addresses that OpenSSH is not currently using.
+func (t TargetConfig) FilesystemIDs(controllerID string, resolve func(host string, port int, user, jump string) (string, string, string, int, bool), hostAliases map[string][]string) (location string, aliases []string) {
 	if t.SSH == nil {
-		return "local:" + controllerID
+		return "local:" + controllerID, nil
 	}
 	user, host, port := t.SSH.User, t.SSH.Host, t.SSH.Port
+	var hostKeyAlias string
 	if resolve != nil {
-		if u, h, p, ok := resolve(host, port, user, t.SSH.ProxyJump); ok {
-			user, host, port = u, h, p
+		if u, h, alias, p, ok := resolve(host, port, user, t.SSH.ProxyJump); ok {
+			user, host, hostKeyAlias, port = u, h, alias, p
 		}
 	}
 	if port == 0 {
 		port = 22
 	}
-	return fmt.Sprintf("ssh:%s@%s:%d", user, host, port)
+	canonicalHost := host
+	if hostKeyAlias != "" {
+		canonicalHost = hostKeyAlias
+	}
+	location = fmt.Sprintf("ssh:%s@%s:%d", user, canonicalHost, port)
+	seen := map[string]bool{canonicalHost: true}
+	for _, alias := range append([]string{host}, hostAliases[canonicalHost]...) {
+		if alias == "" || seen[alias] {
+			continue
+		}
+		aliases = append(aliases, fmt.Sprintf("ssh:%s@%s:%d", user, alias, port))
+		seen[alias] = true
+	}
+	return location, aliases
 }
 
 // IsRemote reports whether this target uses SSH (remote filesystem).
@@ -366,6 +383,15 @@ func renderGlobalYAML(cfg *GlobalConfig) ([]byte, error) {
 			return nil, nerr
 		}
 		setMappingNode(root, "dashboard", n)
+	}
+	if len(cfg.SSHFilesystemAliases) > 0 {
+		n, nerr := encodeNode(cfg.SSHFilesystemAliases)
+		if nerr != nil {
+			return nil, nerr
+		}
+		setMappingNode(root, "ssh_filesystem_aliases", n)
+	} else {
+		removeMappingValue(root, "ssh_filesystem_aliases")
 	}
 	// Targets are authoritative on every save: callers always start from
 	// Load(), so an empty list MEANS "no targets" — remove the key. (The

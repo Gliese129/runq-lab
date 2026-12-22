@@ -1,17 +1,9 @@
 import { defineStore } from 'pinia'
 import { ref, reactive } from 'vue'
-import { jobsApi } from '@/apis/jobs'
-import type { SearchMatch } from '@/types/api'
 import type { ProcessorToggles, PreDrainRule } from '@/utils/logProcessors'
 import { DEFAULT_PRE_DRAIN_RULES } from '@/utils/logProcessors'
 
 export const useLogSurfaceStore = defineStore('logSurface', () => {
-  const currentOffset = ref(0)
-  const totalBytes = ref(0)
-  const lines = ref<string[]>([])
-  const searchQuery = ref('')
-  const searchResults = ref<SearchMatch[]>([])
-  const searchTruncated = ref(false)
   const processors = reactive<ProcessorToggles>({
     crFolder: true,
     tracebackFold: true,
@@ -22,27 +14,6 @@ export const useLogSurfaceStore = defineStore('logSurface', () => {
   const preDrainRules = ref<PreDrainRule[]>(
     DEFAULT_PRE_DRAIN_RULES.map(r => ({ ...r })),
   )
-
-  async function search(jobId: string, q: string, offset = 0) {
-    searchQuery.value = q
-    try {
-      const res = await jobsApi.logSearch(jobId, q, offset)
-      if (offset === 0) {
-        searchResults.value = res.matches
-      } else {
-        searchResults.value = [...searchResults.value, ...res.matches]
-      }
-      searchTruncated.value = res.truncated
-    } catch {
-      // swallow
-    }
-  }
-
-  function clearSearch() {
-    searchQuery.value = ''
-    searchResults.value = []
-    searchTruncated.value = false
-  }
 
   function toggleProcessor(name: string) {
     const key = name as keyof ProcessorToggles
@@ -72,12 +43,6 @@ export const useLogSurfaceStore = defineStore('logSurface', () => {
   }
 
   function $reset() {
-    currentOffset.value = 0
-    totalBytes.value = 0
-    lines.value = []
-    searchQuery.value = ''
-    searchResults.value = []
-    searchTruncated.value = false
     Object.assign(processors, {
       crFolder: true,
       tracebackFold: true,
@@ -89,10 +54,8 @@ export const useLogSurfaceStore = defineStore('logSurface', () => {
   }
 
   return {
-    currentOffset, totalBytes, lines,
-    searchQuery, searchResults, searchTruncated,
     processors, preDrainRules,
-    search, clearSearch, toggleProcessor,
+    toggleProcessor,
     addRule, updateRule, removeRule, toggleRule,
     $reset,
   }

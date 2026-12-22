@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gliese129/runq-lab/internal/job"
 	"github.com/gliese129/runq-lab/internal/project"
 	"github.com/gliese129/runq-lab/internal/rfs"
 	"github.com/gliese129/runq-lab/internal/utils"
@@ -24,7 +23,7 @@ func TestRunSetupOnTargetFS(t *testing.T) {
 		SetupCommand: `printf '%s' "$FROM_ENV:$FROM_SETUP" > setup_ran.txt`,
 		Environment:  map[string]string{"FROM_ENV": "pe"},
 	}
-	err := RunSetup(context.Background(), proj, job.JobConfig{Project: "p"},
+	err := RunSetup(context.Background(), proj, nil,
 		rfs.NewLocalFS(), utils.EnvPrelude{EnvSetup: "export FROM_SETUP=es", Env: proj.Environment})
 	if err != nil {
 		t.Fatalf("RunSetup: %v", err)
@@ -39,7 +38,7 @@ func TestRunSetupOnTargetFS(t *testing.T) {
 
 	// Non-zero exit must abort with an error.
 	proj.SetupCommand = "false"
-	if err := RunSetup(context.Background(), proj, job.JobConfig{Project: "p"}, rfs.NewLocalFS(), utils.EnvPrelude{}); err == nil {
+	if err := RunSetup(context.Background(), proj, nil, rfs.NewLocalFS(), utils.EnvPrelude{}); err == nil {
 		t.Fatal("failing setup passed silently")
 	} else if !strings.Contains(err.Error(), "setup_command") {
 		t.Fatalf("error lost context: %v", err)

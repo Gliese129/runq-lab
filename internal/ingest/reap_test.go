@@ -21,22 +21,36 @@ func openMemoryStoreAndSeed(t *testing.T, taskID, jobID, taskDir string) *store.
 	t.Cleanup(func() { st.Close() })
 
 	ctx := context.Background()
-	if _, err := st.DB().Exec(`INSERT INTO projects (name, config_json) VALUES ('p', '{}')`); err != nil {
+	if _, err := st.DB().Exec(`INSERT INTO projects (name, id, config_json) VALUES ('p', 'pj-p', '{}')`); err != nil {
 		t.Fatalf("insert project: %v", err)
 	}
-	if err := st.InsertJob(ctx, &store.JobRow{
-		ID: jobID, ProjectName: "p", ConfigJSON: "{}",
-		Status: "pending", TotalTasks: 1, CreatedAt: time.Now(),
-	}); err != nil {
+	if err := st.ImportFlowRun(ctx, store.FlowRun{
+		ID: jobID, ProjectName: "p",
+		Status: "pending", TotalRuns: 1, CreatedAt: time.Now(),
+	}, nil); err != nil {
 		t.Fatalf("insert job: %v", err)
 	}
-	if err := st.InsertTask(ctx, &store.TaskRow{
-		ID: taskID, JobID: jobID, ProjectName: "p",
+	if err := st.InsertRun(ctx, &store.Run{
+		ID: taskID, FlowRunID: jobID, ProjectName: "p",
 		Command: "echo hi", ParamsJSON: "{}", GPUsNeeded: 1,
 		Status: "pending", EnqueuedAt: time.Now(),
 		TaskDir: taskDir,
 	}); err != nil {
 		t.Fatalf("insert task: %v", err)
+	}
+	// The run is the one cell of table jobID, so table reads see it.
+	for _, q := range []string{
+		`INSERT INTO experiments (id, flow_id, project_name, name, created_at) SELECT ?, flow_id, 'p', ?, 0 FROM flow_runs WHERE id = ?`,
+	} {
+		if _, err := st.DB().Exec(q, jobID, jobID, jobID); err != nil {
+			t.Fatalf("seed table: %v", err)
+		}
+	}
+	if _, err := st.DB().Exec(`INSERT INTO cells (id, experiment_id, ordinal, params_json, params_key, last_version) VALUES ('ce-'||?, ?, 1, '{}', 'k', 1)`, taskID, jobID); err != nil {
+		t.Fatalf("seed cell: %v", err)
+	}
+	if _, err := st.DB().Exec(`UPDATE runs SET cell_id = 'ce-'||id, experiment_id = ?, version = 1 WHERE id = ?`, jobID, taskID); err != nil {
+		t.Fatalf("seed run cell: %v", err)
 	}
 	return st
 }
@@ -62,7 +76,7 @@ func TestReapNormal(t *testing.T) {
 	})
 	st := openMemoryStoreAndSeed(t, "t1", "j1", taskDir)
 
-	res, err := ReapIncremental(context.Background(), st, Target{TaskID: "t1", JobID: "j1", Dir: taskDir}, false)
+	res, err := ReapIncremental(context.Background(), st, Target{TaskID: "t1", ExperimentID: "j1", Dir: taskDir}, false)
 	if err != nil {
 		t.Fatalf("ReapIncremental: %v", err)
 	}
@@ -85,7 +99,7 @@ func TestReapBrokenLine(t *testing.T) {
 	})
 	st := openMemoryStoreAndSeed(t, "t1", "j1", taskDir)
 
-	res, err := ReapIncremental(context.Background(), st, Target{TaskID: "t1", JobID: "j1", Dir: taskDir}, false)
+	res, err := ReapIncremental(context.Background(), st, Target{TaskID: "t1", ExperimentID: "j1", Dir: taskDir}, false)
 	if err != nil {
 		t.Fatalf("ReapIncremental: %v", err)
 	}
@@ -103,7 +117,7 @@ func TestReapUnknownType(t *testing.T) {
 	})
 	st := openMemoryStoreAndSeed(t, "t1", "j1", taskDir)
 
-	res, err := ReapIncremental(context.Background(), st, Target{TaskID: "t1", JobID: "j1", Dir: taskDir}, false)
+	res, err := ReapIncremental(context.Background(), st, Target{TaskID: "t1", ExperimentID: "j1", Dir: taskDir}, false)
 	if err != nil {
 		t.Fatalf("ReapIncremental: %v", err)
 	}
@@ -120,7 +134,7 @@ func TestReapDiskLowIgnored(t *testing.T) {
 	})
 	st := openMemoryStoreAndSeed(t, "t1", "j1", taskDir)
 
-	res, err := ReapIncremental(context.Background(), st, Target{TaskID: "t1", JobID: "j1", Dir: taskDir}, false)
+	res, err := ReapIncremental(context.Background(), st, Target{TaskID: "t1", ExperimentID: "j1", Dir: taskDir}, false)
 	if err != nil {
 		t.Fatalf("ReapIncremental: %v", err)
 	}
@@ -133,7 +147,7 @@ func TestReapMissingFile(t *testing.T) {
 	taskDir := t.TempDir()
 	st := openMemoryStoreAndSeed(t, "t1", "j1", taskDir)
 
-	res, err := ReapIncremental(context.Background(), st, Target{TaskID: "t1", JobID: "j1", Dir: taskDir}, false)
+	res, err := ReapIncremental(context.Background(), st, Target{TaskID: "t1", ExperimentID: "j1", Dir: taskDir}, false)
 	if err != nil {
 		t.Errorf("missing file should be silent, got %v", err)
 	}
@@ -148,7 +162,7 @@ func TestReapIdempotent(t *testing.T) {
 		`{"type":"metric","key":"loss","value":0.42,"step":1,"ts":1}`,
 	})
 	st := openMemoryStoreAndSeed(t, "t1", "j1", taskDir)
-	target := Target{TaskID: "t1", JobID: "j1", Dir: taskDir}
+	target := Target{TaskID: "t1", ExperimentID: "j1", Dir: taskDir}
 
 	if _, err := ReapIncremental(context.Background(), st, target, false); err != nil {
 		t.Fatalf("first reap: %v", err)
@@ -181,7 +195,7 @@ func TestReapMetricNullIsNotZero(t *testing.T) {
 	if err := os.WriteFile(workspace.MetricsPath(dir), []byte(lines), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReapIncremental(ctx, st, Target{TaskID: "t1", JobID: "j1", Dir: dir}, false); err != nil {
+	if _, err := ReapIncremental(ctx, st, Target{TaskID: "t1", ExperimentID: "j1", Dir: dir}, false); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := st.ListMetricSummaries(ctx, "j1", "loss")

@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-func applyTaskTiming(view *TaskView, task store.TaskRow) {
+func applyTaskTiming(view *TaskView, task store.Run) {
 	times := store.CurrentTaskTimes(task)
 	view.Times = times
 	stamp := func(key string) *int64 {

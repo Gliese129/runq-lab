@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gliese129/runq-lab/internal/job"
 	"github.com/gliese129/runq-lab/internal/store"
 )
 
@@ -49,8 +48,8 @@ func TestDefaultBackendReconcileGap(t *testing.T) {
 	if _, lerr := m.ListProjects(ctx); lerr != nil {
 		t.Fatal("project snapshots must survive routing gaps")
 	}
-	if _, derr := m.PreviewSubmit(ctx, job.JobConfig{}); derr == nil {
-		t.Fatal("gap DryRun must return an error, not panic")
+	if _, derr := m.CreateDraft(ctx, DraftRequest{Source: "project: p\nname: f\nsteps:\n  s: {command: x}\n"}); derr == nil {
+		t.Fatal("a draft in the gap must return an error, not panic")
 	}
 }
 
@@ -72,7 +71,7 @@ func TestMultiBackendUnconfiguredState(t *testing.T) {
 	if err := m.SetDefaultTarget(""); err != nil {
 		t.Fatalf("setting empty default in empty state: %v", err)
 	}
-	jobs, err := m.ListJobs(ctx, "")
+	jobs, err := m.ListFlowRuns(ctx, "")
 	if err != nil || len(jobs) != 0 {
 		t.Fatalf("target-independent job list = %+v, err %v", jobs, err)
 	}
@@ -81,16 +80,12 @@ func TestMultiBackendUnconfiguredState(t *testing.T) {
 		t.Fatalf("empty GPU aggregate = %+v, err %v", gpus, err)
 	}
 
-	_, err = m.PreviewSubmit(ctx, job.JobConfig{})
+	_, err = m.CreateDraft(ctx, DraftRequest{Source: "project: p\nname: f\nsteps:\n  s: {command: x}\n"})
 	if !errors.Is(err, ErrNoTargetConfigured) {
-		t.Fatalf("DryRun error = %v, want ErrNoTargetConfigured", err)
+		t.Fatalf("draft error = %v, want ErrNoTargetConfigured", err)
 	}
 	if !strings.Contains(err.Error(), "runq target add") {
-		t.Fatalf("DryRun error is not actionable: %v", err)
-	}
-	_, _, err = m.SubmitJob(ctx, job.JobConfig{}, SubmitOptions{})
-	if !errors.Is(err, ErrNoTargetConfigured) {
-		t.Fatalf("SubmitJob error = %v, want ErrNoTargetConfigured", err)
+		t.Fatalf("draft error is not actionable: %v", err)
 	}
 
 	m.SetTarget("configured", NewUnavailableBackend(errors.New("unused")))

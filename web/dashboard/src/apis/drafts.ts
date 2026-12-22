@@ -1,17 +1,15 @@
 import { api } from './client'
-import type { DraftResult, DraftSubmitResult, DraftView } from '@/types/api'
+import type { DraftResult, DraftSubmitResult } from '@/types/api'
 
 const path = (id: string) => `/drafts/${encodeURIComponent(id)}`
 
+/** A draft is reached only by its URL: there is no list of drafts. */
 export const draftsApi = {
-  list: async (project = '') =>
-    (await api.get<{ drafts: DraftView[] }>(project ? `/drafts?project=${encodeURIComponent(project)}` : '/drafts', { silent: true })).drafts ?? [],
-  /** With preview: re-planned now, so the page opens with the full preview. */
-  get: (id: string, preview = false) => api.get<DraftResult>(preview ? `${path(id)}?preview=1` : path(id), { silent: true }),
-  /** Rev-checked save: the rev comes from the YAML's own `rev:` line. */
-  save: (id: string, yaml: string) => api.put<DraftResult>(path(id), { yaml }, { silent: true }),
+  get: (id: string) => api.get<DraftResult>(path(id), { silent: true }),
+  /** Change how it runs (shards per run, runs per scheduler job). A map
+   *  replaces the draft's whole map; the rev must be the current one. */
+  regroup: (id: string, rev: number, edit: { shards?: Record<string, number>; pack?: Record<string, number> }) =>
+    api.put<DraftResult>(path(id), { rev, ...edit }, { silent: true }),
   submit: (id: string, rev: number) => api.post<DraftSubmitResult>(`${path(id)}/submit`, { rev }, { timeoutMs: 120_000, silent: true }),
   discard: (id: string) => api.del(path(id), { silent: true }),
-  /** When the open draft is discarded: a duration from now ("3d") or "never". */
-  expire: (id: string, keep: string) => api.put<DraftView>(`${path(id)}/expiry`, { keep }, { silent: true }),
 }

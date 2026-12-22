@@ -12,14 +12,13 @@ import (
 	"time"
 
 	"github.com/gliese129/runq-lab/internal/config"
-	"github.com/gliese129/runq-lab/internal/job"
 	"github.com/gliese129/runq-lab/internal/project"
 	"github.com/gliese129/runq-lab/internal/store"
 	"github.com/gliese129/runq-lab/internal/submitplan"
 	"github.com/gliese129/runq-lab/internal/utils"
 )
 
-func newTestBackend(t *testing.T, cfg *config.TargetConfig, run func(ctx context.Context, command string) (string, error)) (*Backend, *project.Config, job.JobConfig) {
+func newTestBackend(t *testing.T, cfg *config.TargetConfig, run func(ctx context.Context, command string) (string, error)) (*Backend, *project.Config, testJob) {
 	t.Helper()
 	st, err := store.Open(":memory:")
 	if err != nil {
@@ -28,23 +27,23 @@ func newTestBackend(t *testing.T, cfg *config.TargetConfig, run func(ctx context
 	t.Cleanup(func() { _ = st.Close() })
 	t.Setenv("RUNQ_DATA_DIR", t.TempDir())
 	proj := &project.Config{ProjectName: "p", WorkingDir: t.TempDir(), CmdTemplate: "python x.py --lr {{lr}}"}
-	jobCfg := job.JobConfig{
+	jobCfg := testJob{
 		Project: "p",
-		Sweep:   []job.SweepBlock{{Method: "grid", Parameters: map[string]job.ParameterSpec{"lr": {Values: []any{0.1}}}}},
+		LRs:     []any{0.1},
 	}
 	return &Backend{Cfg: cfg, Store: st, FS: newTestFSFromRunner(run)}, proj, jobCfg
 }
 
-func prepareTasks(t *testing.T, b *Backend, proj *project.Config, cfg job.JobConfig) (string, []store.TaskRow) {
+func prepareTasks(t *testing.T, b *Backend, proj *project.Config, cfg testJob) (string, []store.Run) {
 	t.Helper()
-	jobID, rows, err := b.Prepare(context.Background(), cfg, proj, SubmitOpts{})
+	jobID, rows, err := prepareJob(b, context.Background(), cfg, proj, SubmitOpts{})
 	if err != nil {
 		t.Fatalf("Prepare: %v", err)
 	}
 	return jobID, rows
 }
 
-func readSubmitCommand(t *testing.T, b *Backend, row store.TaskRow) string {
+func readSubmitCommand(t *testing.T, b *Backend, row store.Run) string {
 	t.Helper()
 	buf, err := b.FS.ReadFile(filepath.Join(row.TaskDir, submitCmdFileName))
 	if err != nil {
@@ -68,14 +67,14 @@ func TestKillFailureLeavesTaskUnkilled(t *testing.T) {
 	ctx := context.Background()
 
 	jobID, rows := prepareTasks(t, b, proj, jobCfg)
-	if err := b.Store.UpdateTaskStatus(ctx, rows[0].ID, "pending", map[string]any{"external_id": "7"}); err != nil {
+	if err := b.Store.UpdateRunStatus(ctx, rows[0].ID, "pending", map[string]any{"external_id": "7"}); err != nil {
 		t.Fatalf("set external id: %v", err)
 	}
-	tasks, _ := b.Store.ListTasks(ctx, store.TaskFilter{JobID: jobID})
+	tasks, _ := b.Store.ListRuns(ctx, store.RunFilter{FlowRunID: jobID})
 	if _, err := b.Kill(ctx, tasks[0].ID); err == nil {
 		t.Fatal("expected Kill to error when the cancel command fails")
 	}
-	got, _ := b.Store.GetTask(ctx, tasks[0].ID)
+	got, _ := b.Store.GetRun(ctx, tasks[0].ID)
 	if got.Status == "killed" {
 		t.Errorf("task marked killed despite cancel failure (state divergence)")
 	}
@@ -92,7 +91,7 @@ func TestKillNoExternalIDRefuses(t *testing.T) {
 	ctx := context.Background()
 
 	jobID, _ := prepareTasks(t, b, proj, jobCfg)
-	tasks, _ := b.Store.ListTasks(ctx, store.TaskFilter{JobID: jobID})
+	tasks, _ := b.Store.ListRuns(ctx, store.RunFilter{FlowRunID: jobID})
 	if len(tasks) != 1 || tasks[0].ExternalID != "" {
 		t.Fatalf("precondition: want 1 task with empty external_id, got %+v", tasks)
 	}
@@ -104,7 +103,7 @@ func TestKillNoExternalIDRefuses(t *testing.T) {
 	if killed != 0 {
 		t.Errorf("killed = %d, want 0", killed)
 	}
-	got, _ := b.Store.GetTask(ctx, tasks[0].ID)
+	got, _ := b.Store.GetRun(ctx, tasks[0].ID)
 	if got.Status == "killed" {
 		t.Errorf("task marked killed despite no cancel performed")
 	}
@@ -122,7 +121,7 @@ func TestSubmitTemplateParamNamespace(t *testing.T) {
 	runner := func(ctx context.Context, command string) (string, error) { return "", nil }
 	b, proj, jobCfg := newTestBackend(t, cfg, runner)
 	proj.CmdTemplate = "python x.py --lr {{lr}} --h-rt {{h_rt}}"
-	jobCfg.FixedParams = map[string]any{"h_rt": "4:00:00"}
+	jobCfg.Fixed = map[string]any{"h_rt": "4:00:00"}
 
 	_, rows := prepareTasks(t, b, proj, jobCfg)
 	captured := readSubmitCommand(t, b, rows[0])
@@ -148,14 +147,14 @@ func TestSetupCommandFailureAborts(t *testing.T) {
 	b, proj, jobCfg := newTestBackend(t, cfg, runner)
 	proj.SetupCommand = "exit 7"
 
-	_, _, err := b.Prepare(context.Background(), jobCfg, proj, SubmitOpts{})
+	_, _, err := prepareJob(b, context.Background(), jobCfg, proj, SubmitOpts{})
 	if err == nil {
 		t.Fatal("failing setup must abort the submit")
 	}
 	if submitCalls != 0 {
 		t.Errorf("cluster submit ran despite setup failure (%d calls)", submitCalls)
 	}
-	jobs, _ := b.Store.ListJobs(context.Background(), "", "")
+	jobs, _ := b.Store.ListFlowRuns(context.Background(), store.FlowRunListOptions{Archived: "all"})
 	if len(jobs) != 0 {
 		t.Errorf("job row persisted despite setup failure: %d rows", len(jobs))
 	}
@@ -175,7 +174,7 @@ func TestSchedulerParamsExemptFromCommand(t *testing.T) {
 	b, proj, jobCfg := newTestBackend(t, cfg, runner)
 	// command_template does NOT consume h_rt — and has no {{args}} either.
 	proj.CmdTemplate = "python x.py --lr {{lr}}"
-	jobCfg.FixedParams = map[string]any{"h_rt": "8:00:00"}
+	jobCfg.Fixed = map[string]any{"h_rt": "8:00:00"}
 
 	_, rows := prepareTasks(t, b, proj, jobCfg)
 	captured := readSubmitCommand(t, b, rows[0])
@@ -238,7 +237,7 @@ func TestRunScriptCdsAndRedirects(t *testing.T) {
 	script := b.buildRunScript(submitplan.PlannedTask{
 		TaskID: "tk1", TaskDir: "/ws/jb1/tk1", LogPath: "/ws/jb1/tk1.log",
 		WorkingDir: "/home/u/proj", Command: "bash scripts/run.sh",
-	}, submitplan.Plan{JobID: "jb1", Project: "p"})
+	}, submitplan.Plan{FlowRunID: "jb1", Project: "p"})
 
 	if !strings.Contains(script, "exec >> '/ws/jb1/tk1.log' 2>&1") {
 		t.Errorf("missing log redirect:\n%s", script)
@@ -285,7 +284,7 @@ func TestRunScriptTrapWritesKilledOnTerm(t *testing.T) {
 	script := b.buildRunScript(submitplan.PlannedTask{
 		TaskID: "tk1", TaskDir: dir, LogPath: filepath.Join(dir, "tk1.log"),
 		WorkingDir: dir, Command: "sleep 30",
-	}, submitplan.Plan{JobID: "jb1", Project: "p"})
+	}, submitplan.Plan{FlowRunID: "jb1", Project: "p"})
 	f := filepath.Join(dir, "run.sh")
 	if err := os.WriteFile(f, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -341,7 +340,7 @@ func TestEnsureFreshTTLThrottle(t *testing.T) {
 	}
 	b, proj, jobCfg := newTestBackend(t, cfg, runner)
 	jobID, rows := prepareTasks(t, b, proj, jobCfg)
-	if err := b.Store.UpdateTaskStatus(context.Background(), rows[0].ID, "pending", map[string]any{"external_id": "42"}); err != nil {
+	if err := b.Store.UpdateRunStatus(context.Background(), rows[0].ID, "pending", map[string]any{"external_id": "42"}); err != nil {
 		t.Fatalf("set external id: %v", err)
 	}
 
@@ -366,7 +365,7 @@ func TestEnsureFreshTTLThrottle(t *testing.T) {
 	// Read coalescing: within localScanTTL a probe-free call skips even the
 	// local scan, so a wrapper status.json written right after the previous
 	// pass is not observed yet.
-	tasks, _ := b.Store.ListTasks(context.Background(), store.TaskFilter{JobID: jobID})
+	tasks, _ := b.Store.ListRuns(context.Background(), store.RunFilter{FlowRunID: jobID})
 	tk := tasks[0]
 	writeFile(t, filepath.Join(tk.TaskDir, statusFileName),
 		`{"status":"success","exit_code":0,"finished_at":1730000000}`)
@@ -378,7 +377,7 @@ func TestEnsureFreshTTLThrottle(t *testing.T) {
 	if probes != probesBefore {
 		t.Errorf("within-TTL call should NOT probe again, but probes went %d→%d", probesBefore, probes)
 	}
-	got, _ := b.Store.GetTask(context.Background(), tk.ID)
+	got, _ := b.Store.GetRun(context.Background(), tk.ID)
 	if got.Status != "running" {
 		t.Errorf("within-localScanTTL call should have skipped the scan: got %s, want running", got.Status)
 	}
@@ -394,7 +393,7 @@ func TestEnsureFreshTTLThrottle(t *testing.T) {
 	if probes != probesBefore {
 		t.Errorf("expired local scan must not force a probe, but probes went %d→%d", probesBefore, probes)
 	}
-	got, _ = b.Store.GetTask(context.Background(), tk.ID)
+	got, _ = b.Store.GetRun(context.Background(), tk.ID)
 	if got.Status != "success" {
 		t.Errorf("post-window call must pick up wrapper status.json: got %s, want success", got.Status)
 	}
@@ -425,15 +424,14 @@ func TestListingStatusTemplateBatchesPerPass(t *testing.T) {
 	}
 	b, proj, jobCfg := newTestBackend(t, cfg, runner)
 	proj.CmdTemplate = "python x.py --lr {{lr}}"
-	jobCfg.Sweep = []job.SweepBlock{{Method: "grid",
-		Parameters: map[string]job.ParameterSpec{"lr": {Values: []any{0.1, 0.2}}}}}
+	jobCfg.LRs = []any{0.1, 0.2}
 
 	jobID, rows := prepareTasks(t, b, proj, jobCfg)
 	if len(rows) != 2 {
 		t.Fatalf("prepared rows = %d, want 2", len(rows))
 	}
 	for i, row := range rows {
-		if err := b.Store.UpdateTaskStatus(context.Background(), row.ID, "pending", map[string]any{"external_id": fmt.Sprintf("%d", 101+i)}); err != nil {
+		if err := b.Store.UpdateRunStatus(context.Background(), row.ID, "pending", map[string]any{"external_id": fmt.Sprintf("%d", 101+i)}); err != nil {
 			t.Fatalf("set external id: %v", err)
 		}
 	}
@@ -444,7 +442,7 @@ func TestListingStatusTemplateBatchesPerPass(t *testing.T) {
 		t.Errorf("2 tasks with a listing-style template should run the status command ONCE per pass, got %d", statCalls)
 	}
 	// and the per-task row selection still works: both tasks now running
-	tasks, _ := b.Store.ListTasks(context.Background(), store.TaskFilter{JobID: jobID})
+	tasks, _ := b.Store.ListRuns(context.Background(), store.RunFilter{FlowRunID: jobID})
 	for _, tk := range tasks {
 		if tk.Status != "running" {
 			t.Errorf("task %s (ext %s): want running, got %s", tk.ID, tk.ExternalID, tk.Status)
@@ -470,13 +468,13 @@ func TestPrepareRefusesArchivedProject(t *testing.T) {
 	reg := project.NewRegistry(b.Store.DB())
 	// jobs from the first submit are pending — flip them terminal so the
 	// project archive guard lets us archive.
-	if _, err := b.Store.DB().Exec(`UPDATE jobs SET status = 'done'`); err != nil {
+	if _, err := b.Store.DB().Exec(`UPDATE flow_runs SET status = 'done'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.Archive(context.Background(), proj.ProjectName); err != nil {
 		t.Fatalf("archive project: %v", err)
 	}
-	if _, _, err := b.Prepare(context.Background(), jobCfg, proj, SubmitOpts{}); err == nil {
+	if _, _, err := prepareJob(b, context.Background(), jobCfg, proj, SubmitOpts{}); err == nil {
 		t.Fatal("submit into an archived project must be refused")
 	} else if !strings.Contains(err.Error(), "archived") {
 		t.Fatalf("error should explain the archive state, got: %v", err)
@@ -489,14 +487,14 @@ func TestSingleTaskKillResolutionRejectsAnotherGeneration(t *testing.T) {
 	b.Scope = store.NewLaneScope("hpc", "old")
 	b.Scope.MarkRetiring()
 	ctx := context.Background()
-	if err := b.Store.InsertJob(ctx, &store.JobRow{
-		ID: "job-scope", ProjectName: "p", Status: "running", TotalTasks: 1,
+	if err := b.Store.ImportFlowRun(ctx, store.FlowRun{
+		ID: "job-scope", ProjectName: "p", Status: "running", TotalRuns: 1,
 		Target: "hpc", CreatedAt: time.Now(),
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Store.InsertTask(ctx, &store.TaskRow{
-		ID: "task-scope", JobID: "job-scope", ProjectName: "p", Command: "true",
+	if err := b.Store.InsertRun(ctx, &store.Run{
+		ID: "task-scope", FlowRunID: "job-scope", ProjectName: "p", Command: "true",
 		ParamsJSON: "{}", Status: "running", ExternalID: "42", Target: "hpc",
 		TargetGeneration: "new", EnqueuedAt: time.Now(),
 	}); err != nil {
@@ -521,11 +519,11 @@ func TestSubmitCommandOptionalSegments(t *testing.T) {
 	b, proj, jobCfg := newTestBackend(t, cfg, runner)
 	proj.CmdTemplate = "python x.py {{args}}"
 
-	jobCfg.FixedParams = map[string]any{"ar_id": 9245, "no-requeue": true}
+	jobCfg.Fixed = map[string]any{"ar_id": 9245, "no-requeue": true}
 	_, rows := prepareTasks(t, b, proj, jobCfg)
-	checkExempt := func(row store.TaskRow, want bool) {
+	checkExempt := func(row store.Run, want bool) {
 		t.Helper()
-		persisted, err := b.Store.GetTask(context.Background(), row.ID)
+		persisted, err := b.Store.GetRun(context.Background(), row.ID)
 		if err != nil || persisted == nil {
 			t.Fatalf("load scheduled version %s: row=%v, err=%v", row.ID, persisted, err)
 		}
@@ -543,7 +541,7 @@ func TestSubmitCommandOptionalSegments(t *testing.T) {
 		t.Errorf("scheduler params leaked into the task command: %q", rows[0].Command)
 	}
 
-	jobCfg.FixedParams = map[string]any{"ar_id": "", "no-requeue": false}
+	jobCfg.Fixed = map[string]any{"ar_id": "", "no-requeue": false}
 	_, rows = prepareTasks(t, b, proj, jobCfg)
 	checkExempt(rows[0], false)
 	captured = readSubmitCommand(t, b, rows[0])
@@ -551,7 +549,7 @@ func TestSubmitCommandOptionalSegments(t *testing.T) {
 		t.Errorf("empty/falsy segments not dropped: %q", captured)
 	}
 
-	jobCfg.FixedParams = nil
+	jobCfg.Fixed = nil
 	_, rows = prepareTasks(t, b, proj, jobCfg)
 	checkExempt(rows[0], false)
 	captured = readSubmitCommand(t, b, rows[0])
@@ -559,12 +557,12 @@ func TestSubmitCommandOptionalSegments(t *testing.T) {
 		t.Errorf("unset segments not dropped: %q", captured)
 	}
 
-	jobCfg.FixedParams = map[string]any{"no-requeue": true}
+	jobCfg.Fixed = map[string]any{"no-requeue": true}
 	_, rows = prepareTasks(t, b, proj, jobCfg)
 	checkExempt(rows[0], true)
 
 	cfg.MaxInflightExemptParams = []string{"lr"}
-	jobCfg.FixedParams = map[string]any{"ar_id": 9245}
+	jobCfg.Fixed = map[string]any{"ar_id": 9245}
 	_, rows = prepareTasks(t, b, proj, jobCfg)
 	checkExempt(rows[0], false) // lr is set, but not consumed by submit_template.
 }

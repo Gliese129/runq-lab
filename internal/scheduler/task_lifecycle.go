@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/gliese129/runq-lab/internal/store"
 )
 
 // launchAsync hands a task to a remote launcher and returns. There is
@@ -57,13 +59,17 @@ func (s *Scheduler) launchUnderDispatchLease(task *Task) {
 }
 
 func (s *Scheduler) handleLaunchOutcome(task *Task, err error) {
+	// The outcome is the scheduler job's: it holds for every task in it.
+	pack := s.pack(task)
 	switch {
 	case err == nil:
 		s.logger.Info("task submitted to remote scheduler", "task", task.ID, "job", task.JobID)
 		// The handoff succeeded — the launcher cleared the DB-side transient
 		// note together with the external-id write; drop the dedup entry so
 		// a LATER transient failure (next attempt) is persisted again.
-		s.transientNote.Delete(task.ID)
+		for _, t := range pack {
+			s.transientNote.Delete(t.ID)
+		}
 		if s.killPending(task.ID) {
 			// Kill raced the submit: the external id exists only now.
 			// Cancel is fallible — only a CONFIRMED cancel may settle
@@ -76,12 +82,16 @@ func (s *Scheduler) handleLaunchOutcome(task *Task, err error) {
 			}
 			s.settleKilled(task, "late cancel confirmed")
 		}
-	case errors.Is(err, ErrLaunchTransient):
+	case errors.Is(err, ErrLaunchTransient), errors.Is(err, ErrLaunchWaiting):
 		if s.settleKilled(task, "transient launch — never reached the scheduler") {
 			return
 		}
-		s.logger.Warn("scheduler unreachable, task returned to queue",
-			"task", task.ID, "error", err)
+		if errors.Is(err, ErrLaunchWaiting) {
+			s.logger.Info("task waits for upstream runs, returned to queue", "task", task.ID, "reason", err)
+		} else {
+			s.logger.Warn("scheduler unreachable, task returned to queue",
+				"task", task.ID, "error", err)
+		}
 		if !s.requeueTransient(task) {
 			return
 		}
@@ -89,7 +99,9 @@ func (s *Scheduler) handleLaunchOutcome(task *Task, err error) {
 		// error on the (still pending) row so ps/dashboard can show WHY the
 		// task keeps waiting. Deduplicated: SSH being down repeats the same
 		// message every tick.
-		s.noteTransientFailure(task, err)
+		for _, t := range pack {
+			s.noteTransientFailure(t, err)
+		}
 	case errors.Is(err, ErrLaunchUntracked):
 		// RQ-74: the submission started but its outcome was lost (mid-flight
 		// disconnect, id parse/persist failure). A cluster job MAY exist, so
@@ -109,10 +121,12 @@ func (s *Scheduler) handleLaunchOutcome(task *Task, err error) {
 		// command, composed by the launcher) become the task's permanent
 		// failure evidence — visible in task show / ps / dashboard, not
 		// only in the daemon log.
-		s.FinishTaskNoRetry(task, map[string]any{
-			"status_source":  "submit",
-			"failure_detail": failureDetail(err),
-		})
+		for _, t := range pack {
+			s.FinishTaskNoRetry(t, map[string]any{
+				"status_source":  "submit",
+				"failure_detail": failureDetail(err),
+			})
+		}
 	}
 }
 
@@ -125,19 +139,22 @@ func (s *Scheduler) markUnknown(task *Task, cause error) {
 	defer cancel()
 	// A verdict or kill that landed meanwhile wins: the store never moves
 	// a terminal task to unknown (a submission-phase status).
-	if err := s.store.UpdateTaskStatus(dbCtx, task.ID, string(StatusUnknown), map[string]any{
+	pack := s.pack(task)
+	if err := s.store.UpdateRunStatuses(dbCtx, statusUpdates(pack, StatusUnknown, map[string]any{
 		"status_source":  "submit",
 		"failure_detail": failureDetail(cause),
-	}); err != nil {
+	})); err != nil {
 		s.logger.Error("persist unknown status failed; queue left running", "task", task.ID, "error", err)
 		return
 	}
 	// The unknown evidence replaces any earlier transient note — drop the
 	// dedup entry so a FUTURE transient failure with the same text (after a
 	// manual retry) is not silently swallowed against a stale memory.
-	s.transientNote.Delete(task.ID)
-	if err := s.queue.MarkUnknown(task.ID); err != nil {
-		s.logger.Error("mark unknown in queue failed", "task", task.ID, "error", err)
+	for _, t := range pack {
+		s.transientNote.Delete(t.ID)
+		if err := s.queue.MarkUnknown(t.ID); err != nil {
+			s.logger.Error("mark unknown in queue failed", "task", t.ID, "error", err)
+		}
 	}
 }
 
@@ -148,6 +165,15 @@ func (s *Scheduler) markUnknown(task *Task, cause error) {
 // every terminal transition (completeTask defaults failure_detail to nil).
 func (s *Scheduler) noteTransientFailure(task *Task, cause error) {
 	detail := "submit not reaching the scheduler yet — will retry automatically:\n" + failureDetail(cause)
+	if errors.Is(cause, ErrLaunchWaiting) {
+		detail = failureDetail(cause) // "等 runq：…" — the wait is the whole story
+	}
+	s.notePending(task, detail)
+}
+
+// notePending writes why a pending task is not submitted yet onto its row,
+// once per text.
+func (s *Scheduler) notePending(task *Task, detail string) {
 	if prev, ok := s.transientNote.Load(task.ID); ok && prev.(string) == detail {
 		return
 	}
@@ -163,7 +189,7 @@ func (s *Scheduler) noteTransientFailure(task *Task, cause error) {
 	}
 	dbCtx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 	defer cancel()
-	if err := s.store.UpdateTaskStatus(dbCtx, task.ID, string(StatusPending), map[string]any{
+	if err := s.store.UpdateRunStatus(dbCtx, task.ID, string(StatusPending), map[string]any{
 		"failure_detail": detail,
 	}); err != nil {
 		s.logger.Warn("persist transient note failed", "task", task.ID, "error", err)
@@ -206,7 +232,7 @@ func (s *Scheduler) ReopenTask(t *Task) {
 		return
 	}
 	if !task.MaxInflightExempt {
-		s.slots.Reserve(task.ID)
+		s.slots.Reserve(task.SlotKey())
 	}
 	s.logger.Info("task reopened: live evidence after a provisional terminal", "task", task.ID)
 }
@@ -215,17 +241,40 @@ func (s *Scheduler) ReopenTask(t *Task) {
 // Returns false (and does nothing) when no kill was requested. Callers
 // must have established that recording killed is HONEST at this point: no
 // unmanaged remote job can exist (never submitted, or cancel confirmed).
+//
+// A kill request covers the whole scheduler job, and so does this.
 func (s *Scheduler) settleKilled(task *Task, reason string) bool {
 	if !s.killPending(task.ID) {
 		return false
 	}
-	s.logger.Info("kill honored", "task", task.ID, "at", reason)
-	if err := s.FinishTaskChecked(task, StatusKilled, map[string]any{"status_source": "runq"}); err != nil {
-		// Intent and ownership remain durable. In particular, do not requeue a
-		// task whose user cancellation could not be persisted.
-		s.logger.Error("persist confirmed kill failed; intent retained", "task", task.ID, "error", err)
+	for _, t := range s.pack(task) {
+		s.logger.Info("kill honored", "task", t.ID, "at", reason)
+		if err := s.FinishTaskChecked(t, StatusKilled, map[string]any{"status_source": "runq"}); err != nil {
+			// Intent and ownership remain durable. In particular, do not requeue a
+			// task whose user cancellation could not be persisted.
+			s.logger.Error("persist confirmed kill failed; intent retained", "task", t.ID, "error", err)
+		}
 	}
 	return true
+}
+
+// pack returns the unfinished tasks of task's scheduler job, itself
+// included (a task the queue does not know stands for itself).
+func (s *Scheduler) pack(task *Task) []*Task {
+	if s.queue.Get(task.ID) == nil {
+		return []*Task{task}
+	}
+	return s.queue.livePack(task.ID)
+}
+
+// statusUpdates is one store update per task, each with its own copy of
+// fields.
+func statusUpdates(tasks []*Task, status TaskStatus, fields map[string]any) []store.RunStatusUpdate {
+	out := make([]store.RunStatusUpdate, len(tasks))
+	for i, t := range tasks {
+		out[i] = store.RunStatusUpdate{ID: t.ID, Status: string(status), Fields: fields}
+	}
+	return out
 }
 
 func (s *Scheduler) killViaLauncher(taskID string) error {
@@ -238,8 +287,13 @@ func (s *Scheduler) killViaLauncher(taskID string) error {
 // that has meanwhile left unknown is left alone.
 func (s *Scheduler) RequeueUnknown(taskID string) {
 	task := s.queue.Get(taskID)
-	if task == nil || s.queue.StatusOf(taskID) != StatusUnknown {
+	if task == nil {
 		return
+	}
+	for _, t := range s.pack(task) {
+		if s.queue.StatusOf(t.ID) != StatusUnknown {
+			return // one of them shows the job did start
+		}
 	}
 	if s.settleKilled(task, "submit never started — no remote job") {
 		return
@@ -263,24 +317,32 @@ func (s *Scheduler) requeueTransient(task *Task) bool {
 func (s *Scheduler) requeueIf(task *Task, want TaskStatus) bool {
 	s.finishMu.Lock()
 	defer s.finishMu.Unlock()
-	if want != "" && s.queue.StatusOf(task.ID) != want {
+	pack := s.pack(task)
+	for _, t := range pack {
+		if want != "" && s.queue.StatusOf(t.ID) != want {
+			return false
+		}
+	}
+	if len(pack) == 0 {
 		return false
 	}
 	dbCtx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 	defer cancel()
-	if err := s.store.UpdateTaskStatus(dbCtx, task.ID, string(StatusPending), map[string]any{
+	if err := s.store.UpdateRunStatuses(dbCtx, statusUpdates(pack, StatusPending, map[string]any{
 		"external_id": nil,
 		"started_at":  nil,
-	}); err != nil {
+	})); err != nil {
 		s.logger.Error("persist transient requeue failed; queue and lease retained",
 			"task", task.ID, "error", err)
 		return false
 	}
-	if err := s.queue.RequeueTransient(task.ID); err != nil {
-		s.logger.Error("transient queue requeue failed after durable rollback", "task", task.ID, "error", err)
-		return false
+	for _, t := range pack {
+		if err := s.queue.RequeueTransient(t.ID); err != nil {
+			s.logger.Error("transient queue requeue failed after durable rollback", "task", t.ID, "error", err)
+			return false
+		}
 	}
-	s.slots.Release(task.ID)
+	s.slots.Release(pack[0].SlotKey())
 	// No attempt reached the execution service. Recompute the aggregate so a
 	// lone task does not leave its job stuck in running after returning to
 	// pending; other active tasks still keep the aggregate running.
@@ -400,15 +462,28 @@ func (s *Scheduler) finishTaskInner(task *Task, status TaskStatus, extra map[str
 		}
 	}
 	if transitioned {
-		s.slots.Release(task.ID)
+		s.releaseSlot(qt)
 	}
 	return transitioned
+}
+
+// releaseSlot frees a finished task's submission slot, unless others of its
+// scheduler job are still in flight: the job holds the slot until it is over.
+func (s *Scheduler) releaseSlot(task *Task) {
+	if len(s.queue.livePack(task.ID)) == 0 {
+		s.slots.Release(task.SlotKey())
+	}
 }
 
 // completeTask persists a terminal status to DB, then updates the queue.
 // extra fields are merged over the defaults (so a wrapper-reported
 // finished_at wins over the wall clock).
 func (s *Scheduler) completeTask(task *Task, status TaskStatus, extra map[string]any) bool {
+	return s.completeTasks([]*Task{task}, status, extra)
+}
+
+// completeTasks is completeTask for tasks that end together: all or none.
+func (s *Scheduler) completeTasks(tasks []*Task, status TaskStatus, extra map[string]any) bool {
 	dbCtx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 	defer cancel()
 	fields := map[string]any{
@@ -427,24 +502,26 @@ func (s *Scheduler) completeTask(task *Task, status TaskStatus, extra map[string
 	for k, v := range extra {
 		fields[k] = v
 	}
-	if err := s.store.UpdateTaskStatus(dbCtx, task.ID, string(status), fields); err != nil {
+	if err := s.store.UpdateRunStatuses(dbCtx, statusUpdates(tasks, status, fields)); err != nil {
 		// DB is the truth, the queue a view — the view must never run
 		// ahead (review round 5 #2): a memory-terminal/DB-non-terminal
 		// split would strand the task with no mechanism left to retry it.
 		// Leaving the queue untouched keeps the verdict retryable (marker
 		// rescan / probe / next sweep delivers it again).
 		s.logger.Error("persist task completion failed — queue left unchanged, verdict will be redelivered",
-			"task", task.ID, "status", status, "error", err)
+			"task", tasks[0].ID, "status", status, "error", err)
 		return false
 	}
-	s.transientNote.Delete(task.ID)
-	if err := s.queue.Complete(task.ID, status); err != nil {
-		s.logger.Error("complete in queue failed", "task", task.ID, "error", err)
+	for _, task := range tasks {
+		s.transientNote.Delete(task.ID)
+		if err := s.queue.Complete(task.ID, status); err != nil {
+			s.logger.Error("complete in queue failed", "task", task.ID, "error", err)
+		}
+		// A kill flag never outlives the attempt it was aimed at: whatever the
+		// terminal state (success beats a late kill; killed already consumed
+		// it), leftover intent must not leak into a future manual retry.
+		s.ClearKillRequest(task.ID)
 	}
-	// A kill flag never outlives the attempt it was aimed at: whatever the
-	// terminal state (success beats a late kill; killed already consumed
-	// it), leftover intent must not leak into a future manual retry.
-	s.ClearKillRequest(task.ID)
 	return true
 }
 

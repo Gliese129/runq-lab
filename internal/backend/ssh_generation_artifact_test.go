@@ -16,15 +16,15 @@ import (
 func seedArtifactTask(t *testing.T, st *store.Store, jobID, taskID, generation, taskDir, logPath string) {
 	t.Helper()
 	ctx := context.Background()
-	if err := st.InsertJob(ctx, &store.JobRow{
-		ID: jobID, ProjectName: "p", Status: "done", TotalTasks: 1,
+	if err := st.ImportFlowRun(ctx, store.FlowRun{
+		ID: jobID, ProjectName: "p", Status: "done", TotalRuns: 1,
 		Target: "hpc", CreatedAt: time.Now(),
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 	finished := time.Now()
-	if err := st.InsertTask(ctx, &store.TaskRow{
-		ID: taskID, JobID: jobID, ProjectName: "p", Command: "true", ParamsJSON: "{}",
+	if err := st.InsertRun(ctx, &store.Run{
+		ID: taskID, FlowRunID: jobID, ProjectName: "p", Command: "true", ParamsJSON: "{}",
 		Status: "success", Target: "hpc", TargetGeneration: generation,
 		TaskDir: taskDir, LogPath: logPath, EnqueuedAt: time.Now(), FinishedAt: &finished,
 	}); err != nil {

@@ -60,24 +60,24 @@ describe('SegmentedProgress', () => {
     expect(wrapper.findAll('.seg-progress > div')).toHaveLength(0)
     const root = wrapper.find('.seg-progress')
     expect(root.attributes('role')).toBe('img')
-    expect(root.attributes('aria-label')).toContain('0 pending of 0 cells')
+    expect(root.attributes('aria-label')).toContain('0 queued of 0 runs')
   })
 
-  it('reads the red bucket honestly as "failed or killed" (backend folds killed)', () => {
+  it('reads the red bucket honestly as "failed or cancelled" (backend folds killed)', () => {
     const wrapper = mount(SegmentedProgress, {
       props: { counts: counts({ total: 4, failed: 4 }) },
       global,
     })
-    expect(wrapper.find('.seg-progress').attributes('aria-label')).toContain('4 failed or killed')
+    expect(wrapper.find('.seg-progress').attributes('aria-label')).toContain('4 failed or cancelled')
   })
 
-  it('pluralizes the accessible summary ("1 cell", not "1 cells")', () => {
+  it('pluralizes the accessible summary ("1 run", not "1 runs")', () => {
     const wrapper = mount(SegmentedProgress, {
       props: { counts: counts({ total: 1, completed: 1 }) },
       global,
     })
     const label = wrapper.find('.seg-progress').attributes('aria-label') ?? ''
-    expect(label).toContain('of 1 cell')
+    expect(label).toContain('of 1 run')
     expect(label).not.toContain('1 cells')
   })
 })

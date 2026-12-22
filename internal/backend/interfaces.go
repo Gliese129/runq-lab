@@ -3,9 +3,7 @@ package backend
 import (
 	"context"
 
-	"github.com/gliese129/runq-lab/internal/job"
 	"github.com/gliese129/runq-lab/internal/logfile"
-	"github.com/gliese129/runq-lab/internal/preflight"
 	"github.com/gliese129/runq-lab/internal/project"
 	"github.com/gliese129/runq-lab/internal/store"
 	"github.com/gliese129/runq-lab/internal/tags"
@@ -19,16 +17,18 @@ type Backend interface {
 	// It is the single source of truth for what this backend can do; the
 	// server and both UIs must consult it instead of inferring from mode.
 	Capabilities() Capabilities
-	// RefreshJob forces a reconcile from external sources. Only meaningful
-	// for poll-model backends; push-model backends return ErrNotSupported.
-	RefreshJob(ctx context.Context, jobID string) error
+	// RefreshFlowRun forces a reconcile of a flow run's runs from their
+	// target.
+	RefreshFlowRun(ctx context.Context, flowRunID string) error
 
-	// ListJobs returns visible jobs. An empty project lists globally (jobs
-	// of archived projects cascade-hidden); a project scope skips the
-	// cascade — navigating into an archived project shows its jobs.
-	ListJobs(ctx context.Context, project string) ([]JobSummary, error)
-	GetJob(ctx context.Context, jobID string) (*JobDetail, error)
-	CompareMetrics(ctx context.Context, jobID, key string, desc bool) ([]CompareRow, error)
+	// ListFlowRuns returns visible flow runs. An empty project lists
+	// globally (those of archived projects cascade-hidden); a project scope
+	// skips the cascade.
+	ListFlowRuns(ctx context.Context, project string) ([]FlowRunSummary, error)
+	// GetFlowRun is the flow run's graph: steps folded, member runs, edges.
+	GetFlowRun(ctx context.Context, flowRunID string) (*FlowRunDetail, error)
+	// CompareMetrics ranks a table's shown runs by one metric.
+	CompareMetrics(ctx context.Context, experimentID, key string, desc bool) ([]CompareRow, error)
 	GPUStatus(ctx context.Context) ([]GPUSlot, error)
 
 	GetTask(ctx context.Context, taskID string) (*TaskView, error)
@@ -40,9 +40,8 @@ type Backend interface {
 	// projections. afterTS > 0 returns only points newer than it — the
 	// ?after= incremental pull for charts.
 	TaskMetrics(ctx context.Context, taskID string, afterTS int64) ([]MetricPoint, error)
-	// MetricKeys is the discovery half of the metrics dual-mode (spec §5.4:
-	// GET /jobs/{id}/metrics without ?key=).
-	MetricKeys(ctx context.Context, jobID string) ([]string, error)
+	// MetricKeys lists the metric keys a table's runs reported.
+	MetricKeys(ctx context.Context, experimentID string) ([]string, error)
 	// TaskMetricBuckets is the chart's bucket mode (spec §6.4): one key,
 	// [fromTS, toTS] (0,0 = full), ≤ maxBuckets aggregated buckets.
 	// Wrapper-completed success/failure tasks read the on-target pyramid
@@ -118,37 +117,30 @@ type Backend interface {
 	// blocked Next must also release it promptly.
 	TaskLogFollow(ctx context.Context, taskID string, offset int64) (LogFollower, error)
 
-	// JobLogSearch greps every task log of the job ON THE OWNING SIDE
-	// (FS.Exec grep — results travel, files don't). Implementations may
-	// cap the number of matches.
-	JobLogSearch(ctx context.Context, jobID, query string) ([]LogMatch, error)
+	// FlowRunLogSearch greps every log of a flow run's runs ON THE OWNING
+	// SIDE (FS.Exec grep — results travel, files don't).
+	FlowRunLogSearch(ctx context.Context, flowRunID, query string) ([]LogMatch, error)
 
 	// JobActivity returns each task's activity.tsv rows (cumulative
 	// bytes/lines, one per 60s tick), decimated ON THE OWNING SIDE to
 	// ≤ ~2000 points per task — stride sampling of cumulative columns
 	// is lossless coarsening, so no index is needed (RQ2-1 §1). Missing
 	// or unreadable files yield empty points, never errors.
-	JobActivity(ctx context.Context, jobID string) (*JobActivity, error)
+	FlowRunActivity(ctx context.Context, flowRunID string) (*JobActivity, error)
 
-	// JobResults assembles the job's runq.record data into the columnar
-	// wire (RQ2-1 §A): pure SQL over ingested result_records, zero
-	// filesystem access — archived jobs stay queryable. Poll-model
-	// backends refresh ingest first (EnsureFresh) so the store is current.
-	JobResults(ctx context.Context, jobID string) (*JobResults, error)
-	// KillTask and KillJob acknowledge durable cancellation requests.
+	// ExperimentResults assembles a table's runq.record data (its shown
+	// runs) into the columnar wire: pure SQL over ingested records.
+	ExperimentResults(ctx context.Context, experimentID string) (*JobResults, error)
+	// KillTask acknowledges a durable cancellation request for one run;
+	// KillFlowRun for every live run of a flow run that no other flow run
+	// needs (SharedKiller stops those too).
 	KillTask(ctx context.Context, taskID string) error
-	KillJob(ctx context.Context, jobID string) error
+	KillFlowRun(ctx context.Context, flowRunID string) error
 
-	SubmitJob(ctx context.Context, cfg job.JobConfig, opts SubmitOptions) (jobID string, totalTasks int, err error)
-	// PreviewSubmit renders what WOULD be submitted (preview is truth, zero
-	// side effects), plus the structured (warning-only) preflight report.
-	// Backends without the concept return ErrNotSupported.
-	PreviewSubmit(ctx context.Context, cfg job.JobConfig) (PreviewResult, error)
 	// Archive = hide from default lists, keep everything; reversible.
-	// ListJobs returns visible jobs only; ListArchivedJobs the rest.
-	ListArchivedJobs(ctx context.Context) ([]JobSummary, error)
-	ArchiveJob(ctx context.Context, jobID string) error
-	UnarchiveJob(ctx context.Context, jobID string) error
+	ListArchivedFlowRuns(ctx context.Context) ([]FlowRunSummary, error)
+	ArchiveFlowRun(ctx context.Context, flowRunID string) error
+	UnarchiveFlowRun(ctx context.Context, flowRunID string) error
 	ArchiveProject(ctx context.Context, name string) error
 	UnarchiveProject(ctx context.Context, name string) error
 	// Clean removes tasks matching the given selectors and their on-disk
@@ -164,34 +156,13 @@ type Backend interface {
 	RenameProject(ctx context.Context, oldName, newName string) error
 }
 
-type SubmitOptions struct {
-	Target string // compute target name; empty = job.target > project.target
-	// Append, when non-nil, receives what an append (cfg.Into) did.
-	Append *job.AppendSummary
-	// Preflight, when non-nil, receives the submit's preflight report
-	// (warnings never block).
-	Preflight *preflight.Report
-}
-
-// JobRenamer changes a job's display name (ref = id or unique id prefix)
-// and returns the resolved job id. Implemented by the service and its proxy.
-type JobRenamer interface {
-	RenameJob(ctx context.Context, ref, newName string) (string, error)
-}
-
 // Tagger sets the tags of experiments and saved views (a list replaces
 // the old one; empty clears) and lists a project's tags with their counts.
 // projectRef "" finds the one project with a view of that name.
 type Tagger interface {
-	SetJobTags(ctx context.Context, ref string, tags []string) (id string, stored []string, err error)
+	SetExperimentTags(ctx context.Context, ref string, tags []string) (id string, stored []string, err error)
 	SetViewTags(ctx context.Context, projectRef, view string, tags []string) (project string, stored []string, err error)
 	ProjectTags(ctx context.Context, projectRef string) (project string, counts []tags.Count, err error)
-}
-
-// VersionPinner chooses which version a cell shows (taskID "" = back to
-// latest) and returns the experiment's status after the change.
-type VersionPinner interface {
-	PinVersion(ctx context.Context, jobRef, cell, taskID string) (string, error)
 }
 
 // Sectioner manages a project's sections (rc6): organization only, no
@@ -203,9 +174,9 @@ type Sectioner interface {
 	AddSectionRule(ctx context.Context, projectRef, section, kind, pattern string) (*store.SectionRule, error)
 	RemoveSectionRule(ctx context.Context, projectRef string, ruleID int64) error
 	SortSections(ctx context.Context, projectRef string) (int, error)
-	// MoveJob files one job (id or unique prefix) under a section of its
-	// own project ("unsorted" clears it) and returns the resolved job id.
-	MoveJob(ctx context.Context, jobRef, section string) (string, error)
+	// MoveFlow files a flow (named by its section and name) under another
+	// section of its project ("unsorted" clears it).
+	MoveFlow(ctx context.Context, projectRef, fromSection, flow, toSection string) error
 	// MoveView files a saved view under a section of its project (""/
 	// "unsorted" makes it project-level). projectRef "" finds the one
 	// project that has a view by that name; returns the project name.
@@ -218,7 +189,13 @@ type SectionOrderer interface {
 	OrderSections(ctx context.Context, projectRef string, names []string) error
 }
 
-// JobExporter renders a submitted job back as job.yaml `tasks:` rows.
-type JobExporter interface {
-	ExportJob(ctx context.Context, jobRef string) ([]byte, error)
+// Experimenter reads tables: the static ablation table of one, and which
+// flow run it shows.
+type Experimenter interface {
+	ListExperiments(ctx context.Context, projectRef string) ([]ExperimentView, error)
+	GetExperiment(ctx context.Context, ref string) (*ExperimentView, error)
+	// SelectFlowRun sets the flow run a table shows ("" = latest).
+	SelectFlowRun(ctx context.Context, ref, flowRunID string) error
+	// RunInputs lists what a run read and waited on.
+	RunInputs(ctx context.Context, runRef string) ([]InputView, error)
 }

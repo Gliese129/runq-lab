@@ -10,7 +10,7 @@ license = "MIT"
 authors = [{name = "runq contributors"}]
 
 # No runtime dependencies: every write is a file in the task directory, and
-# runq.experiment("ex…") talks to the local service with the standard library.
+# runq.experiment("ex-…") talks to the local service with the standard library.
 # runq.stats needs numpy (the "stats" extra); `import runq` does not.
 dependencies = []
 

@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gliese129/runq-lab/internal/job"
 	"github.com/gliese129/runq-lab/internal/project"
+	"github.com/gliese129/runq-lab/internal/remote"
 	"github.com/gliese129/runq-lab/internal/rfs"
 	"github.com/gliese129/runq-lab/internal/store"
 )
@@ -36,15 +36,24 @@ func (f *mappedProjectFS) MkdirAll(name string, perm os.FileMode) error {
 func (f *mappedProjectFS) Remove(name string) error { return os.Remove(f.mapPath(name)) }
 
 type projectSyncLane struct {
-	*UnavailableBackend
+	*fakeFlowLane
 	fs        rfs.FS
 	submitted int
 }
 
 func (l *projectSyncLane) FS() rfs.FS { return l.fs }
-func (l *projectSyncLane) SubmitJob(context.Context, job.JobConfig, SubmitOptions) (string, int, error) {
+func (l *projectSyncLane) SubmitFlowRun(ctx context.Context, proj *project.Config, req remote.FlowRunRequest) (int, error) {
 	l.submitted++
-	return "job-sync", 1, nil
+	return l.fakeFlowLane.SubmitFlowRun(ctx, proj, req)
+}
+
+// submitFlow drafts and submits a one-step flow of project p on target.
+func submitFlow(ctx context.Context, m *MultiBackend, target string) (*DraftSubmitResult, error) {
+	res, err := m.CreateDraft(ctx, DraftRequest{Source: "project: p\nname: f\nsteps:\n  s: {command: \"true\"}\n", Target: target})
+	if err != nil {
+		return nil, err
+	}
+	return m.SubmitDraft(ctx, res.Draft.ID, DraftSubmitOptions{})
 }
 
 func TestCrossTargetSubmitMirrorsProjectBeforeDelegating(t *testing.T) {
@@ -58,8 +67,8 @@ func TestCrossTargetSubmitMirrorsProjectBeforeDelegating(t *testing.T) {
 	sourceRoot, destinationRoot := t.TempDir(), t.TempDir()
 	sourceFS := &mappedProjectFS{FS: rfs.NewLocalFS(), root: sourceRoot}
 	destinationFS := &mappedProjectFS{FS: rfs.NewLocalFS(), root: destinationRoot}
-	sourceLane := &projectSyncLane{UnavailableBackend: NewUnavailableBackend(nil), fs: sourceFS}
-	destinationLane := &projectSyncLane{UnavailableBackend: NewUnavailableBackend(nil), fs: destinationFS}
+	sourceLane := &projectSyncLane{fakeFlowLane: newFakeFlowLane(st), fs: sourceFS}
+	destinationLane := &projectSyncLane{fakeFlowLane: newFakeFlowLane(st), fs: destinationFS}
 	m, err := NewMultiBackend(map[string]Backend{"server-a": sourceLane, "server-b": destinationLane}, st, "server-a")
 	if err != nil {
 		t.Fatal(err)
@@ -84,12 +93,12 @@ func TestCrossTargetSubmitMirrorsProjectBeforeDelegating(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	jobID, total, err := m.SubmitJob(ctx, job.JobConfig{Project: "p"}, SubmitOptions{Target: "server-b"})
+	res, err := submitFlow(ctx, m, "server-b")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if jobID != "job-sync" || total != 1 || destinationLane.submitted != 1 {
-		t.Fatalf("submit result = %q/%d, calls=%d", jobID, total, destinationLane.submitted)
+	if res.NewRuns != 1 || destinationLane.submitted != 1 {
+		t.Fatalf("submit result = %+v, calls=%d", res, destinationLane.submitted)
 	}
 	got, err := os.ReadFile(filepath.Join(destinationRoot, "src", "main.go"))
 	if err != nil || string(got) != "source" {
@@ -123,7 +132,7 @@ func TestProjectRejectsUndeclaredSubmitTarget(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 	root := t.TempDir()
 	fsys := &mappedProjectFS{FS: rfs.NewLocalFS(), root: root}
-	lane := &projectSyncLane{UnavailableBackend: NewUnavailableBackend(nil), fs: fsys}
+	lane := &projectSyncLane{fakeFlowLane: newFakeFlowLane(st), fs: fsys}
 	m, err := NewMultiBackend(map[string]Backend{"server-a": lane, "server-b": lane}, st, "server-a")
 	if err != nil {
 		t.Fatal(err)
@@ -134,7 +143,7 @@ func TestProjectRejectsUndeclaredSubmitTarget(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = m.SubmitJob(ctx, job.JobConfig{Project: "p"}, SubmitOptions{Target: "server-b"})
+	_, err = submitFlow(ctx, m, "server-b")
 	if err == nil || !strings.Contains(err.Error(), "not declared") {
 		t.Fatalf("undeclared target error = %v", err)
 	}

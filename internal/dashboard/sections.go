@@ -139,41 +139,26 @@ func (s *Server) handleOrderSections(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, backend.ActionResponse{OK: true})
 }
 
-func (s *Server) handleMoveJob(w http.ResponseWriter, r *http.Request) {
+// handleMoveFlow — POST /projects/{name}/flows/move {from, flow, to}.
+func (s *Server) handleMoveFlow(w http.ResponseWriter, r *http.Request) {
 	sec, ok := s.sectioner(w)
 	if !ok {
 		return
 	}
 	var body struct {
-		Section string `json:"section"`
+		From string `json:"from"`
+		Flow string `json:"flow"`
+		To   string `json:"to"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErrorStatus(w, http.StatusBadRequest, err)
 		return
 	}
-	id, err := sec.MoveJob(r.Context(), r.PathValue("id"), body.Section)
-	if err != nil {
+	if err := sec.MoveFlow(r.Context(), r.PathValue("name"), body.From, body.Flow, body.To); err != nil {
 		writeErrorStatus(w, http.StatusBadRequest, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"id": id, "section": body.Section})
-}
-
-// handleExportJob — GET /jobs/{id}/export: the frozen job as job.yaml
-// `tasks:` rows (text/yaml), ready to feed back to submit.
-func (s *Server) handleExportJob(w http.ResponseWriter, r *http.Request) {
-	ex, ok := s.backend.(backend.JobExporter)
-	if !ok {
-		writeErrorStatus(w, http.StatusNotImplemented, fmt.Errorf("export is not supported by this backend"))
-		return
-	}
-	out, err := ex.ExportJob(r.Context(), r.PathValue("id"))
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
-	_, _ = w.Write(out)
+	writeJSON(w, http.StatusOK, map[string]string{"flow": body.Flow, "section": body.To})
 }
 
 // handleMoveView files a saved view under a project section (body:

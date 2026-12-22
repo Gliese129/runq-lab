@@ -12,7 +12,7 @@
     <template v-if="health">
       <!-- Targets: quiet when fine — no times on the page; hover for each
            one's last read and last check. Only a target in trouble (it is
-           unreachable, or the backend calls its experiments stale) is
+           unreachable, or the backend calls its flow runs stale) is
            named. -->
       <span v-if="health.targets.length > 0 && !targetIssues.length" class="seg" :title="targetChecks">
         {{ t('statusbar.targets_n', { n: health.targets.length }) }}
@@ -43,8 +43,8 @@ import { useQueryClient } from '@tanstack/vue-query'
 import { useConnection } from '@/composables/useConnection'
 import { useHealthQuery } from '@/queries/useHealthQuery'
 import { formatDuration, relativeTime } from '@/utils/relativeTime'
-import { useJobsListQuery } from '@/queries/useJobQueries'
-import { lastReads, staleTargets } from '@/utils/freshness'
+import { useFlowRunsQuery } from '@/queries/useFlowRunQueries'
+import { lastReads, staleTargets, staleText } from '@/utils/freshness'
 
 const { t } = useI18n()
 const conn = useConnection()
@@ -54,18 +54,18 @@ const qc = useQueryClient()
 const healthQuery = useHealthQuery()
 const health = computed(() => healthQuery.data.value ?? null)
 
-const jobsQuery = useJobsListQuery()
+const flowRunsQuery = useFlowRunsQuery()
 const targetIssues = computed(() => {
-  const stale = staleTargets(jobsQuery.data.value ?? [])
+  const stale = staleTargets(flowRunsQuery.data.value ?? [])
   const out: { name: string; text: string }[] = []
   for (const tg of health.value?.targets ?? []) {
     if (!tg.reachable) out.push({ name: tg.name, text: t('statusbar.target_unreachable', { name: tg.name }) })
-    else if (stale.has(tg.name)) out.push({ name: tg.name, text: t('statusbar.target_stale', { name: tg.name, time: relativeTime(stale.get(tg.name)!) }) })
+    else if (stale.has(tg.name)) out.push({ name: tg.name, text: `${tg.name} · ${staleText(t, stale.get(tg.name), relativeTime)}` })
   }
   return out
 })
 const targetChecks = computed(() => {
-  const reads = lastReads(jobsQuery.data.value ?? [])
+  const reads = lastReads(flowRunsQuery.data.value ?? [])
   return (health.value?.targets ?? []).map((tg) => t('statusbar.target_hover', {
     name: tg.name,
     read: reads.has(tg.name) ? relativeTime(reads.get(tg.name)!) : '—',

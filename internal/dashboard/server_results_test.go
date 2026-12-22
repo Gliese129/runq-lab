@@ -18,7 +18,7 @@ type resultsStubBackend struct {
 	resp  *backend.JobResults
 }
 
-func (b *resultsStubBackend) JobResults(_ context.Context, jobID string) (*backend.JobResults, error) {
+func (b *resultsStubBackend) ExperimentResults(_ context.Context, jobID string) (*backend.JobResults, error) {
 	b.jobID = jobID
 	return b.resp, nil
 }
@@ -49,7 +49,7 @@ func TestHandleJobResults(t *testing.T) {
 	srv := NewServer(be, &config.GlobalConfig{})
 
 	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/jobs/j1/results", nil))
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/experiments/j1/results", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
 	}

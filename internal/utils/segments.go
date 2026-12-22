@@ -12,6 +12,9 @@ import (
 //
 //   - [[-ar {{param.ar_id}}]] — value segment: exactly one {{param.*}};
 //     dropped when that param is missing or empty.
+//   - [[-hold_jid {{deps}}]] — the built-in {{deps}} (upstream scheduler
+//     job ids) works the same way: dropped when the run has nothing to wait
+//     for natively. It is a scheduler fact, never a task param.
 //   - [[--no-requeue]] — switch segment: a bare flag bound to the param of
 //     the same name (leading dashes stripped, inner dashes kept); emitted
 //     only when the param is truthy (see Truthy).
@@ -21,13 +24,15 @@ import (
 
 var (
 	segmentParamRe = regexp.MustCompile(`\{\{\s*param\.([\w\-]+)\s*}}`)
+	segmentVarRe   = regexp.MustCompile(`\{\{\s*(param\.[\w\-]+|deps)\s*}}`)
 	segmentFlagRe  = regexp.MustCompile(`^\s*(-{1,2}([A-Za-z0-9_][\w\-]*))\s*$`)
 )
 
 type templateSegment struct {
 	start, end int    // byte span of "[[...]]" in the template
 	inner      string // text between the brackets
-	param      string // value segment: the one {{param.*}} name
+	key        string // value segment: its one var, "param.NAME" or "deps"
+	param      string // value segment on a param: NAME
 	flag       string // switch segment: the literal flag, e.g. "--no-requeue"
 	flagParam  string // switch segment: its param name, e.g. "no-requeue"
 }
@@ -54,16 +59,20 @@ func parseSegments(tmpl string) ([]templateSegment, error) {
 			return nil, fmt.Errorf("optional segment [[%s]]: segments cannot be nested", inner)
 		}
 		seg := templateSegment{start: start, end: start + 2 + c + 2, inner: inner}
-		refs := segmentParamRe.FindAllStringSubmatch(inner, -1)
+		refs := segmentVarRe.FindAllStringSubmatch(inner, -1)
 		switch {
 		case len(refs) == 1:
-			seg.param = refs[0][1]
+			seg.key = refs[0][1]
+			seg.param = strings.TrimPrefix(seg.key, "param.")
+			if seg.key == DepsVar {
+				seg.param = ""
+			}
 		case len(refs) > 1:
 			var split []string
 			for _, r := range refs {
-				split = append(split, "[[... {{param."+r[1]+"}}]]")
+				split = append(split, "[[... {{"+r[1]+"}}]]")
 			}
-			return nil, fmt.Errorf("optional segment [[%s]] references %d params; use one {{param.*}} per segment: %s",
+			return nil, fmt.Errorf("optional segment [[%s]] references %d values; use one {{param.*}} or {{deps}} per segment: %s",
 				inner, len(refs), strings.Join(split, " "))
 		default:
 			m := segmentFlagRe.FindStringSubmatch(inner)
@@ -76,6 +85,33 @@ func parseSegments(tmpl string) ([]templateSegment, error) {
 		i = seg.end
 	}
 	return segs, nil
+}
+
+// DepsVar is the built-in submit_template var holding the upstream scheduler
+// job ids a run waits for, joined in the target's dialect.
+const DepsVar = "deps"
+
+// DepsOutsideSegment reports whether tmpl uses {{deps}} outside an optional
+// segment. A bare {{deps}} would render an empty dependency flag for every
+// run without upstreams, so it is only meaningful inside [[...]].
+func DepsOutsideSegment(tmpl string) bool {
+	segs, err := parseSegments(tmpl)
+	if err != nil {
+		return false // rendering reports the parse error
+	}
+	var rest strings.Builder
+	last := 0
+	for _, s := range segs {
+		rest.WriteString(tmpl[last:s.start])
+		last = s.end
+	}
+	rest.WriteString(tmpl[last:])
+	for _, m := range segmentVarRe.FindAllStringSubmatch(rest.String(), -1) {
+		if m[1] == DepsVar {
+			return true
+		}
+	}
+	return false
 }
 
 // SegmentSwitchParams returns the param names bound by switch segments
@@ -127,7 +163,7 @@ func renderSubmit(tmpl string, vars map[string]string, collectParams bool) (stri
 				params = append(params, s.flagParam)
 			}
 			continue
-		case s.param != "" && vars["param."+s.param] != "":
+		case s.key != "" && vars[s.key] != "":
 			out = append(out, s.inner...)
 			continue
 		}

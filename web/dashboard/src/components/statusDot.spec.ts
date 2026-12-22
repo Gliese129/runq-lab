@@ -35,7 +35,7 @@ describe('StatusDot', () => {
       plugins: [createI18n({ legacy: false, locale: 'zh-CN', messages: { 'zh-CN': zhCN } })],
     }
     const w = mount(StatusDot, { props: { status: 'killed', kind: 'job' as const, size: 14 }, global: globalZh })
-    expect(w.find('svg').attributes('aria-label')).toBe('已终止')
+    expect(w.find('svg').attributes('aria-label')).toBe('已取消')
   })
 
   it('shows live states as a breathing dot at every size, never a spinning glyph', () => {

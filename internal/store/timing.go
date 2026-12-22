@@ -23,10 +23,10 @@ func ParseTaskTimes(raw string) TaskTimes {
 	}
 	return history
 }
-func CurrentTaskTimes(row TaskRow) map[string]TimeEvidence {
+func CurrentTaskTimes(row Run) map[string]TimeEvidence {
 	return ParseTaskTimes(row.TimingJSON)
 }
-func TimingFields(row TaskRow, events map[string]TimeEvidence) map[string]any {
+func TimingFields(row Run, events map[string]TimeEvidence) map[string]any {
 	times := ParseTaskTimes(row.TimingJSON)
 	if times == nil {
 		times = map[string]TimeEvidence{}
@@ -55,11 +55,11 @@ func TimingFields(row TaskRow, events map[string]TimeEvidence) map[string]any {
 	raw, _ := json.Marshal(times)
 	return map[string]any{"timing_json": string(raw)}
 }
-func ControllerTime(row TaskRow, name string, now time.Time) map[string]any {
+func ControllerTime(row Run, name string, now time.Time) map[string]any {
 	return TimingFields(row, map[string]TimeEvidence{name: {At: now.Unix(), Source: "controller", ObservedAt: now.Unix()}})
 }
 
-func initializeTaskTiming(row *TaskRow) {
+func initializeTaskTiming(row *Run) {
 	if row.TimingJSON == "" && !row.EnqueuedAt.IsZero() {
 		if value, ok := ControllerTime(*row, "enqueued_at", row.EnqueuedAt)["timing_json"]; ok {
 			row.TimingJSON = value.(string)

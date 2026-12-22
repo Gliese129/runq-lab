@@ -50,10 +50,10 @@ func TestSGEQstatErrorIsNotGone(t *testing.T) {
 				defer st.Close()
 				dir := t.TempDir()
 				jobID, taskID := seedTask(t, st, dir, "running", SourceWrapper)
-				if _, err := st.DB().Exec(`UPDATE jobs SET target = 'tsubame'`); err != nil {
+				if _, err := st.DB().Exec(`UPDATE flow_runs SET target = 'tsubame'`); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := st.DB().Exec(`UPDATE tasks SET target = 'tsubame'`); err != nil {
+				if _, err := st.DB().Exec(`UPDATE runs SET target = 'tsubame'`); err != nil {
 					t.Fatal(err)
 				}
 				if err := os.WriteFile(filepath.Join(dir, statusFileName), []byte(`{"status":"running"}`), 0o644); err != nil {
@@ -77,7 +77,7 @@ func TestSGEQstatErrorIsNotGone(t *testing.T) {
 				})}
 
 				runErr := entry.run(b, jobID)
-				tk, err := st.GetTask(context.Background(), taskID)
+				tk, err := st.GetRun(context.Background(), taskID)
 				if err != nil {
 					t.Fatal(err)
 				}

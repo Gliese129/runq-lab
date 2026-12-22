@@ -1,55 +1,11 @@
 <template>
   <div>
-    <!-- Names are paths ("eval/V150/EN-plain/accuracy"): one chip row per
-         path level that varies, the metric itself last. A level with
-         nothing picked means "all"; the metric row picks the lines.
-         Folded by default: the header says what is drawn. -->
-    <v-expansion-panels v-if="metricKeys.length > 1" v-model="pickerOpen" variant="accordion" flat class="picker mb-2">
-      <v-expansion-panel value="open">
-        <v-expansion-panel-title class="picker-title">
-          <span class="text-caption font-mono picker-summary">{{ selectionSummary }}</span>
-        </v-expansion-panel-title>
-        <v-expansion-panel-text>
-          <div class="facets">
-            <div v-for="f in facetModel.facets" :key="f.level" class="facet-row">
-              <span class="facet-label text-caption text-on-surface-variant">
-                {{ f.level < 0 ? t('task.metric_facet') : (f.level === firstLevel && facetModel.shared ? facetModel.shared : '') }}
-              </span>
-              <div class="facet-chips" :class="{ 'facet-scroll': f.level < 0 && f.values.length > LEAF_FILTER_AT }">
-                <v-text-field
-                  v-if="f.level < 0 && f.values.length > LEAF_FILTER_AT"
-                  v-model="leafFilter"
-                  density="compact"
-                  variant="outlined"
-                  hide-details
-                  clearable
-                  :placeholder="t('task.metric_filter')"
-                  class="leaf-filter"
-                />
-                <v-chip
-                  v-for="v in shownValues(f)" :key="v"
-                  size="x-small"
-                  role="button"
-                  :aria-pressed="isPicked(f.level, v)"
-                  :variant="isPicked(f.level, v) ? 'flat' : 'outlined'"
-                  :color="isPicked(f.level, v) ? 'primary' : undefined"
-                  @click="toggle(f.level, v)"
-                >{{ v }}</v-chip>
-              </div>
-            </div>
-            <div v-if="matchedKeys.length > MAX_LINES" class="text-caption text-on-surface-variant">
-              {{ t('task.metric_capped', { shown: MAX_LINES, total: matchedKeys.length }) }}
-            </div>
-          </div>
-        </v-expansion-panel-text>
-      </v-expansion-panel>
-    </v-expansion-panels>
     <!-- One fixed-height frame hosts BOTH the canvas and the empty text:
          the two states share the same box, so neither data arrival nor an
          emptied selection can shift the layout. The canvas stays in flow
          (a chartless canvas is invisible); the empty message overlays it
          and carries the accessible text while there is nothing to show. -->
-    <div class="chart-frame">
+    <div class="chart-frame" :class="{ small }">
       <!-- role="img" only while a chart is actually drawn: an empty-named
            image is screen-reader noise. Two DISTINCT empty states: no data
            at all vs. data present but every series toggled off. -->
@@ -60,7 +16,8 @@
         :aria-hidden="hasChart ? undefined : 'true'"
       />
       <div v-if="!hasChart" class="chart-empty text-caption text-on-surface-variant">
-        {{ hasData ? t('task.all_series_hidden') : t('task.no_metrics') }}
+        <v-progress-circular v-if="loading" indeterminate size="18" width="2" />
+        <template v-else-if="!blank">{{ t(keys.length ? 'task.no_metrics' : 'task.all_series_hidden') }}</template>
       </div>
     </div>
     <!-- A NaN/Inf reaches us as null and draws as a gap; say so, or a gap
@@ -76,21 +33,23 @@ import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useTheme } from 'vuetify'
 import { seriesColor, seriesDash } from '@/components/views/charts/chartGeom'
-import { buildFacets, initialSelection, selectNames, seriesLabels, type Facet, type FacetSelection } from '@/utils/metricFacets'
-import { Chart, LineController, LineElement, PointElement, LinearScale, CategoryScale, Legend, Tooltip, Filler } from 'chart.js'
+import type { RunCurve } from '@/types/api'
+import { seriesLabels } from '@/utils/metricFacets'
+import { Chart, LineController, LineElement, PointElement, LinearScale, Tooltip } from 'chart.js'
 
-Chart.register(LineController, LineElement, PointElement, LinearScale, CategoryScale, Legend, Tooltip, Filler)
+Chart.register(LineController, LineElement, PointElement, LinearScale, Tooltip)
 
-interface MetricPoint {
-  key: string
-  value: number | null // null: a NaN/Inf the SDK wrote as null
-  step?: number
-  ts: number
-}
-
-const props = defineProps<{
-  points: MetricPoint[]
-}>()
+/** The curves of the picked metrics. The picker, the names and the colours'
+ *  legend are the caller's (RunCurves). */
+const props = withDefaults(defineProps<{
+  curves: RunCurve[]
+  /** the colour slot of the first, when each has its own chart */
+  first?: number
+  small?: boolean
+  loading?: boolean
+  /** the caller says why there is nothing */
+  blank?: boolean
+}>(), { first: 0, small: false, loading: false, blank: false })
 
 const { t } = useI18n()
 const theme = useTheme()
@@ -98,114 +57,33 @@ const theme = useTheme()
 const canvas = ref<HTMLCanvasElement>()
 let chart: Chart | null = null
 
-const metricKeys = computed(() => {
-  const keys = new Set<string>()
-  for (const p of props.points) keys.add(p.key)
-  return [...keys].sort()
-})
+const keys = computed(() => props.curves.map((c) => c.key))
+const labels = computed(() => seriesLabels(keys.value))
+const hasChart = computed(() => props.curves.some((c) => c.step.length > 0))
 
-const facetModel = computed(() => buildFacets(metricKeys.value))
-const firstLevel = computed(() => facetModel.value.facets[0]?.level)
+const chartLabel = computed(() => t('task.metrics_chart', { keys: keys.value.join(', ') }))
 
-// Lines past this get unreadable; the rest are listed as a count.
-const MAX_LINES = 12
-// Above this many metrics the metric row gets a filter box.
-const LEAF_FILTER_AT = 16
-
-const selection = ref<FacetSelection>(new Map())
-const leafFilter = ref<string | null>('')
-// Sticks once the user touches the picker: without it, the next poll
-// (new metricKeys array reference) re-picked the defaults and overrode
-// an explicit "show nothing" choice.
-let userTouched = false
-
-watch(metricKeys, (keys) => {
-  if (!userTouched && !selection.value.get(-1)?.size && keys.length > 0) {
-    selection.value = initialSelection(keys)
-  }
-}, { immediate: true })
-
-function isPicked(level: number, v: string) {
-  return selection.value.get(level)?.has(v) ?? false
-}
-
-function toggle(level: number, v: string) {
-  const next: FacetSelection = new Map([...selection.value].map(([k, s]) => [k, new Set(s)]))
-  const s = next.get(level) ?? new Set<string>()
-  if (s.has(v)) s.delete(v)
-  else s.add(v)
-  next.set(level, s)
-  userTouched = true
-  selection.value = next
-}
-
-function shownValues(f: Facet) {
-  const q = (leafFilter.value ?? '').trim().toLowerCase()
-  if (f.level >= 0 || !q) return f.values
-  // Picked metrics stay visible while filtering so they can be unpicked.
-  return f.values.filter((v) => v.toLowerCase().includes(q) || isPicked(-1, v))
-}
-
-const matchedKeys = computed(() => selectNames(metricKeys.value, selection.value))
-const visibleKeys = computed(() => new Set(matchedKeys.value.slice(0, MAX_LINES)))
-const labels = computed(() => seriesLabels([...visibleKeys.value]))
-
-const pickerOpen = ref<string | undefined>(undefined)
-// "accuracy · V150 · 4 lines" — the picked values per row, metric first.
-const selectionSummary = computed(() => {
-  const leaf = [...(selection.value.get(-1) ?? [])].sort()
-  const narrowed = facetModel.value.facets
-    .filter((f) => f.level >= 0 && selection.value.get(f.level)?.size)
-    .map((f) => [...selection.value.get(f.level)!].sort().join(', '))
-  const parts = [leaf.length ? leaf.join(', ') : t('task.metric_none'), ...narrowed]
-  return `${parts.join(' · ')} — ${t('task.metric_lines', visibleKeys.value.size)}`
-})
-
-const hasData = computed(() => props.points.length > 0)
-// A chart exists only when there is data AND at least one visible series —
-// the role/label/empty-text split above keys off this, not off hasData.
-const hasChart = computed(() => hasData.value && visibleKeys.value.size > 0)
-
-// Accessible name for the canvas — lists the currently VISIBLE series so
-// screen-reader users know what the picture claims to show; it tracks the
-// chip toggles automatically.
-const chartLabel = computed(() =>
-  t('task.metrics_chart', { keys: [...visibleKeys.value].join(', ') }))
-
-// Visible series with null (non-finite) values: how many and where first.
-const nonFinite = computed(() => {
-  const out: Array<{ key: string; label: string; count: number; firstStep: number | string }> = []
-  for (const key of visibleKeys.value) {
-    let count = 0
-    let firstStep: number | string = '?'
-    // x is the step, else the index within this key — as buildDatasets draws it
-    props.points.filter(p => p.key === key).forEach((p, idx) => {
-      if (p.value !== null) return
-      if (count === 0) firstStep = p.step ?? idx
-      count++
-    })
-    if (count > 0) out.push({ key, label: labels.value.get(key) ?? key, count, firstStep })
-  }
-  return out
-})
+// The curves with null (non-finite) values: how many and where first.
+const nonFinite = computed(() => props.curves.flatMap((c) => {
+  const at = c.value.flatMap((v, i) => (v === null ? [i] : []))
+  return at.length ? [{ key: c.key, label: labels.value.get(c.key) ?? c.key, count: at.length, firstStep: c.step[at[0]] }] : []
+}))
 
 function buildDatasets() {
-  return [...visibleKeys.value].map((key, i) => {
-    const keyPoints = props.points.filter(p => p.key === key)
-    return {
-      label: labels.value.get(key) ?? key,
-      // idx from map, NOT keyPoints.indexOf(p): that was O(k²) per rebuild
-      data: keyPoints.map((p, idx) => ({ x: p.step ?? idx, y: p.value })),
-      borderColor: seriesColor(i, theme.global.current.value.dark),
-      backgroundColor: seriesColor(i, theme.global.current.value.dark) + '20',
-      borderDash: seriesDash(i),
-      borderWidth: 1.5,
-      pointRadius: 0,
-      // Straight segments: a spline overshoots and draws values never recorded.
-      tension: 0,
-      fill: false,
-    }
-  })
+  const dark = theme.global.current.value.dark
+  return props.curves.map((c, i) => ({
+    label: labels.value.get(c.key) ?? c.key,
+    data: c.step.map((x, j) => ({ x, y: c.value[j] })),
+    borderColor: seriesColor(props.first + i, dark),
+    backgroundColor: seriesColor(props.first + i, dark) + '20',
+    borderDash: seriesDash(props.first + i),
+    borderWidth: 1.5,
+    // A sparse curve (an eval every 30 steps) shows where it was measured.
+    pointRadius: c.step.length <= 20 ? 3 : 0,
+    // Straight segments: a spline overshoots and draws values never recorded.
+    tension: 0,
+    fill: false,
+  }))
 }
 
 function buildChart() {
@@ -230,12 +108,14 @@ function buildChart() {
         },
       },
       plugins: {
-        legend: { position: 'top', labels: { boxWidth: 12, font: { size: 11 } } },
-        // Legend labels are shortened; the tooltip names the full metric.
+        legend: { display: false },
+        // The values at one step: curves logged at different steps must not
+        // be read side by side by their index.
         tooltip: {
-          mode: 'index',
+          mode: 'nearest',
+          axis: 'x',
           intersect: false,
-          callbacks: { label: (c) => `${[...visibleKeys.value][c.datasetIndex] ?? c.dataset.label}: ${c.formattedValue}` },
+          callbacks: { label: (c) => `${keys.value[c.datasetIndex] ?? c.dataset.label}: ${c.formattedValue}` },
         },
       },
       interaction: { mode: 'nearest', axis: 'x', intersect: false },
@@ -243,13 +123,10 @@ function buildChart() {
   })
 }
 
-// Poll updates arrive as a NEW points array every few seconds. Rebuilding
-// the chart each time destroyed canvas state (and legend hover) — update
-// in place when the visible series set is unchanged; rebuild only when
-// the series themselves change. Empty data destroys explicitly (a stale
-// chart used to linger and show the previous task's curves).
-watch([() => props.points, visibleKeys], () => {
-  if (props.points.length === 0 || visibleKeys.value.size === 0) {
+// A poll brings new arrays: update in place while the lines are the same, so
+// the hover survives; rebuild when the lines change.
+watch(() => props.curves, () => {
+  if (!hasChart.value) {
     if (chart) { chart.destroy(); chart = null }
     return
   }
@@ -263,80 +140,21 @@ watch([() => props.points, visibleKeys], () => {
   }
 })
 
-// Theme switch: buildChart() reads grid/tick colors at build time, so an
-// existing chart must be rebuilt once for the new palette. Deliberately a
-// separate watcher — the points/visibleKeys one above updates in place
-// and its logic stays untouched.
+// Colours are read when the chart is built.
 watch(() => theme.global.name.value, () => {
   if (chart) buildChart()
 })
 
-onMounted(() => { if (props.points.length > 0) buildChart() })
+onMounted(() => { if (hasChart.value) buildChart() })
 onUnmounted(() => { if (chart) chart.destroy() })
 </script>
 
 <style scoped>
-.picker {
-  border: 1px solid rgb(var(--v-theme-outline-variant));
-  border-radius: 6px;
-}
-.picker :deep(.v-expansion-panel-title) {
-  min-height: 32px;
-  padding: 4px 10px;
-}
-.picker :deep(.v-expansion-panel-title--active) {
-  min-height: 32px;
-}
-.picker :deep(.v-expansion-panel-text__wrapper) {
-  padding: 4px 10px 10px;
-}
-.picker-summary {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.facets {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.facet-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-}
-.facet-label {
-  flex: 0 0 56px;
-  padding-top: 2px;
-  font-family: var(--font-mono, monospace);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.facet-chips {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-}
-.facet-scroll {
-  max-height: 96px;
-  overflow-y: auto;
-}
-.leaf-filter {
-  flex: 0 0 160px;
-}
-.leaf-filter :deep(.v-field__input) {
-  min-height: 24px;
-  padding-top: 0;
-  padding-bottom: 0;
-  font-size: var(--fs-meta);
-}
 .chart-frame {
   position: relative;
   height: 300px;
 }
+.chart-frame.small { height: 180px; }
 .chart-frame canvas {
   display: block;
   width: 100%;

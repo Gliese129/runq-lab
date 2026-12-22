@@ -22,23 +22,26 @@ func seedResultsStore(t *testing.T, taskIDs ...string) *store.Store {
 	}
 	t.Cleanup(func() { st.Close() })
 	ctx := context.Background()
-	if _, err := st.DB().Exec(`INSERT INTO projects (name, config_json) VALUES ('p', '{}')`); err != nil {
+	if _, err := st.DB().Exec(`INSERT INTO projects (name, id, config_json) VALUES ('p', 'pj-p', '{}')`); err != nil {
 		t.Fatalf("insert project: %v", err)
 	}
-	if err := st.InsertJob(ctx, &store.JobRow{
-		ID: "j1", ProjectName: "p", ConfigJSON: "{}",
-		Status: "running", TotalTasks: len(taskIDs), CreatedAt: time.Now(),
-	}); err != nil {
+	if err := st.ImportFlowRun(ctx, store.FlowRun{
+		ID: "j1", ProjectName: "p",
+		Status: "running", TotalRuns: len(taskIDs), CreatedAt: time.Now(),
+	}, nil); err != nil {
 		t.Fatalf("insert job: %v", err)
 	}
 	for _, id := range taskIDs {
-		if err := st.InsertTask(ctx, &store.TaskRow{
-			ID: id, JobID: "j1", ProjectName: "p",
+		if err := st.InsertRun(ctx, &store.Run{
+			ID: id, FlowRunID: "j1", ProjectName: "p",
 			Command: "echo", ParamsJSON: "{}", GPUsNeeded: 1,
 			Status: "running", EnqueuedAt: time.Now(),
 		}); err != nil {
 			t.Fatalf("insert task %s: %v", id, err)
 		}
+	}
+	if len(taskIDs) > 0 {
+		intoTable(t, st, "j1", taskIDs...)
 	}
 	return st
 }
@@ -48,7 +51,7 @@ func insertRecords(t *testing.T, st *store.Store, taskID string, rows [][2]strin
 	recs := make([]store.ResultRecordRow, len(rows))
 	for i, r := range rows {
 		recs[i] = store.ResultRecordRow{
-			TaskID: taskID, JobID: "j1", TS: tsBase + int64(i),
+			RunID: taskID, ExperimentID: "j1", TS: tsBase + int64(i),
 			AxesJSON: r[0], MetricsJSON: r[1],
 		}
 	}
@@ -254,7 +257,7 @@ func TestResultsOffAxisTailInvariant(t *testing.T) {
 	// Second off-axis record with an EARLIER ts than the first one,
 	// inserted later — the tail must come out ts-sorted regardless.
 	if err := st.ApplyResultsIngestDelta(context.Background(), "t1", false,
-		[]store.ResultRecordRow{{TaskID: "t1", JobID: "j1", TS: 50,
+		[]store.ResultRecordRow{{RunID: "t1", ExperimentID: "j1", TS: 50,
 			AxesJSON: `{"model":"a"}`, MetricsJSON: `{"m":8}`}},
 		1, store.FileIngestMark{}); err != nil {
 		t.Fatalf("insert off-axis record: %v", err)
@@ -387,17 +390,24 @@ func TestResultsEmptyJobShape(t *testing.T) {
 
 // Superseded tasks are history: their records leave the results endpoint
 // and view input (approach/append-cell-rules).
-func TestResultsLeaveOutSupersededTasks(t *testing.T) {
+func TestResultsShowTheLatestVersionOnly(t *testing.T) {
 	ctx := context.Background()
 	st := seedResultsStore(t, "old", "new")
 	insertRecords(t, st, "old", [][2]string{{`{"split":"test"}`, `{"acc":0.1}`}}, 100)
 	insertRecords(t, st, "new", [][2]string{{`{"split":"test"}`, `{"acc":0.9}`}}, 200)
-	row := store.ResultRecordRow{TaskID: store.ProducerSourceID("old", "scorer"), JobID: "j1", TS: 300, AxesJSON: `{"split":"test"}`, MetricsJSON: `{"acc":0.2}`}
+	row := store.ResultRecordRow{RunID: store.ProducerSourceID("old", "scorer"), ExperimentID: "j1", TS: 300, AxesJSON: `{"split":"test"}`, MetricsJSON: `{"acc":0.2}`}
 	if err := st.ApplyProducerResultsDelta(ctx, "old", "scorer", false, []store.ResultRecordRow{row}, store.FileIngestMark{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.DB().Exec(`UPDATE tasks SET superseded_by = 'new', status = 'failed' WHERE id = 'old'`); err != nil {
-		t.Fatal(err)
+	// old is v1 and new is v2 of one cell: the table shows v2 only.
+	for _, q := range []string{
+		`UPDATE runs SET cell_id = 'ce-new', version = 1, status = 'failed' WHERE id = 'old'`,
+		`UPDATE runs SET version = 2 WHERE id = 'new'`,
+		`UPDATE cells SET last_version = 2 WHERE id = 'ce-new'`,
+	} {
+		if _, err := st.DB().Exec(q); err != nil {
+			t.Fatal(err)
+		}
 	}
 	out, err := jobResultsFromDB(ctx, st, "j1")
 	if err != nil {
@@ -418,7 +428,7 @@ func TestResultsGroupBySectionAndProducer(t *testing.T) {
 	ctx := context.Background()
 	st := seedResultsStore(t, "t1")
 	for i, p := range []string{"score_a", "score_b"} {
-		row := store.ResultRecordRow{TaskID: store.ProducerSourceID("t1", p), JobID: "j1", Section: p, TS: int64(i + 1), AxesJSON: `{"split":"test"}`, MetricsJSON: `{"acc":0.5}`}
+		row := store.ResultRecordRow{RunID: store.ProducerSourceID("t1", p), ExperimentID: "j1", Section: p, TS: int64(i + 1), AxesJSON: `{"split":"test"}`, MetricsJSON: `{"acc":0.5}`}
 		if err := st.ApplyProducerResultsDelta(ctx, "t1", p, false, []store.ResultRecordRow{row}, store.FileIngestMark{}); err != nil {
 			t.Fatal(err)
 		}
@@ -453,5 +463,22 @@ func TestResultsFlattenEst(t *testing.T) {
 	// As written, an estimate's parts right after it.
 	if got := strings.Join(res.Schema.Metrics, ","); got != "loss,acc,acc.stderr,acc.n,acc.ci95_lo,acc.ci95_hi" {
 		t.Errorf("metric order %s", got)
+	}
+}
+
+// A metric keeps its estimates' unit only while every record agrees.
+func TestResultsUnits(t *testing.T) {
+	st := seedResultsStore(t, "t1")
+	insertRecords(t, st, "t1", [][2]string{
+		{`{"k":1}`, `{"acc":{"value":0.5,"unit":"pct"},"mixed":{"value":0.5,"unit":"pct"},"loss":1.5}`},
+		{`{"k":2}`, `{"acc":{"value":null,"n":0},"mixed":0.6,"loss":1.4}`},
+		{`{"k":3}`, `{"acc":{"value":0.7,"unit":"pct"},"mixed":{"value":0.5,"unit":"pct"}}`},
+	}, 100)
+	res, err := jobResultsFromDB(context.Background(), st, "j1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := res.Schema.Units; len(got) != 1 || got["acc"] != "pct" {
+		t.Errorf("units = %v, want acc: pct", got)
 	}
 }

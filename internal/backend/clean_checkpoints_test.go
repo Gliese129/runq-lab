@@ -23,13 +23,13 @@ func TestCleanCheckpointsOnlyDeletesCheckpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	if _, err := st.DB().Exec(`INSERT INTO projects (name, config_json) VALUES ('p', '{}')`); err != nil {
+	if _, err := st.DB().Exec(`INSERT INTO projects (name, id, config_json) VALUES ('p', 'pj-p', '{}')`); err != nil {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
 	jobs := map[string]string{"jbdone": "done", "jbrun": "running"}
 	for id, status := range jobs {
-		if err := st.InsertJob(ctx, &store.JobRow{ID: id, ProjectName: "p", ConfigJSON: "{}", Status: status, TotalTasks: 1, CreatedAt: time.Now()}); err != nil {
+		if err := st.ImportFlowRun(ctx, store.FlowRun{ID: id, ProjectName: "p", Status: status, TotalRuns: 1, CreatedAt: time.Now()}, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -43,7 +43,7 @@ func TestCleanCheckpointsOnlyDeletesCheckpoints(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := st.InsertTask(ctx, &store.TaskRow{ID: task, JobID: job, ProjectName: "p", Command: "true", ParamsJSON: "{}",
+		if err := st.InsertRun(ctx, &store.Run{ID: task, FlowRunID: job, ProjectName: "p", Command: "true", ParamsJSON: "{}",
 			Status: status, StatusSource: "wrapper", TaskDir: dir, LogPath: filepath.Join(dir, "task.log"), EnqueuedAt: time.Now()}); err != nil {
 			t.Fatal(err)
 		}
@@ -70,7 +70,7 @@ func TestCleanCheckpointsOnlyDeletesCheckpoints(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(done1, "checkpoints", "step100.pt")); err != nil {
 		t.Fatal("dry run deleted a checkpoint")
 	}
-	if u, _ := st.GetJobUsage(ctx, "jbdone"); u == nil || u.TaskCount != 2 || u.Bytes < 12*40000 {
+	if u, _ := st.GetFlowRunUsage(ctx, "jbdone"); u == nil || u.RunCount != 2 || u.Bytes < 12*40000 {
 		t.Fatalf("dry run must record the job's usage: %+v", u)
 	}
 
@@ -98,11 +98,11 @@ func TestCleanCheckpointsOnlyDeletesCheckpoints(t *testing.T) {
 		t.Fatal("a running task's checkpoint was deleted")
 	}
 	for _, id := range []string{"tkdone1", "tkdone2", "tkrun"} {
-		if tk, _ := st.GetTask(ctx, id); tk == nil {
+		if tk, _ := st.GetRun(ctx, id); tk == nil {
 			t.Fatalf("task row %s deleted", id)
 		}
 	}
-	if u, _ := st.GetJobUsage(ctx, "jbdone"); u == nil || u.Bytes < 12*40000 {
+	if u, _ := st.GetFlowRunUsage(ctx, "jbdone"); u == nil || u.Bytes < 12*40000 {
 		t.Fatalf("usage must survive the clean: %+v", u)
 	}
 }
@@ -119,10 +119,10 @@ func TestCleanCheckpointsReportsFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	if _, err := st.DB().Exec(`INSERT INTO projects (name, config_json) VALUES ('p', '{}')`); err != nil {
+	if _, err := st.DB().Exec(`INSERT INTO projects (name, id, config_json) VALUES ('p', 'pj-p', '{}')`); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.InsertJob(ctx, &store.JobRow{ID: "jbdone", ProjectName: "p", ConfigJSON: "{}", Status: "done", TotalTasks: 1, CreatedAt: time.Now()}); err != nil {
+	if err := st.ImportFlowRun(ctx, store.FlowRun{ID: "jbdone", ProjectName: "p", Status: "done", TotalRuns: 1, CreatedAt: time.Now()}, nil); err != nil {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(t.TempDir(), "pj1", "jbdone", "tk1")
@@ -137,7 +137,7 @@ func TestCleanCheckpointsReportsFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(ck, 0o755) })
-	if err := st.InsertTask(ctx, &store.TaskRow{ID: "tk1", JobID: "jbdone", ProjectName: "p", Command: "true", ParamsJSON: "{}",
+	if err := st.InsertRun(ctx, &store.Run{ID: "tk1", FlowRunID: "jbdone", ProjectName: "p", Command: "true", ParamsJSON: "{}",
 		Status: "success", StatusSource: "wrapper", TaskDir: dir, EnqueuedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
@@ -177,10 +177,10 @@ func TestCleanCheckpointsRechecksStatusBeforeDeleting(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	if _, err := st.DB().Exec(`INSERT INTO projects (name, config_json) VALUES ('p', '{}')`); err != nil {
+	if _, err := st.DB().Exec(`INSERT INTO projects (name, id, config_json) VALUES ('p', 'pj-p', '{}')`); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.InsertJob(ctx, &store.JobRow{ID: "jbdone", ProjectName: "p", ConfigJSON: "{}", Status: "failed", TotalTasks: 2, CreatedAt: time.Now()}); err != nil {
+	if err := st.ImportFlowRun(ctx, store.FlowRun{ID: "jbdone", ProjectName: "p", Status: "failed", TotalRuns: 2, CreatedAt: time.Now()}, nil); err != nil {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
@@ -191,7 +191,7 @@ func TestCleanCheckpointsRechecksStatusBeforeDeleting(t *testing.T) {
 		if err := os.WriteFile(ck, make([]byte, 4096), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := st.InsertTask(ctx, &store.TaskRow{ID: task, JobID: "jbdone", ProjectName: "p", Command: "true", ParamsJSON: "{}",
+		if err := st.InsertRun(ctx, &store.Run{ID: task, FlowRunID: "jbdone", ProjectName: "p", Command: "true", ParamsJSON: "{}",
 			Status: status, StatusSource: source, TaskDir: dir, EnqueuedAt: time.Now()}); err != nil {
 			t.Fatal(err)
 		}
@@ -201,11 +201,11 @@ func TestCleanCheckpointsRechecksStatusBeforeDeleting(t *testing.T) {
 	done := mk("tkdone", "success", "wrapper")
 
 	fsys := &flipOnFirstExecFS{LocalFS: rfs.NewLocalFS(), hook: func() {
-		if _, err := st.DB().Exec(`UPDATE tasks SET status = 'running', status_source = 'wrapper' WHERE id = 'tkflip'`); err != nil {
+		if _, err := st.DB().Exec(`UPDATE runs SET status = 'running', status_source = 'wrapper' WHERE id = 'tkflip'`); err != nil {
 			t.Error(err)
 		}
 	}}
-	res, err := PerformClean(ctx, st, func(store.TaskRow) (rfs.FS, error) { return fsys, nil },
+	res, err := PerformClean(ctx, st, func(store.Run) (rfs.FS, error) { return fsys, nil },
 		CleanOptions{Checkpoints: true, TaskIDs: []string{"tkflip", "tkdone"}})
 	if err != nil {
 		t.Fatal(err)

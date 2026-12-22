@@ -9,7 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/gliese129/runq-lab/internal/job"
+	"github.com/gliese129/runq-lab/internal/flow"
 	"github.com/gliese129/runq-lab/internal/project"
 	"github.com/gliese129/runq-lab/internal/rfs"
 	"github.com/gliese129/runq-lab/internal/utils"
@@ -78,7 +78,7 @@ type TaskMeta struct {
 // configured at project level) writes wandb_config.json. When note is non-empty
 // it also writes note.txt. All writes are atomic via utils.AtomicWriteFile so
 // the Python SDK never observes a half-written file.
-func Write(dir string, params job.TaskParams, wandb *project.WandbConfig, note string) error {
+func Write(dir string, params flow.Params, wandb *project.WandbConfig, note string) error {
 	if err := os.MkdirAll(OutputsDir(dir), 0o755); err != nil {
 		return err
 	}
@@ -119,7 +119,7 @@ func Write(dir string, params job.TaskParams, wandb *project.WandbConfig, note s
 // Remote note: sftp has no atomic rename-write. Ordering makes this safe
 // anyway — everything here lands BEFORE the task is submitted, so the SDK on
 // the compute node can never observe a half-written file.
-func WriteFS(fsys rfs.FS, dir string, params job.TaskParams, wandb *project.WandbConfig, note string) error {
+func WriteFS(fsys rfs.FS, dir string, params flow.Params, wandb *project.WandbConfig, note string) error {
 	if fsys == nil {
 		return Write(dir, params, wandb, note)
 	}

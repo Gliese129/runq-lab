@@ -10,7 +10,7 @@ import (
 // Params is the decoded sweep parameter map so callers (CLI --json, web UI) can
 // show which hyperparameters produced the value.
 type TaskScore struct {
-	TaskID   string         `json:"task_id"`
+	TaskID   string         `json:"run_id"`
 	Status   string         `json:"status"`
 	Source   string         `json:"status_source"` // provenance of Status (wrapper/scheduler/inferred/...)
 	Params   map[string]any `json:"params"`
@@ -26,7 +26,7 @@ type TaskScore struct {
 // This is a shared read query: the HPC CLI uses it for `hpc best` / `hpc
 // collect`, and the daemon side can reuse it unchanged.
 func (s *Store) MetricLeaderboard(ctx context.Context, jobID, key string, maximize bool) ([]TaskScore, error) {
-	tasks, err := s.ListTasks(ctx, TaskFilter{JobID: jobID, LiveOnly: true})
+	tasks, err := s.ListRuns(ctx, RunFilter{ExperimentID: jobID, LiveOnly: true})
 	if err != nil {
 		return nil, err
 	}
@@ -39,7 +39,7 @@ func (s *Store) MetricLeaderboard(ctx context.Context, jobID, key string, maximi
 	}
 	byTask := make(map[string]MetricSummaryRow, len(summaries))
 	for _, sm := range summaries {
-		byTask[sm.TaskID] = sm
+		byTask[sm.RunID] = sm
 	}
 
 	scores := make([]TaskScore, 0, len(tasks))

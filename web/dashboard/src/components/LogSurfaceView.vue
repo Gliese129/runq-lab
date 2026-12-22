@@ -1,7 +1,8 @@
 <template>
   <div class="log-surface">
     <!-- Search bar -->
-    <div v-if="items.length > 0 || searchOpen" class="d-flex align-center mb-1 ga-2">
+    <div v-if="items.length > 0 || searchOpen || $slots.state || $slots.tools" class="d-flex align-center flex-wrap mb-1 ga-2">
+      <slot name="state" />
       <!-- Errors first: how many, and a way to step through them -->
       <template v-if="errorIdx.length">
         <span class="err-count">✕ {{ t('log.n_errors', { n: errorIdx.length }) }}</span>
@@ -9,6 +10,7 @@
         <v-btn size="x-small" variant="text" icon="mdi-chevron-down" density="compact" :aria-label="t('log.next_error')" :title="t('log.next_error')" @click="stepError(1)" />
       </template>
       <v-spacer />
+      <slot name="tools" />
       <div class="log-search-bar d-flex align-center" :class="{ 'log-search-bar--active': searchOpen }">
         <v-text-field
           v-if="searchOpen"

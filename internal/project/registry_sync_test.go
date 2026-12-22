@@ -40,14 +40,13 @@ func TestProjectArchiveRefusesActiveJobs(t *testing.T) {
 	if err := reg.Add(ctx, cfg); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.DB().Exec(
-		`INSERT INTO jobs (id, project_name, description, config_json, status, created_at) VALUES ('jb1','p','','{}','paused',1)`); err != nil {
+	if err := st.ImportFlowRun(ctx, store.FlowRun{ID: "fr-1", ProjectName: "p", Status: "paused"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.Archive(ctx, "p"); err == nil {
 		t.Fatal("archiving a project with a paused job must be refused")
 	}
-	if _, err := st.DB().Exec(`UPDATE jobs SET status = 'done' WHERE id = 'jb1'`); err != nil {
+	if _, err := st.DB().Exec(`UPDATE flow_runs SET status = 'done' WHERE id = 'fr-1'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.Archive(ctx, "p"); err != nil {

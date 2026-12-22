@@ -31,7 +31,7 @@ func TestReapResultsNormal(t *testing.T) {
 	})
 	st := openMemoryStoreAndSeed(t, "t1", "j1", taskDir)
 
-	res, err := ReapIncremental(context.Background(), st, Target{TaskID: "t1", JobID: "j1", Dir: taskDir}, false)
+	res, err := ReapIncremental(context.Background(), st, Target{TaskID: "t1", ExperimentID: "j1", Dir: taskDir}, false)
 	if err != nil {
 		t.Fatalf("ReapIncremental: %v", err)
 	}
@@ -46,7 +46,7 @@ func TestReapResultsNormal(t *testing.T) {
 		t.Fatalf("row count = %d, want one latest snapshot: %+v", len(rows), rows)
 	}
 	r := rows[0]
-	if r.TaskID != "t1" || r.JobID != "j1" || r.TS != 1700000060 {
+	if r.RunID != "t1" || r.ExperimentID != "j1" || r.TS != 1700000060 {
 		t.Errorf("identity/ts not filled from context: %+v", r)
 	}
 	if r.AxesJSON != `{"model":"a","step":4000}` {
@@ -64,7 +64,7 @@ func TestReapResultsEstAndIndex(t *testing.T) {
 		`{"ts":1,"section":"s","axes":{"k":4},"index":["k"],"metrics":{"pass":{"value":0.5,"stderr":0.04,"n":125,"show":["STDERR"]}}}`,
 	})
 	st := openMemoryStoreAndSeed(t, "t1", "j1", taskDir)
-	if _, err := ReapIncremental(context.Background(), st, Target{TaskID: "t1", JobID: "j1", Dir: taskDir}, false); err != nil {
+	if _, err := ReapIncremental(context.Background(), st, Target{TaskID: "t1", ExperimentID: "j1", Dir: taskDir}, false); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := st.ListResultRecords(context.Background(), "j1")
@@ -83,7 +83,7 @@ func TestReapResultsIncrementalAndIdempotent(t *testing.T) {
 		`{"ts":1,"axes":{"step":1},"metrics":{"m":1}}`,
 	})
 	st := openMemoryStoreAndSeed(t, "t1", "j1", taskDir)
-	target := Target{TaskID: "t1", JobID: "j1", Dir: taskDir}
+	target := Target{TaskID: "t1", ExperimentID: "j1", Dir: taskDir}
 
 	if _, err := ReapIncremental(context.Background(), st, target, false); err != nil {
 		t.Fatalf("first reap: %v", err)
@@ -123,7 +123,7 @@ func TestReapResultsRebuildOnShrink(t *testing.T) {
 		`{"ts":2,"axes":{"step":2},"metrics":{"m":2}}`,
 	})
 	st := openMemoryStoreAndSeed(t, "t1", "j1", taskDir)
-	target := Target{TaskID: "t1", JobID: "j1", Dir: taskDir}
+	target := Target{TaskID: "t1", ExperimentID: "j1", Dir: taskDir}
 	if _, err := ReapIncremental(context.Background(), st, target, false); err != nil {
 		t.Fatalf("first reap: %v", err)
 	}
@@ -155,7 +155,7 @@ func TestReapResultsBeyondTenThousandKeepsUpdating(t *testing.T) {
 	writeTaskFile(t, workspace.ResultsPath(taskDir), lines)
 	st := openMemoryStoreAndSeed(t, "t1", "j1", taskDir)
 
-	res, err := ReapIncremental(context.Background(), st, Target{TaskID: "t1", JobID: "j1", Dir: taskDir}, false)
+	res, err := ReapIncremental(context.Background(), st, Target{TaskID: "t1", ExperimentID: "j1", Dir: taskDir}, false)
 	if err != nil {
 		t.Fatalf("ReapIncremental: %v", err)
 	}
@@ -187,7 +187,7 @@ func TestReapResultsMalformedLines(t *testing.T) {
 	})
 	st := openMemoryStoreAndSeed(t, "t1", "j1", taskDir)
 
-	res, err := ReapIncremental(context.Background(), st, Target{TaskID: "t1", JobID: "j1", Dir: taskDir}, false)
+	res, err := ReapIncremental(context.Background(), st, Target{TaskID: "t1", ExperimentID: "j1", Dir: taskDir}, false)
 	if err != nil {
 		t.Fatalf("ReapIncremental: %v", err)
 	}
@@ -214,7 +214,7 @@ func TestReapMetricsAndResultsOnePass(t *testing.T) {
 	})
 	st := openMemoryStoreAndSeed(t, "t1", "j1", taskDir)
 
-	res, err := ReapIncremental(context.Background(), st, Target{TaskID: "t1", JobID: "j1", Dir: taskDir}, false)
+	res, err := ReapIncremental(context.Background(), st, Target{TaskID: "t1", ExperimentID: "j1", Dir: taskDir}, false)
 	if err != nil {
 		t.Fatalf("ReapIncremental: %v", err)
 	}
@@ -228,7 +228,7 @@ func TestReapFinalFreezesAllMarks(t *testing.T) {
 	// no-ops even if files appear afterwards (settled tasks stay settled).
 	taskDir := t.TempDir()
 	st := openMemoryStoreAndSeed(t, "t1", "j1", taskDir)
-	target := Target{TaskID: "t1", JobID: "j1", Dir: taskDir}
+	target := Target{TaskID: "t1", ExperimentID: "j1", Dir: taskDir}
 
 	if _, err := ReapIncremental(context.Background(), st, target, true); err != nil {
 		t.Fatalf("final reap: %v", err)
@@ -262,12 +262,12 @@ func TestTerminalResultsRemainFrozen(t *testing.T) {
 		`{"ts":1,"axes":{"step":1},"metrics":{"m":1}}`,
 	})
 	st := openMemoryStoreAndSeed(t, "t1", "j1", taskDir)
-	target := Target{TaskID: "t1", JobID: "j1", Dir: taskDir}
+	target := Target{TaskID: "t1", ExperimentID: "j1", Dir: taskDir}
 
 	if _, err := ReapIncremental(context.Background(), st, target, true); err != nil {
 		t.Fatalf("terminal reap: %v", err)
 	}
-	if err := st.UpdateTaskStatus(context.Background(), "t1", "failed", map[string]any{
+	if err := st.UpdateRunStatus(context.Background(), "t1", "failed", map[string]any{
 		"status_source": "wrapper",
 	}); err != nil {
 		t.Fatalf("mark task terminal: %v", err)

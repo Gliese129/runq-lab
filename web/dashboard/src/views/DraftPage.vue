@@ -1,91 +1,100 @@
 <template>
-  <div class="draft-page">
-    <template v-if="res">
-      <!-- Review only: the draft is changed from the CLI (`runq draft edit`);
-           this page shows what submitting will do and submits it. -->
-      <div class="d-flex align-center ga-3 mb-1">
-        <div class="title text-truncate">{{ res.draft.name || t('drafts.unnamed') }}</div>
-        <span class="tag">{{ res.draft.status === 'open' ? t('drafts.status_open') : t('drafts.status_submitted') }}</span>
-        <v-spacer />
-        <template v-if="res.draft.status === 'open'">
-          <v-btn variant="outlined" size="small" :disabled="submitting" @click="discard">{{ t('drafts.discard') }}</v-btn>
-          <v-btn
-            color="primary" variant="flat" size="small" :loading="submitting" :disabled="submitting || toSubmit === 0"
-            :title="toSubmit === 0 ? t('drafts.nothing_to_append') : undefined" @click="submit"
-          >{{ t('drafts.submit_to', { n: toSubmit, target: res.draft.target }) }}</v-btn>
-        </template>
-        <v-btn v-else-if="res.draft.job_id" variant="outlined" size="small"
-          :to="{ name: 'job-detail', params: { project: res.draft.project, jobId: res.draft.job_id } }">
-          {{ t('drafts.open_job', { id: res.draft.job_id.slice(0, 8) }) }}
-        </v-btn>
-      </div>
-      <div class="meta mb-4">
-        <span>{{ res.draft.project }}</span>
-        <span v-if="res.draft.into">→
-          <router-link :to="{ name: 'job-detail', params: { project: res.draft.project, jobId: res.draft.into } }">{{ res.draft.into.slice(0, 8) }}</router-link>
-        </span>
-        <span v-if="res.draft.section">· {{ res.draft.section }}</span>
-        <span class="mono" :title="res.draft.source_path">· {{ res.draft.id }}</span>
-        <!-- An open draft goes a day after its last edit unless kept longer. -->
-        <v-menu v-if="res.draft.status === 'open'" location="bottom start">
-          <template #activator="{ props: menu }">
-            <button v-bind="menu" type="button" class="expiry" :title="t('drafts.keep_title')">· {{ expiryText }}<v-icon size="12">mdi-chevron-down</v-icon></button>
-          </template>
-          <v-list density="compact">
-            <v-list-item v-for="k in KEEP_CHOICES" :key="k" @click="keep(k)">
-              <v-list-item-title class="text-body-2">{{ t('drafts.keep_' + k) }}</v-list-item-title>
-            </v-list-item>
-          </v-list>
-        </v-menu>
-      </div>
-      <div v-if="res.draft.note" class="note mb-3">{{ res.draft.note }}</div>
-      <div v-else-if="res.draft.description" class="note mb-3">{{ res.draft.description }}</div>
-
-      <!-- Before submitting: what needs a look first, the passed checks as
-           one count (expandable). -->
-      <div v-if="res.draft.status === 'open' && (warnings.length || passed.length)" class="checks mb-4">
-        <span v-for="w in warnings" :key="w.key" class="chip warn" :title="w.detail">? {{ w.label }}</span>
-        <button v-if="passed.length" type="button" class="chip ok" :aria-expanded="checksOpen" @click="checksOpen = !checksOpen">
-          ✓ {{ passed.length }}
-        </button>
-        <div v-if="checksOpen" class="check-list">
-          <div v-for="c in passed" :key="c.name"><span class="mono">{{ c.name }}</span> · {{ c.detail }}</div>
+  <div v-if="gone" class="nothing">
+    <div>{{ t('drafts.expired') }}</div>
+    <code>runq draft {{ sourcePath || t('drafts.a_file') }}</code>
+  </div>
+  <div v-else-if="res" class="draft-page">
+    <header class="page-head">
+      <div class="lead">
+        <h1>{{ d.flow }}</h1>
+        <div class="meta">
+          <router-link v-if="d.parent_flow_run" :to="{ name: 'flow-run', params: { project: d.project, flowRunId: d.parent_flow_run } }">{{ t('graph.rerun_of', { id: d.parent_flow_run }) }}</router-link>
+          <span v-if="d.source_path" class="mono">{{ d.source_path }}</span>
         </div>
       </div>
-
-      <PlanTable :plan="res.plan" :tags="cellTags" :accent="cellAccent" :dim="cellDim" />
-      <div v-if="newCells.length" class="hint mt-2">{{ t('drafts.new_cells', { cells: newCells.join(', ') }) }}</div>
-      <div v-if="skippedCells.length && res.draft.status === 'open'" class="hint mt-1">
-        {{ t('drafts.rerun_hint') }} <code>runq draft &lt;job.yaml&gt; --into {{ res.draft.into?.slice(0, 8) }} --rerun {{ skippedCells[0] }}</code>
+      <div class="ops">
+        <button type="button" class="ghost-btn" :disabled="busy" @click="discard">{{ t('drafts.discard') }}</button>
+        <button type="button" class="ghost-btn main" :disabled="busy || !d.new" @click="submit">
+          <v-progress-circular v-if="submitting" indeterminate size="14" width="2" />{{ t('drafts.submit_to', { n: d.new, target: d.target }) }}
+        </button>
       </div>
+    </header>
 
-      <section v-if="preview" class="mt-6">
-        <button type="button" class="toggle" :aria-expanded="previewOpen" @click="previewOpen = !previewOpen">
-          <v-icon size="14">{{ previewOpen ? 'mdi-chevron-down' : 'mdi-chevron-right' }}</v-icon>{{ t('drafts.preview_first', { n: res.draft.rows }) }}
-        </button>
-        <pre v-if="previewOpen" class="preview">{{ preview }}</pre>
-      </section>
-      <section class="mt-2">
-        <button type="button" class="toggle" :aria-expanded="yamlOpen" @click="yamlOpen = !yamlOpen">
-          <v-icon size="14">{{ yamlOpen ? 'mdi-chevron-down' : 'mdi-chevron-right' }}</v-icon>{{ t('drafts.yaml') }}
-        </button>
-        <template v-if="yamlOpen">
-          <div class="hint mt-1">{{ t('drafts.edit_cli') }} <code>runq draft edit {{ res.draft.id }} -f &lt;file&gt;</code></div>
-          <pre class="preview">{{ res.yaml }}</pre>
+    <!-- What needs a look before submitting; the passed checks as a count -->
+    <div v-if="warnings.length || passed.length" class="checks">
+      <details v-for="w in warnings" :key="w.key" class="chip warn"><summary>? {{ w.label }}</summary><div class="detail">{{ w.detail }}</div></details>
+      <details v-if="passed.length" class="chip"><summary>✓ {{ passed.length }}</summary>
+        <div class="detail"><div v-for="c in passed" :key="c.name"><b>{{ c.name }}</b> {{ c.detail }}</div></div>
+      </details>
+    </div>
+
+    <div class="body">
+      <div class="plan">
+        <section v-for="b in blocks" :key="b.step" class="panel block" :class="{ lone: isLone(b) }">
+          <!-- A step of one run with nothing to tell apart is its own line -->
+          <div
+            class="block-head" :class="{ on: isLone(b) && picked?.key === b.lines[0].key }" :role="isLone(b) ? 'button' : undefined" :tabindex="isLone(b) ? 0 : undefined"
+            @click="isLone(b) && (pickedKey = b.lines[0].key)" @keydown.enter.self="isLone(b) && (pickedKey = b.lines[0].key)"
+          >
+            <span class="step">{{ b.step }}<span v-if="b.lines.length > 1" class="faint"> ×{{ b.lines.length }}</span></span>
+            <span v-if="b.table && named" class="into">→ {{ b.table }}</span>
+            <span v-if="b.upstream.length" class="faint">{{ t('drafts.after', { steps: b.upstream.join(', ') }) }}</span>
+            <template v-if="isLone(b)">
+              <span class="verdict" :class="b.lines[0].verdict">{{ verdictOf(b.lines[0]) }}</span><span class="why">{{ noteOf(b.lines[0]) }}</span>
+            </template>
+            <v-spacer />
+            <!-- How it runs, not what it is: shards split a run, a pack puts
+                 several in one scheduler job. -->
+            <template v-if="b.fresh">
+              <label class="group">{{ t('drafts.shards') }}
+                <input type="number" min="1" max="64" :value="d.shards?.[b.step] ?? 1" :disabled="busy" @change="regroup('shards', b.step, $event)">
+              </label>
+              <label v-if="b.fresh * (d.shards?.[b.step] ?? 1) > 1" class="group">{{ t('drafts.pack') }}
+                <input type="number" min="1" max="512" :value="d.pack?.[b.step] ?? 1" :disabled="busy" @change="regroup('pack', b.step, $event)">
+              </label>
+              <span class="jobs">{{ t('drafts.n_jobs', { n: schedulerJobs(b.fresh, d.shards?.[b.step] ?? 1, d.pack?.[b.step] ?? 1, b.kept) }) }}</span>
+            </template>
+          </div>
+          <AblationTable
+            v-if="!isLone(b)" :rows="b.lines" :columns="b.columns" :baseline="b.baseline" :dim="b.lines.map((l) => l.verdict === 'reuse')"
+            pickable :current="b.lines.findIndex((l) => l.key === picked?.key)" max-height="min(64vh, 600px)" @pick="(i) => (pickedKey = b.lines[i].key)"
+          >
+            <template #lead="{ row }"><span class="verdict" :class="row.verdict">{{ verdictOf(row) }}</span></template>
+            <template v-if="b.lines.some((l) => l.note)" #head><th /></template>
+            <template v-if="b.lines.some((l) => l.note)" #row="{ row }"><td class="why">{{ noteOf(row) }}</td></template>
+          </AblationTable>
+        </section>
+      </div>
+      <aside v-if="picked" class="panel side">
+        <div class="side-head"><span class="step">{{ picked.run.step }}<span v-if="picked.ordinal" class="faint"> #{{ picked.ordinal }}</span></span></div>
+        <div class="label">{{ t('plan.command') }}</div>
+        <pre>{{ picked.run.command }}</pre>
+        <template v-if="picked.run.reused?.length">
+          <div class="label">{{ t('drafts.verdict_reuse') }}</div>
+          <code v-for="id in picked.run.reused" :key="id">{{ id }}</code>
         </template>
-      </section>
-    </template>
+        <template v-if="submitLine">
+          <div class="label">{{ t('drafts.submit_line') }}</div>
+          <pre>{{ submitLine }}</pre>
+        </template>
+      </aside>
+    </div>
 
-    <v-card v-else-if="query.isError.value" class="pa-8 text-center" variant="flat">
-      <div class="text-h6 mb-1">{{ t('drafts.not_found', { id: props.draftId }) }}</div>
-      <div class="text-body-2 text-on-surface-variant">{{ t('drafts.not_found_hint') }}</div>
-    </v-card>
-    <v-skeleton-loader v-else type="article" />
+    <details class="fold"><summary>{{ t('drafts.yaml') }}</summary>
+      <code class="edit">runq draft edit {{ d.id }} -f {{ d.source_path || t('drafts.a_file') }}</code>
+      <pre>{{ res.source }}</pre>
+    </details>
+    <details v-if="res.preview" class="fold"><summary>{{ t('drafts.preview_first') }}</summary><pre>{{ res.preview }}</pre></details>
   </div>
+  <div v-else-if="query.isError.value" class="nothing">
+    <div>{{ t('drafts.load_failed') }}</div>
+    <button type="button" class="ghost-btn" @click="query.refetch()">{{ t('common.retry') }}</button>
+  </div>
+  <v-skeleton-loader v-else type="article, table" />
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { useQueryClient } from '@tanstack/vue-query'
@@ -94,12 +103,16 @@ import { ApiError } from '@/apis/client'
 import { useDraftQuery } from '@/queries/useDraftQueries'
 import { qk } from '@/queries/keys'
 import { useConfirm } from '@/composables/useConfirm'
-import { useSnackbar } from '@/composables/useSnackbar'
 import { useConnection } from '@/composables/useConnection'
-import PlanTable from '@/components/PlanTable.vue'
+import { useSnackbar } from '@/composables/useSnackbar'
+import AblationTable from '@/components/AblationTable.vue'
+import { NOTE_KEYS, keptShards, planBlocks, previewWarnings, schedulerJobs, type PlanBlock, type PlanLine } from '@/utils/draftPlan'
+import { tableNames } from '@/utils/flows'
 import type { DraftResult } from '@/types/api'
-import { draftExpiry, KEEP_CHOICES } from '@/utils/draftExpiry'
 
+/** A draft's page, reached only by its URL: read the plan, set how it is
+ *  grouped into scheduler jobs, submit. The flow file is changed from the
+ *  command line; the draft lives an hour after the last touch. */
 const props = defineProps<{ draftId: string }>()
 const { t } = useI18n()
 const router = useRouter()
@@ -110,134 +123,172 @@ const conn = useConnection()
 
 const query = useDraftQuery(() => props.draftId)
 const res = computed<DraftResult | null>(() => query.data.value ?? null)
+const d = computed(() => res.value!.draft)
+const isGone = (e: unknown) => e instanceof ApiError && e.status === 404
+const goneNow = ref(false)
+const gone = computed(() => goneNow.value || isGone(query.error.value))
+const sourcePath = computed(() => res.value?.draft.source_path ?? '')
+// Ask once more when its hour is over: the CLI may have touched it since.
+let timer = 0
+watch(() => res.value?.draft.expires_at, (at) => {
+  window.clearTimeout(timer)
+  if (at) timer = window.setTimeout(() => void query.refetch(), Math.max(1000, at * 1000 - Date.now() + 1500))
+}, { immediate: true })
+onBeforeUnmount(() => window.clearTimeout(timer))
+
+const blocks = computed(() => (res.value ? planBlocks(res.value) : []))
+const lines = computed(() => blocks.value.flatMap((b) => b.lines))
+const named = computed(() => tableNames(d.value.flow, [...new Set(blocks.value.flatMap((b) => b.table ?? []))]).length > 0)
+/** One run, no params: a line, not a table. */
+const isLone = (b: PlanBlock) => b.lines.length === 1 && !b.columns.length && !b.table
+const pickedKey = ref('')
+const picked = computed(() => lines.value.find((l) => l.key === pickedKey.value) ?? lines.value.find((l) => l.verdict !== 'reuse') ?? lines.value[0])
+
+function verdictOf(l: PlanLine): string {
+  return l.verdict === 'new_version' ? t('drafts.verdict_new_version', { v: l.version }) : t('drafts.verdict_' + l.verdict)
+}
+function noteOf(l: PlanLine): string {
+  const n = l.note
+  const why = n ? (NOTE_KEYS[n] ? t('drafts.note_' + NOTE_KEYS[n]) : n) : ''
+  const all = l.run.kept?.length ?? 0
+  return all ? [why, t('drafts.shards_again', { n: all - keptShards(l.run), all })].filter(Boolean).join(' · ') : why
+}
+
+// ── Checks ──
+const short = (s: string) => (s.length > 44 ? s.slice(0, 44) + '…' : s)
+const warnings = computed(() => [
+  ...(res.value?.preflight ?? []).filter((c) => c.status === 'warning').map((c) => ({ key: c.name, label: c.name, detail: c.detail })),
+  ...[...(res.value?.warnings ?? []), ...previewWarnings(res.value?.preview)].map((w) => ({ key: w, label: short(w), detail: w })),
+])
+const passed = computed(() => (res.value?.preflight ?? []).filter((c) => c.status === 'passed'))
+/** The line the scheduler gets, out of the rendered preview (the first run's). */
+const submitLine = computed(() => {
+  const at = res.value?.preview?.split(/^── submit command .*──$/m)[1]
+  const body = at?.split(/^── /m)[0].trim().split('\n') ?? []
+  return picked.value?.key === lines.value.find((l) => l.verdict !== 'reuse')?.key ? body[body.length - 1] ?? '' : ''
+})
+
+// ── Actions ──
 const submitting = ref(false)
-const preview = computed(() => res.value?.preview ?? '')
-const previewOpen = ref(false)
-const yamlOpen = ref(false)
-const checksOpen = ref(false)
+const working = ref(false)
+const busy = computed(() => submitting.value || working.value)
+function offline(): boolean {
+  if (conn.connected.value) return false
+  snack.error(t('status.offline_action'))
+  return true
+}
+function failed(e: unknown) {
+  const err = e as ApiError
+  if (isGone(err)) { goneNow.value = true; return }
+  snack.error(err?.status === 409 ? t('drafts.conflict') : err?.message || t('common.error'))
+  if (err?.status === 409) void query.refetch()
+}
 
-// ── Checks: preflight warnings and rows that need code come first; passed
-// and skipped checks fold into one count. ──
-const warnings = computed(() => {
-  const r = res.value
-  if (!r) return []
-  const out: { key: string; label: string; detail: string }[] = []
-  const needs = r.plan.rows.filter((row) => row.needs_code.length)
-  if (needs.length) {
-    out.push({
-      key: 'needs_code',
-      label: t('drafts.needs_code_n', { n: needs.length }),
-      detail: needs.map((row) => `${row.run}: ${row.needs_code.join(', ')}`).join('\n'),
-    })
-  }
-  for (const c of r.preflight ?? []) {
-    if (c.status === 'warning') out.push({ key: c.name, label: c.name, detail: c.detail })
-  }
-  for (const w of r.warnings ?? []) out.push({ key: w, label: w.length > 40 ? w.slice(0, 40) + '…' : w, detail: w })
-  return out
-})
-const passed = computed(() => (res.value?.preflight ?? []).filter((c) => c.status !== 'warning'))
-
-// ── An append (into): each row's verdict — new cells stand out, skipped
-// ones fade. ──
-const cells = computed(() => res.value?.append?.cells ?? [])
-const cellTags = computed(() => cells.value.map((c) =>
-  t(`drafts.cell_${c.class}`) + (c.command_changed ? ' · ' + t('drafts.command_changed') : '')))
-const cellAccent = computed(() => cells.value.map((c) => c.class !== 'skipped'))
-const cellDim = computed(() => cells.value.map((c) => c.class === 'skipped'))
-const newCells = computed(() => cells.value.filter((c) => c.class === 'new').map((c) => c.run))
-const skippedCells = computed(() => cells.value.filter((c) => c.class === 'skipped').map((c) => c.run))
-const toSubmit = computed(() => {
-  const a = res.value?.append
-  return a ? a.new + a.new_version + a.rerun : (res.value?.draft.rows ?? 0)
-})
+type Grouping = { shards?: Record<string, number>; pack?: Record<string, number> }
+async function putGroups(edit: Grouping) {
+  working.value = true
+  try {
+    qc.setQueryData(qk.draft(props.draftId), await draftsApi.regroup(props.draftId, d.value.rev, edit))
+    return true
+  } catch (e) { failed(e); return false } finally { working.value = false }
+}
+async function regroup(kind: 'shards' | 'pack', step: string, e: Event) {
+  const input = e.target as HTMLInputElement
+  const before: Record<string, number> = { ...d.value[kind] }
+  const n = Math.max(1, Math.round(Number(input.value) || 1))
+  input.value = String(n)
+  if (n === (before[step] ?? 1)) return
+  if (offline()) { input.value = String(before[step] ?? 1); return }
+  if (await putGroups({ [kind]: { ...before, [step]: n } })) {
+    snack.undoable(t('drafts.regrouped', { step, what: t('drafts.' + kind), n }), () => void putGroups({ [kind]: before }))
+  } else input.value = String(before[step] ?? 1)
+}
 
 // The page is the confirmation: submit straight away, unless something
-// needs a second look — warnings, or reruns of cells that already succeeded.
+// needs a second look — warnings, or cells that already succeeded.
 async function submit() {
-  const d = res.value?.draft
-  if (!d) return
-  if (!conn.connected.value) { snack.error(t('status.offline_action')); return }
-  const reruns = res.value?.append?.rerun ?? 0
-  if (warnings.value.length || reruns) {
-    const lines = [
-      ...warnings.value.map((w) => `? ${w.label}`),
-      ...(reruns ? [t('drafts.rerun_succeeded', { n: reruns })] : []),
-    ]
+  if (busy.value || offline()) return
+  const label = t('drafts.submit_to', { n: d.value.new, target: d.value.target })
+  const repeats = lines.value.filter((l) => l.repeats)
+  if (warnings.value.length || repeats.length) {
+    const names = blocks.value.flatMap((b) => {
+      const cells = b.lines.filter((l) => l.repeats).map((l) => `#${l.ordinal}`)
+      return cells.length ? [`${b.table ?? b.step} ${cells.join(' ')}`] : []
+    })
     const ok = await confirm({
-      title: t('drafts.submit_to', { n: toSubmit.value, target: d.target }),
-      body: lines.join('\n'),
+      title: label,
+      body: [...warnings.value.map((w) => `? ${w.detail}`), ...(repeats.length ? [t('drafts.rerun_succeeded', { n: repeats.length }), ...names] : [])].join('\n'),
       confirmText: t('drafts.submit_anyway'),
     })
     if (!ok) return
   }
   submitting.value = true
   try {
-    const out = await draftsApi.submit(d.id, d.rev)
-    void qc.invalidateQueries({ queryKey: qk.jobs })
-    void qc.invalidateQueries({ queryKey: qk.drafts })
-    router.push({ name: 'job-detail', params: { project: d.project, jobId: out.job_id } })
-  } catch (e) {
-    const err = e as ApiError
-    snack.error(err?.status === 409 ? t('drafts.conflict', { msg: err.message }) : (err?.message || t('common.error')))
-    void query.refetch()
-  } finally {
-    submitting.value = false
-  }
+    const { project, rev, id } = d.value
+    const out = await draftsApi.submit(id, rev)
+    void qc.invalidateQueries({ queryKey: qk.flowRuns })
+    void qc.invalidateQueries({ queryKey: ['tables'] })
+    void qc.invalidateQueries({ queryKey: ['table'] })
+    await router.replace({ name: 'flow-run', params: { project, flowRunId: out.flow_run_id } })
+  } catch (e) { failed(e) } finally { submitting.value = false }
 }
 
-// When the draft goes: changing it acts at once (no confirm), like
-// pinning a version.
-const expiryText = computed(() => {
-  const e = draftExpiry(res.value?.draft.expires_at, Date.now() / 1000)
-  return e ? t('drafts.expires_' + e.key, { n: e.n }) : t('drafts.expires_never')
-})
-async function keep(k: string) {
-  const d = res.value?.draft
-  if (!d) return
-  if (!conn.connected.value) { snack.error(t('status.offline_action')); return }
-  try {
-    await draftsApi.expire(d.id, k)
-    await qc.invalidateQueries({ queryKey: qk.drafts })
-  } catch (e: any) { snack.error(e?.message || t('common.error')) }
-}
-
-// The web never changes a draft, so discarding loses nothing the source
-// file can't rebuild: no confirm, and the rebuild command is in the toast.
+// Nothing is lost that the file can't rebuild: no confirm, and the command
+// that rebuilds it is in the bar.
 async function discard() {
-  const d = res.value?.draft
-  if (!d) return
-  if (!conn.connected.value) { snack.error(t('status.offline_action')); return }
+  if (busy.value || offline()) return
+  const { id, project } = d.value
+  const file = sourcePath.value || t('drafts.a_file')
   try {
-    await draftsApi.discard(d.id)
-    void qc.invalidateQueries({ queryKey: qk.drafts })
-    snack.success(d.source_path ? t('drafts.discarded_rebuild', { file: d.source_path }) : t('drafts.discarded'))
-    router.push({ name: 'overview' })
-  } catch (e: any) { snack.error(e?.message || t('common.error')) }
+    await draftsApi.discard(id)
+    snack.success(t('drafts.discarded_rebuild', { file }))
+    await router.push({ name: 'project', params: { project } })
+  } catch (e) { failed(e) }
 }
 </script>
 
 <style scoped>
-.draft-page { margin: 0 auto; }
-.title { font-size: var(--fs-title); font-weight: 500; min-width: 0; }
-.tag {
-  flex: none; font-size: var(--fs-micro); padding: 0 6px; border-radius: var(--radius-sm);
-  border: var(--border-hairline) dashed rgb(var(--v-theme-on-surface-variant)); color: rgb(var(--v-theme-on-surface-variant));
+.draft-page { display: flex; flex-direction: column; gap: 16px; }
+.mono { font-family: var(--font-mono); font-size: var(--fs-micro); line-height: 21px; }
+.faint { color: rgb(var(--v-theme-on-surface-variant)); font-weight: 400; }
+.checks { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; }
+.chip { font-size: var(--fs-meta); border-radius: var(--radius); background: rgb(var(--v-theme-on-surface), 0.05); }
+.chip.warn { background: rgb(var(--v-theme-warning), 0.14); }
+.chip summary { padding: 3px 10px; cursor: pointer; list-style: none; }
+.chip summary::-webkit-details-marker { display: none; }
+.chip .detail { padding: 2px 10px 8px; max-width: 72ch; white-space: pre-wrap; overflow-wrap: anywhere; color: rgb(var(--v-theme-on-surface-variant)); }
+.chip b { font-weight: 500; color: rgb(var(--v-theme-on-surface)); }
+.body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, 380px); gap: 16px; align-items: start; }
+.plan { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.block { padding: 10px 8px 4px; }
+.block-head { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; padding: 0 12px 6px; font-size: var(--fs-meta); }
+/* a lone line lights up whole, like a row */
+.block.lone { padding: 0; }
+.lone .block-head { min-height: 44px; padding: 4px 20px; cursor: pointer; border-radius: var(--radius-lg); }
+.lone .block-head:hover { background: rgb(var(--v-theme-on-surface), 0.03); }
+.lone .block-head.on { background: rgb(var(--v-theme-on-surface), 0.06); }
+.block-head:focus-visible { outline: 2px solid rgb(var(--v-theme-primary)); }
+.step { font-size: var(--fs-base); font-weight: 500; }
+.group { display: inline-flex; align-items: center; gap: 6px; color: rgb(var(--v-theme-on-surface-variant)); }
+.group input {
+  width: 52px; height: 26px; padding: 0 4px 0 8px; border: 1px solid rgb(var(--v-theme-on-surface), 0.18); border-radius: var(--radius-sm);
+  background: transparent; color: rgb(var(--v-theme-on-surface)); font-family: var(--font-mono); font-size: var(--fs-micro);
 }
-.expiry { display: inline-flex; align-items: center; gap: 2px; background: none; border: none; padding: 0; cursor: pointer; color: inherit; font-size: inherit; }
-.expiry:hover { color: rgb(var(--v-theme-on-surface)); }
-.meta { display: flex; flex-wrap: wrap; gap: 6px; font-size: var(--fs-meta); color: rgb(var(--v-theme-on-surface-variant)); }
-.mono { font-family: var(--font-mono); }
-.note { font-size: var(--fs-base); max-width: 72ch; }
-.checks { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.chip {
-  font-size: var(--fs-meta); padding: 3px 8px; border-radius: var(--radius-sm); border: none; white-space: nowrap;
+.group input:focus-visible { outline: 2px solid rgb(var(--v-theme-primary)); }
+.jobs { color: rgb(var(--v-theme-on-surface-variant)); font-variant-numeric: tabular-nums; }
+.verdict { font-size: var(--fs-micro); white-space: nowrap; }
+.verdict.reuse { color: rgb(var(--v-theme-on-surface-variant)); opacity: 0.7; }
+.why { font-size: var(--fs-micro); color: rgb(var(--v-theme-on-surface-variant)); text-align: right; }
+.side { position: sticky; top: 64px; display: flex; flex-direction: column; gap: 6px; max-height: calc(100vh - 110px); overflow-y: auto; }
+.label { margin-top: 6px; font-size: var(--fs-micro); color: rgb(var(--v-theme-on-surface-variant)); }
+pre {
+  margin: 0; padding: 10px 12px; border-radius: var(--radius); background: rgb(var(--v-theme-on-surface), 0.04);
+  font-family: var(--font-mono); font-size: var(--fs-micro); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere;
 }
-.chip.warn { background: rgb(var(--v-theme-warning), 0.14); color: rgb(var(--v-theme-on-surface)); cursor: help; }
-.chip.ok { background: rgb(var(--v-theme-on-surface), 0.05); color: rgb(var(--v-theme-on-surface-variant)); cursor: pointer; }
-.check-list { flex-basis: 100%; font-size: var(--fs-meta); color: rgb(var(--v-theme-on-surface-variant)); margin-top: 4px; }
-.hint { font-size: var(--fs-meta); color: rgb(var(--v-theme-on-surface-variant)); }
-.hint code { font-family: var(--font-mono); background: none; padding: 0; }
-.toggle { display: inline-flex; align-items: center; gap: 4px; font-size: var(--fs-meta); background: none; border: none; cursor: pointer; color: rgb(var(--v-theme-on-surface-variant)); padding: 0; }
-.preview { margin-top: 6px; white-space: pre; overflow-x: auto; font-family: var(--font-mono); font-size: var(--fs-meta); padding: 10px; border-radius: var(--radius); background: rgb(var(--v-theme-on-surface), 0.04); }
+.fold { font-size: var(--fs-meta); }
+.fold summary { cursor: pointer; color: rgb(var(--v-theme-on-surface-variant)); }
+.fold summary:hover { color: rgb(var(--v-theme-on-surface)); }
+.fold pre { margin-top: 8px; white-space: pre; overflow-x: auto; }
+.edit { display: block; margin-top: 8px; background: none; color: rgb(var(--v-theme-on-surface-variant)); }
+@media (max-width: 1100px) { .body { grid-template-columns: minmax(0, 1fr); } .side { position: static; max-height: none; } }
 </style>

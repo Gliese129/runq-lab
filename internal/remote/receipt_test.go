@@ -114,7 +114,7 @@ func TestReplayKillWaitsForSubmitReceipt(t *testing.T) {
 	defer st.Close()
 	dir := t.TempDir()
 	_, taskID := seedTask(t, st, dir, "unknown", SourceSubmit)
-	if err := st.UpdateTaskStatus(ctx, taskID, "unknown", map[string]any{
+	if err := st.UpdateRunStatus(ctx, taskID, "unknown", map[string]any{
 		"external_id": nil, "kill_requested": 1, "failure_detail": launchReceiptMarker + dir,
 	}); err != nil {
 		t.Fatal(err)
@@ -146,7 +146,7 @@ func TestReplayKillWaitsForSubmitReceipt(t *testing.T) {
 	if err := b.ReplayKill(ctx, taskID); err != nil {
 		t.Fatal(err)
 	}
-	row, err := st.GetTask(ctx, taskID)
+	row, err := st.GetRun(ctx, taskID)
 	if err != nil || row.Status != "killed" || row.KillRequested || strings.Join(commands, ",") != "qdel '77'" {
 		t.Fatalf("replayed kill: row=%+v commands=%v err=%v", row, commands, err)
 	}
@@ -190,11 +190,11 @@ func TestUnknownLaunchSettledFromReceipt(t *testing.T) {
 			dir := t.TempDir()
 			jobID, taskID := seedTask(t, st, dir, "unknown", SourceSubmit)
 			ctx := context.Background()
-			row, _ := st.GetTask(ctx, taskID)
+			row, _ := st.GetRun(ctx, taskID)
 			fields := store.ControllerTime(*row, "dispatch_started_at", time.Now().Add(-c.age))
 			fields["failure_detail"] = c.detail
 			fields["external_id"] = nil
-			if err := st.UpdateTaskStatus(ctx, taskID, "unknown", fields); err != nil {
+			if err := st.UpdateRunStatus(ctx, taskID, "unknown", fields); err != nil {
 				t.Fatal(err)
 			}
 			for suffix, body := range c.receipt {
@@ -207,7 +207,7 @@ func TestUnknownLaunchSettledFromReceipt(t *testing.T) {
 				FS: newTestFSFromRunner(nopRunner), Finisher: rec}
 			_ = b.EnsureFresh(ctx, jobID, 0)
 
-			got, _ := st.GetTask(ctx, taskID)
+			got, _ := st.GetRun(ctx, taskID)
 			if got.Status != c.status || got.ExternalID != c.extID {
 				t.Fatalf("task = %s ext %q, want %s ext %q", got.Status, got.ExternalID, c.status, c.extID)
 			}

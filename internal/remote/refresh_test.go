@@ -17,19 +17,19 @@ import (
 func seedTask(t *testing.T, st *store.Store, taskDir, status, source string) (jobID, taskID string) {
 	t.Helper()
 	ctx := context.Background()
-	if _, err := st.DB().ExecContext(ctx, `INSERT INTO projects(name, config_json) VALUES('p','{}')`); err != nil {
+	if _, err := st.DB().ExecContext(ctx, `INSERT INTO projects (name, id, config_json) VALUES ('p', 'pj-p', '{}')`); err != nil {
 		t.Fatal(err)
 	}
 	jobID, taskID = "j1", "t1"
-	job := store.JobRow{ID: jobID, ProjectName: "p", ConfigJSON: "{}", Status: "running", TotalTasks: 1, CreatedAt: time.Now()}
-	if err := st.InsertJob(ctx, &job); err != nil {
-		t.Fatalf("InsertJob: %v", err)
+	job := store.FlowRun{ID: jobID, ProjectName: "p", Status: "running", TotalRuns: 1, CreatedAt: time.Now()}
+	if err := st.ImportFlowRun(ctx, job, nil); err != nil {
+		t.Fatalf("ImportFlowRun: %v", err)
 	}
-	row := store.TaskRow{
-		ID: taskID, JobID: jobID, ProjectName: "p", Command: "c", ParamsJSON: "{}",
+	row := store.Run{
+		ID: taskID, FlowRunID: jobID, ProjectName: "p", Command: "c", ParamsJSON: "{}",
 		Status: status, StatusSource: source, ExternalID: "55", TaskDir: taskDir, EnqueuedAt: time.Now(),
 	}
-	if err := st.InsertTask(ctx, &row); err != nil {
+	if err := st.InsertRun(ctx, &row); err != nil {
 		t.Fatalf("InsertTask: %v", err)
 	}
 	return
@@ -58,7 +58,7 @@ func TestRefreshInferredCorrectedByWrapper(t *testing.T) {
 	if err := b.EnsureFresh(context.Background(), jobID, 0); err != nil {
 		t.Fatalf("EnsureFresh: %v", err)
 	}
-	got, _ := st.GetTask(context.Background(), taskID)
+	got, _ := st.GetRun(context.Background(), taskID)
 	if got.Status != "success" || got.StatusSource != SourceWrapper {
 		t.Fatalf("inferred-failed not corrected: status=%s source=%s", got.Status, got.StatusSource)
 	}
@@ -130,11 +130,11 @@ func TestIngestErrorDoesNotCacheAsFresh(t *testing.T) {
 		t.Errorf("within-TTL call should not probe, got %d total probes", probes)
 	}
 
-	got, _ := st.GetTask(context.Background(), taskID)
+	got, _ := st.GetRun(context.Background(), taskID)
 	if got.Status != "success" {
 		t.Errorf("within-TTL call must pick up wrapper status: got %s, want success", got.Status)
 	}
-	metrics, _ := st.ListMetricSummaries(context.Background(), jobID, "loss")
+	metrics, _ := st.ListMetricSummaries(context.Background(), "", "loss")
 	if len(metrics) != 1 {
 		t.Errorf("within-TTL call must re-ingest fixed metrics: got %d summaries, want 1", len(metrics))
 	}
@@ -161,7 +161,7 @@ func TestRefreshHardTerminalNotReevaluated(t *testing.T) {
 	if err := b.EnsureFresh(context.Background(), jobID, 0); err != nil {
 		t.Fatalf("EnsureFresh: %v", err)
 	}
-	got, _ := st.GetTask(context.Background(), taskID)
+	got, _ := st.GetRun(context.Background(), taskID)
 	if got.Status != "success" {
 		t.Fatalf("hard terminal was overridden to %s", got.Status)
 	}
@@ -194,7 +194,7 @@ func TestPreHandoffSubmittingSkipsAllIngestionVariants(t *testing.T) {
 			t.Cleanup(func() { _ = st.Close() })
 			dir := t.TempDir()
 			jobID, taskID := seedTask(t, st, dir, "pending", "")
-			if err := st.UpdateTaskStatus(context.Background(), taskID, "submitting", map[string]any{
+			if err := st.UpdateRunStatus(context.Background(), taskID, "submitting", map[string]any{
 				"status_source": "submit",
 				"external_id":   nil,
 			}); err != nil {
@@ -211,7 +211,7 @@ func TestPreHandoffSubmittingSkipsAllIngestionVariants(t *testing.T) {
 			if err := variant.run(context.Background(), b, jobID); err != nil {
 				t.Fatalf("reconcile: %v", err)
 			}
-			got, err := st.GetTask(context.Background(), taskID)
+			got, err := st.GetRun(context.Background(), taskID)
 			if err != nil || got == nil {
 				t.Fatalf("get task: %v", err)
 			}
@@ -224,10 +224,10 @@ func TestPreHandoffSubmittingSkipsAllIngestionVariants(t *testing.T) {
 				dest *int
 				q    string
 			}{
-				{"summaries", &summaries, `SELECT COUNT(*) FROM metric_summary WHERE task_id = ?`},
-				{"results", &results, `SELECT COUNT(*) FROM result_records WHERE task_id = ?`},
-				{"metric marks", &metricMarks, `SELECT COUNT(*) FROM metrics_ingest WHERE task_id = ?`},
-				{"file marks", &fileMarks, `SELECT COUNT(*) FROM file_ingest WHERE task_id = ?`},
+				{"summaries", &summaries, `SELECT COUNT(*) FROM metric_summary WHERE run_id = ?`},
+				{"results", &results, `SELECT COUNT(*) FROM result_records WHERE run_id = ?`},
+				{"metric marks", &metricMarks, `SELECT COUNT(*) FROM metrics_ingest WHERE run_id = ?`},
+				{"file marks", &fileMarks, `SELECT COUNT(*) FROM file_ingest WHERE run_id = ?`},
 			} {
 				if err := st.DB().QueryRow(check.q, taskID).Scan(check.dest); err != nil {
 					t.Fatalf("count %s: %v", check.name, err)
@@ -249,11 +249,11 @@ func TestScopedRefreshAndSchedulerProbeIgnoreUnownedJob(t *testing.T) {
 	defer st.Close()
 	dir := t.TempDir()
 	jobID, taskID := seedTask(t, st, dir, "running", SourceScheduler)
-	if _, err := st.DB().Exec(`UPDATE jobs SET target = 'lab' WHERE id = ?`, jobID); err != nil {
+	if _, err := st.DB().Exec(`UPDATE flow_runs SET target = 'lab' WHERE id = ?`, jobID); err != nil {
 		t.Fatalf("stamp job target: %v", err)
 	}
 	if _, err := st.DB().Exec(`
-		UPDATE tasks SET target = 'lab', target_generation = 'gen-owned'
+		UPDATE runs SET target = 'lab', target_generation = 'gen-owned'
 		WHERE id = ?`, taskID); err != nil {
 		t.Fatalf("stamp task generation: %v", err)
 	}
@@ -278,7 +278,7 @@ func TestScopedRefreshAndSchedulerProbeIgnoreUnownedJob(t *testing.T) {
 	if err := b.SchedulerProbe(context.Background(), 0); err != nil {
 		t.Fatalf("scoped scheduler probe: %v", err)
 	}
-	job, err := st.GetJob(context.Background(), jobID)
+	job, err := st.GetFlowRun(context.Background(), jobID)
 	if err != nil {
 		t.Fatalf("get job: %v", err)
 	}

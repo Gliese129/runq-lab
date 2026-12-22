@@ -5,7 +5,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/gliese129/runq-lab/internal/job"
+	"github.com/gliese129/runq-lab/internal/flow"
 )
 
 // HFRef is one HuggingFace Hub repository project.yaml declares under
@@ -54,7 +54,7 @@ var contractParamRegex = regexp.MustCompile(`^\{\{param\.(\w+)}}$`)
 // "{{param.NAME}}" entries expand against EVERY task's value. Entries that
 // cannot be checked (not a repo id, a param no task defines) come back as
 // problems — warned, never dropped silently.
-func expandContractHF(declared []string, taskParams []job.TaskParams) ([]HFRef, []string) {
+func expandContractHF(declared []string, taskParams []flow.Params) ([]HFRef, []string) {
 	var refs []HFRef
 	var problems []string
 	seen := map[string]bool{}

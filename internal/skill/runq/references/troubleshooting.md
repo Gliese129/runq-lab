@@ -14,55 +14,73 @@ step, then act or report; one retry is usually enough to tell a blip from a faul
 | `Could not resolve hostname …` / `no such host` | DNS/VPN, or a typo in the target host / `~/.ssh/config` entry | `ssh -G <host>` to see what runq resolves; check the network once |
 | `ProxyJump is not supported by runq's SSH transport` | an older runq service is running | upgrade and restart; current runq delegates ProxyJump to system OpenSSH |
 | `handshake failed` although `ssh <host>` works in your shell | the service started without your ssh-agent | `runq serve restart` from a shell with `SSH_AUTH_SOCK` |
-| `template references unknown parameter(s): x` | template uses `x` but this experiment gives it no value (project `default` is not injected) | add `x` to the experiment's `fixed_params:` (constant) or `sweep:` |
-| `duplicate parameter "x" found across sweep blocks` | `x` in two blocks | keep it in one block; zip pairs in one `list` block |
+| `field fixed_params not found in type flow.File` (or `cells`, `name … sweep`) | the file is an old job.yaml | rewrite it: `references/migration.md` |
+| `command names unknown param(s) x` | `{{x}}` in the command, no value in this step | add `x` to `params:` or `sweep:` |
+| `template references unknown parameter(s): x` | the target's `submit_template` uses `{{param.x}}` and the run has none | add `x` to the flow's `params:` |
+| `@train[…]: no run of train has kl=0.2 (values: …)` | the filter names a value the step does not sweep | use one of the values it lists |
+| `sweep kl is also a param of the runs sweep ckpt reads` | the ref already brings `kl` along | drop your `kl` axis, or rename it |
+| `… are the same cell` | two sweep combinations have equal experiment params | drop one, or add the param that tells them apart |
+| `{{@ready}}: a join step has no directory` | a join is only for waiting | `after: ["@ready"]`, and name the step you read |
+| `no such run in project …` | `{{@tk-…}}` is in another project, or cleaned | pass a path as a param |
+| `section "x" does not exist …` | sections are created, not implied | `runq section create <project> x`, or fix `section:` |
+| `that draft is gone` | submitted, discarded, an hour idle, or the service restarted | `runq draft flow.yaml` again |
+| `kill stops a whole flow run, not one run` | kill takes `fr-…` | see whether the rest of the flow run can go too |
+| `N shared with fr-… keep going` after a kill | another flow run needs those runs, so they were left | usually right as it is; `--shared` stops them too, after asking the researcher |
+| `上游失败：tk-…` on a run | an upstream failed or was killed; this one never started | fix the run it names, then `runq draft --from fr-…` |
+| `上游 tk-… 未完成` / `还没交给调度器` (waiting on runq) | runq submits this run itself once the upstream has succeeded | nothing; runq has to be running for it |
+| `step x cannot be packed this way` | packed runs ask for different resources | pack fewer, or give them the same values |
 | `… was registered as pj… (renamed?)` on `runq project` | the project was renamed | set `project_name:` in the file to the new name |
 | `project "x" is archived` | archived | `runq archive x --restore` |
 | `target "x" is not declared in project … targets` / `is pinned to target` | project home rules | add `x` to the project's `targets:` (and `.rsync` for what to mirror) |
-| `unknown command "daemon"` / `"sweep"` / `"best"` … | removed in v0.6 | see `references/migration.md` |
+| `unknown command "…"` / `unknown flag: --into` | an earlier version's command | see `references/migration.md` |
 | `unknown flag: --x` | wrong flag | `runq <cmd> --help` — one call, then use it |
-| `runq logs` never returns / killed with 137 | it follows by default | `--no-follow -n N` or `--grep '<re>' -n N` |
-| `runq logs` times out on HPC | SSH slow | retry once; or `ssh <host> tail -n 200 '<log_path>'` (`log_path` from `runq show <task_id> --detail`) |
+| `runq logs` never returns | it follows when it thinks it is at a terminal | `--no-follow -n N` or `--grep '<re>' -n N` |
+| `runq logs` times out on HPC | SSH slow | retry once; or `ssh <host> tail -n 200 '<log_path>'` (`log_path` from `runq show tk-… --detail`) |
 
 ## State looks wrong
 
-- **Still `pending`**: the cluster is queueing it. `ssh <host> qstat -j <ext_id>`
+- **Still `pending`**: `WAITS ON` in `runq ps fr-…` names an unfinished upstream;
+  with nothing there the cluster is queueing it. `ssh <host> qstat -j <ext_id>`
   shows the reason/resources. Nothing to fix in runq.
 - **runq says running, user says it finished (or vice versa)**:
-  `runq ps <job_id> --fresh --json` (forces a probe). If it still disagrees with
+  `runq ps fr-… --fresh --json` (forces a probe). If it still disagrees with
   `qstat` / `qacct -j <ext_id>`, report both values as "unconfirmed /
   conflicting" and let the researcher see both.
-- **A dead version still "running" blocks new submits (max_inflight)**: after
-  confirming with the scheduler that it is gone, `runq kill <task_id>`.
+- **A dead run still "running" blocks new submits (max_inflight)**: after
+  confirming with the scheduler that it is gone, `runq kill fr-…` when nothing else
+  of that flow run still matters; otherwise ask the researcher.
 - **The remote code is stale**: runq ran what was on the target at submit
-  time. Sync (or use project `targets` + `.rsync`), then run the cell again (`--into`).
-- **Need to change walltime/resources of a queued version**: kill it and run the
-  cell again with `--into` and the new values (queue time is lost — tell the user
-  first).
+  time. Sync (or use project `targets` + `.rsync`), then
+  `runq draft --from fr-… --run tk-…`.
+- **Need to change walltime/resources of a queued run**: edit the flow file,
+  `runq kill fr-…`, then draft the file again: finished runs are reused, the rest
+  starts with the new values (queue time is lost — tell the user first).
+- **The draft wants to run everything again**: a shared param, the command text or an
+  upstream changed; `references/flows.md`, "What is reused".
 
 ## Disk full
 
 HPC filesystems fill up in bytes **or** in inodes (file count), and a target
 often has several (home vs. bulk storage; `data_path` vs. `working_dir`).
 
-- **Version failed with `disk full (inodes|space|quota): <mount> …`**: runq found
+- **Run failed with `disk full (inodes|space|quota): <mount> …`**: runq found
   `No space left on device` / `Disk quota exceeded` in the log and checked that
   filesystem. Inodes: too many small files (checkpoints every step, unpacked
   datasets). Quota: df can't see it; use the cluster's quota command.
 - **Free space**: `runq clean --checkpoints --older-than 7d --show` lists each
-  experiment's checkpoint bytes and the filesystems' free space; drop `--show` to
+  run's checkpoint bytes and the filesystems' free space; drop `--show` to
   delete only `checkpoints/*` (logs, results and outputs stay). Show the list
   to the researcher before deleting; a rerun may want to resume from them.
 - **`warning: disk: <mount> is low on …` in a draft**: free space first or
-  submit fewer versions; the estimate comes from this project's finished experiments.
+  submit fewer runs; the estimate comes from this project's finished flow runs.
 
 ## Where to look
 
 - Every submit/kill with the rendered command + raw scheduler output:
   `~/.runq/logs/runq.log`
 - Service log, socket, data dir, API access log: `runq serve status`
-- Version workspace (log, params.json, run.sh, status.json, metrics, results):
-  `runq show <task_id> --detail` → `task_dir`
+- Run directory (log, params.json, run.sh, status.json, metrics, results):
+  `runq show tk-… --detail` → `task_dir`
 - Self-check of this machine's setup: `runq doctor`
 
 ### SSH recovery diagnostics

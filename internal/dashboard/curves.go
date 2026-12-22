@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/gliese129/runq-lab/internal/backend"
 	"github.com/gliese129/runq-lab/internal/store"
+	"github.com/gliese129/runq-lab/internal/workspace"
 )
 
 type curve struct {
@@ -36,16 +38,52 @@ type unreadableCell struct {
 }
 
 func (s *Server) registerCurves() {
-	s.mux.HandleFunc("GET /api/v1/jobs/{id}/curves", s.handleJobCurves)
-	s.mux.HandleFunc("PUT /api/v1/jobs/{id}/curve-pins", s.handlePutCurvePins)
+	s.mux.HandleFunc("GET /api/v1/experiments/{id}/curves", s.handleJobCurves)
+	s.mux.HandleFunc("PUT /api/v1/experiments/{id}/curve-pins", s.handlePutCurvePins)
+	s.mux.HandleFunc("GET /api/v1/runs/{id}/curves", s.handleRunCurves) // ?key=…&key=…
 }
 
-func (s *Server) curveJob(w http.ResponseWriter, r *http.Request) (*store.Store, *store.JobRow) {
+type runCurve struct {
+	Key   string                `json:"key"`
+	Step  []float64             `json:"step"`
+	Value workspace.CurveValues `json:"value"` // null = a gap
+}
+
+type curveReader interface {
+	RunCurves(ctx context.Context, id string, keys []string, count int) (*workspace.ExactHistory, error)
+}
+
+// handleRunCurves gives the named curves of one run from its first step on
+// (/runs/{id}/metrics is only the newest points of every metric).
+func (s *Server) handleRunCurves(w http.ResponseWriter, r *http.Request) {
+	keys := r.URL.Query()["key"]
+	if len(keys) == 0 || len(keys) > 50 {
+		writeErrorStatus(w, http.StatusBadRequest, fmt.Errorf("name 1..50 curves with key="))
+		return
+	}
+	h, ok := s.backend.(curveReader)
+	if !ok {
+		writeErrorStatus(w, http.StatusNotImplemented, fmt.Errorf("history queries unavailable"))
+		return
+	}
+	history, err := h.RunCurves(r.Context(), r.PathValue("id"), keys, 1000)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	out := []runCurve{}
+	for _, sr := range history.Series {
+		out = append(out, runCurve{Key: sr.Key, Step: sr.Step, Value: sr.Value})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"curves": out})
+}
+
+func (s *Server) curveJob(w http.ResponseWriter, r *http.Request) (*store.Store, *store.Experiment) {
 	st := s.viewStore(w)
 	if st == nil {
 		return nil, nil
 	}
-	j, err := st.ResolveJobRef(r.Context(), r.PathValue("id"))
+	j, err := st.ResolveExperimentRef(r.Context(), r.PathValue("id"))
 	if err != nil {
 		var ambiguous *store.AmbiguousRefError
 		if !errors.As(err, &ambiguous) {
@@ -81,18 +119,21 @@ func (s *Server) handleJobCurves(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	tasks, err := st.ListTasks(r.Context(), store.TaskFilter{JobID: j.ID, LiveOnly: true})
+	tasks, err := st.ListRuns(r.Context(), store.RunFilter{ExperimentID: j.ID, LiveOnly: true})
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	out := jobCurves{JobID: j.ID, Pins: pins, Curves: []curve{}, Unreadable: []unreadableCell{}}
 	at := map[string]int{}
-	for _, t := range tasks {
-		cell := t.RunName
-		if cell == "" {
-			cell = t.ID
+	ordinal := map[string]int{}
+	if cells, err := st.ListCells(r.Context(), j.ID); err == nil {
+		for _, c := range cells {
+			ordinal[c.ID] = c.Ordinal
 		}
+	}
+	for _, t := range tasks {
+		cell := fmt.Sprintf("#%d", ordinal[t.CellID])
 		history, err := h.SourceHistory(r.Context(), t.ID, "metrics", "step", points)
 		if err != nil {
 			out.Unreadable = append(out.Unreadable, unreadableCell{TaskID: t.ID, Cell: cell, Error: err.Error()})

@@ -95,10 +95,6 @@ func newCLIFixture(t *testing.T) cliFixture {
 	bin := filepath.Join(tmp, "runq")
 	build := exec.Command("go", "build", "-o", bin, "./cmd/runq")
 	build.Dir = root
-	build.Env = append(os.Environ(),
-		"GOCACHE="+filepath.Join(root, ".cache", "go-build"),
-		"GOMODCACHE="+filepath.Join(root, ".cache", "go-mod"),
-	)
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build runq: %v\n%s", err, out)
 	}

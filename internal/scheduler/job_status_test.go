@@ -20,8 +20,8 @@ func newStatusHarness(t *testing.T) (*Scheduler, *store.Store) {
 // seedTaskWithStatus inserts a task row already settled in the given status.
 func seedTaskWithStatus(t *testing.T, s *store.Store, jobID, taskID, status string) {
 	t.Helper()
-	err := s.InsertTask(context.Background(), &store.TaskRow{
-		ID: taskID, JobID: jobID, ProjectName: "test",
+	err := s.InsertRun(context.Background(), &store.Run{
+		ID: taskID, FlowRunID: jobID, ProjectName: "test",
 		Command: "true", ParamsJSON: "{}", GPUsNeeded: 1,
 		Status: "pending", EnqueuedAt: time.Now(),
 	})
@@ -29,7 +29,7 @@ func seedTaskWithStatus(t *testing.T, s *store.Store, jobID, taskID, status stri
 		t.Fatalf("seed task %s: %v", taskID, err)
 	}
 	if status != "pending" {
-		if _, err := s.DB().Exec(`UPDATE tasks SET status = ? WHERE id = ?`, status, taskID); err != nil {
+		if _, err := s.DB().Exec(`UPDATE runs SET status = ? WHERE id = ?`, status, taskID); err != nil {
 			t.Fatalf("set task %s status: %v", taskID, err)
 		}
 	}
@@ -37,7 +37,7 @@ func seedTaskWithStatus(t *testing.T, s *store.Store, jobID, taskID, status stri
 
 func jobStatus(t *testing.T, s *store.Store, jobID string) string {
 	t.Helper()
-	j, err := s.GetJob(context.Background(), jobID)
+	j, err := s.GetFlowRun(context.Background(), jobID)
 	if err != nil || j == nil {
 		t.Fatalf("get job %s: %v", jobID, err)
 	}
@@ -104,7 +104,7 @@ func TestRefreshJobStatusNonTerminal(t *testing.T) {
 func TestRefreshJobStatusPausedIsSticky(t *testing.T) {
 	setPaused := func(t *testing.T, st *store.Store, jobID string) {
 		t.Helper()
-		if _, err := st.DB().Exec(`UPDATE jobs SET status = 'paused' WHERE id = ?`, jobID); err != nil {
+		if _, err := st.DB().Exec(`UPDATE flow_runs SET status = 'paused' WHERE id = ?`, jobID); err != nil {
 			t.Fatalf("set job %s paused: %v", jobID, err)
 		}
 	}

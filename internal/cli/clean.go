@@ -20,32 +20,33 @@ import (
 
 // ── runq clean（issue 397203ea…7caa7c）──
 //
-// 删除语义 all-or-nothing：task dir 整目录 + DB 记录，不可撤销。不提供
+// 删除语义 all-or-nothing：run 目录整个 + DB 记录，不可撤销。不提供
 // 部分删除——目录布局自解释，要外科手术自己 cd。交互路径是层级 TUI
-// （project → job → 确认），预览尺寸全部来自账本（checkpoints 表 +
+// （project → 流程运行 → 确认），预览尺寸全部来自账本（checkpoints 表 +
 // ingest mark），选择阶段零 FS/SSH 接触。--yes 是脚本/cron 的非交互出口。
 
 var cleanCmd = &cobra.Command{
 	Use:   "clean",
-	Short: "Delete tasks and ALL their artifacts (irreversible)",
-	Long: `Delete tasks matching the given selectors: the whole task directory,
-log files, DB records, and jobs left empty. THIS CANNOT BE UNDONE.
+	Short: "Delete runs and ALL their files (irreversible)",
+	Long: `Delete the runs the selectors match: the whole run directory, its log, its
+records, and flow runs left empty. THIS CANNOT BE UNDONE. Only runs that have
+ended are deleted.
 
 Selectors (at least one required):
-  --older-than <dur>   Tasks finished before this threshold
-  --orphan             Tasks whose workspace directory is missing
-  --archived           Tasks belonging to archived jobs
-  --job <id>           All tasks in a specific job
-  --task <id>          A specific task
+  --older-than <dur>   Runs that finished longer ago than this
+  --orphan             Runs whose directory is gone
+  --archived           Runs of archived flow runs
+  --flow-run <fr-…>    Every run a flow run started (not the ones it reused)
+  --run <tk-…>         One run
 
 Modifiers:
-  --checkpoints        Delete only <task_dir>/checkpoints/* (keep logs,
+  --checkpoints        Delete only <run dir>/checkpoints/* (keep logs,
                        results, outputs and records)
   --show               Preview what would be deleted (non-interactive)
   --yes                Skip the interactive flow and confirmations
 
 Without --yes on a terminal, an interactive picker walks
-project → job → confirmation.
+project → flow run → confirmation.
 
 Duration format: additive segments like 7d, 1m2w, 2w3d4h
   h = hours, d = days, w = weeks (7d), m = months (30d), y = years (365d)
@@ -54,25 +55,23 @@ Examples:
   runq clean --older-than 7d           # interactive picker
   runq clean --older-than 7d --show    # preview only
   runq clean --older-than 7d --yes     # delete everything matched (cron)
-  runq clean --job <id> --yes
+  runq clean --flow-run fr-1a2b --yes
   runq clean --checkpoints --older-than 7d --show   # checkpoint bytes + free space`,
 	RunE: runClean,
 }
 
 func init() {
 	cleanCmd.Flags().String("older-than", "", "Age threshold, e.g. 7d, 1m2w, 2w3d4h")
-	cleanCmd.Flags().Bool("orphan", false, "Select orphan tasks (workspace directory missing)")
-	cleanCmd.Flags().Bool("archived", false, "Select versions from archived experiments")
-	cleanCmd.Flags().String("experiment", "", "Select every version in an experiment")
-	cleanCmd.Flags().String("job", "", "")
-	retireFlag(cleanCmd, "job", "use --experiment <ex…> (a job is now an experiment)")
-	cleanCmd.Flags().String("task", "", "Select a specific task")
-	cleanCmd.Flags().Bool("checkpoints", false, "Delete only the tasks' checkpoints/ contents; keep logs, results, outputs and records")
+	cleanCmd.Flags().Bool("orphan", false, "Select runs whose directory is gone")
+	cleanCmd.Flags().Bool("archived", false, "Select runs of archived flow runs")
+	cleanCmd.Flags().String("flow-run", "", "Select every run this flow run (fr-…) started")
+	cleanCmd.Flags().String("run", "", "Select one run (tk-…)")
+	cleanCmd.Flags().Bool("checkpoints", false, "Delete only the runs' checkpoints/ contents; keep logs, results, outputs and records")
 	cleanCmd.Flags().Bool("show", false, "Preview what would be deleted without deleting")
 	cleanCmd.Flags().BoolP("yes", "y", false, "Skip the interactive flow and confirmations")
-	cleanCmd.Flags().StringP("target", "t", "", "Scope clean to a specific compute target")
+	cleanCmd.Flags().StringP("target", "t", "", "Only runs on this target")
 
-	cleanCmd.GroupID = groupDiag
+	cleanCmd.GroupID = groupSetup
 	rootCmd.AddCommand(cleanCmd)
 }
 
@@ -91,32 +90,38 @@ func buildCleanOptions(cmd *cobra.Command) (backend.CleanOptions, error) {
 
 	opts.Orphan, _ = cmd.Flags().GetBool("orphan")
 	opts.Archived, _ = cmd.Flags().GetBool("archived")
-	opts.JobID, _ = cmd.Flags().GetString("experiment")
-	opts.TaskID, _ = cmd.Flags().GetString("task")
+	opts.JobID, _ = cmd.Flags().GetString("flow-run")
+	opts.TaskID, _ = cmd.Flags().GetString("run")
 	opts.Checkpoints, _ = cmd.Flags().GetBool("checkpoints")
 	showOnly, _ := cmd.Flags().GetBool("show")
 	opts.DryRun = showOnly
 
 	// At least one selector must be given.
 	if !opts.Orphan && !opts.Archived && opts.JobID == "" && opts.TaskID == "" && opts.OlderThan == nil {
-		return opts, fmt.Errorf("at least one selector required: --older-than, --orphan, --archived, --experiment, --task")
+		return opts, fmt.Errorf("at least one selector required: --older-than, --orphan, --archived, --flow-run, --run")
 	}
 
 	return opts, nil
 }
 
-// resolveCleanRefs turns --job/--task short ids into full ids: the clean
+// resolveCleanRefs turns --flow-run/--run short ids into full ids: the clean
 // selectors match exactly, and a prefix that matched nothing would delete
 // nothing without saying why.
 func resolveCleanRefs(ctx context.Context, be backend.Backend, opts *backend.CleanOptions) error {
 	var err error
 	if opts.JobID != "" {
-		if opts.JobID, err = resolveJobRef(ctx, be, opts.JobID); err != nil {
+		if kindOf(opts.JobID) != refFlowRun {
+			return wrongRef("--flow-run", "a flow run (fr-…)", opts.JobID)
+		}
+		if opts.JobID, err = resolveFlowRun(ctx, be, opts.JobID); err != nil {
 			return err
 		}
 	}
 	if opts.TaskID != "" {
-		if opts.TaskID, err = resolveTaskRef(ctx, be, opts.TaskID); err != nil {
+		if kindOf(opts.TaskID) != refRun {
+			return wrongRef("--run", "a run (tk-…)", opts.TaskID)
+		}
+		if opts.TaskID, err = resolveRun(ctx, be, opts.TaskID); err != nil {
 			return err
 		}
 	}
@@ -173,7 +178,7 @@ func runClean(cmd *cobra.Command, args []string) error {
 				execOpts = backend.CleanOptions{TaskIDs: ids, Target: opts.Target}
 			} else {
 				printCleanPreview(result.Preview)
-				if !confirmYN(fmt.Sprintf("Delete %d tasks and ALL their files? This cannot be undone.", len(result.Preview))) {
+				if !confirmYN(fmt.Sprintf("Delete %d runs and ALL their files? This cannot be undone.", len(result.Preview))) {
 					fmt.Println("Aborted.")
 					return nil
 				}
@@ -185,7 +190,7 @@ func runClean(cmd *cobra.Command, args []string) error {
 			return err
 		}
 
-		fmt.Printf("Deleted %d versions, %d experiments", result.Tasks, result.Jobs)
+		fmt.Printf("Deleted %d runs, %d flow runs", result.Tasks, result.Jobs)
 		if result.FreedBytes > 0 {
 			fmt.Printf(", freed %s", humanBytes(result.FreedBytes))
 		}
@@ -194,8 +199,8 @@ func runClean(cmd *cobra.Command, args []string) error {
 	})
 }
 
-// runCleanCheckpoints is `clean --checkpoints`: list each job's checkpoint
-// bytes and its filesystem's free space (measured on the target), confirm,
+// runCleanCheckpoints is `clean --checkpoints`: list each flow run's
+// checkpoint bytes and its filesystem's free space (measured on the target), confirm,
 // delete. --yes skips the listing's du pass and deletes directly.
 func runCleanCheckpoints(cmd *cobra.Command, be backend.Backend, opts backend.CleanOptions) error {
 	yes, _ := cmd.Flags().GetBool("yes")
@@ -236,7 +241,7 @@ func runCleanCheckpoints(cmd *cobra.Command, be backend.Backend, opts backend.Cl
 		fmt.Println("No checkpoints to clean.")
 		return nil
 	}
-	fmt.Printf("Deleted checkpoints of %d versions in %d experiments, freed %s\n", result.Tasks, result.Jobs, humanBytes(result.FreedBytes))
+	fmt.Printf("Deleted checkpoints of %d runs in %d flow runs, freed %s\n", result.Tasks, result.Jobs, humanBytes(result.FreedBytes))
 	return cleanFailures(result)
 }
 
@@ -252,12 +257,12 @@ func cleanFailures(r *backend.CleanResult) error {
 	return fmt.Errorf("%d deletion(s) failed; the files above may still be on disk", len(r.Failures))
 }
 
-// printCheckpointPreview lists jobs and filesystems; returns the total
+// printCheckpointPreview lists flow runs and filesystems; returns the total
 // checkpoint bytes.
 func printCheckpointPreview(r *backend.CleanResult) int64 {
 	var total int64
 	w := newTable()
-	fmt.Fprintln(w, "JOB\tPROJECT\tTASKS\tCHECKPOINTS\tFILES\tFILESYSTEM")
+	fmt.Fprintln(w, "FLOW RUN\tPROJECT\tRUNS\tCHECKPOINTS\tFILES\tFILESYSTEM")
 	for _, j := range r.CheckpointJobs {
 		if j.Bytes > 0 {
 			total += j.Bytes
@@ -284,36 +289,36 @@ func printCheckpointPreview(r *backend.CleanResult) int64 {
 			fmt.Println(line)
 		}
 	}
-	fmt.Printf("\nTotal: %s of checkpoints in %d experiments\n", humanBytes(total), len(r.CheckpointJobs))
+	fmt.Printf("\nTotal: %s of checkpoints in %d flow runs\n", humanBytes(total), len(r.CheckpointJobs))
 	return total
 }
 
-// ── hierarchical picker: project → job → confirm ────────────────────────
+// ── hierarchical picker: project → flow run → confirm ────────────────────────
 
-type cleanJobGroup struct {
+type cleanFlowRun struct {
 	jobID   string
 	tasks   []backend.CleanPreviewItem
 	metricB int64
 }
 
-func (g cleanJobGroup) bytes() int64 { return g.metricB }
+func (g cleanFlowRun) bytes() int64 { return g.metricB }
 
-// cleanPickerFlow walks project → job (or Clear All) → confirmation and
-// returns the exact task-ID set to delete.
+// cleanPickerFlow walks project → flow run (or Clear All) → confirmation
+// and returns the exact set of run ids to delete.
 func cleanPickerFlow(preview []backend.CleanPreviewItem, olderThan *time.Time) ([]string, bool) {
-	// Group: project → jobs (insertion-ordered, then sorted for stability).
-	byProject := map[string]map[string]*cleanJobGroup{}
+	// Group: project → flow runs (insertion-ordered, then sorted for stability).
+	byProject := map[string]map[string]*cleanFlowRun{}
 	for _, p := range preview {
 		proj := p.Project
 		if proj == "" {
 			proj = "(unknown project)"
 		}
 		if byProject[proj] == nil {
-			byProject[proj] = map[string]*cleanJobGroup{}
+			byProject[proj] = map[string]*cleanFlowRun{}
 		}
 		g := byProject[proj][p.JobID]
 		if g == nil {
-			g = &cleanJobGroup{jobID: p.JobID}
+			g = &cleanFlowRun{jobID: p.JobID}
 			byProject[proj][p.JobID] = g
 		}
 		g.tasks = append(g.tasks, p)
@@ -334,7 +339,7 @@ func cleanPickerFlow(preview []backend.CleanPreviewItem, olderThan *time.Time) (
 			for _, g := range byProject[name] {
 				n += len(g.tasks)
 			}
-			lines[i] = fmt.Sprintf("%-24s (%d tasks found)", name, n)
+			lines[i] = fmt.Sprintf("%-24s (%d runs found)", name, n)
 		}
 		idx, ok := selectOne("Select project", lines)
 		if !ok {
@@ -343,8 +348,8 @@ func cleanPickerFlow(preview []backend.CleanPreviewItem, olderThan *time.Time) (
 		project = projects[idx]
 	}
 
-	// Level 2: jobs of the project, plus Clear All on top.
-	groups := make([]*cleanJobGroup, 0, len(byProject[project]))
+	// Level 2: flow runs of the project, plus Clear All on top.
+	groups := make([]*cleanFlowRun, 0, len(byProject[project]))
 	for _, g := range byProject[project] {
 		groups = append(groups, g)
 	}
@@ -357,13 +362,12 @@ func cleanPickerFlow(preview []backend.CleanPreviewItem, olderThan *time.Time) (
 	}
 
 	lines := make([]string, 0, len(groups)+1)
-	lines = append(lines, fmt.Sprintf("Clear All  (%d tasks, %s)", totalTasks, humanBytes(totalBytes)))
+	lines = append(lines, fmt.Sprintf("Clear All  (%d runs, %s)", totalTasks, humanBytes(totalBytes)))
 	for _, g := range groups {
-		note := jobNoteOf(g)
-		lines = append(lines, fmt.Sprintf("%-10s %-20s metrics: %s; %d tasks",
-			shortID(g.jobID), note, humanBytes(g.metricB), len(g.tasks)))
+		lines = append(lines, fmt.Sprintf("%-12s %-20s metrics: %s; %d runs",
+			g.jobID, groupReason(g), humanBytes(g.metricB), len(g.tasks)))
 	}
-	idx, ok := selectOne(fmt.Sprintf("Delete from %s — pick an experiment, or Clear All", project), lines)
+	idx, ok := selectOne(fmt.Sprintf("Delete from %s — pick a flow run, or Clear All", project), lines)
 	if !ok {
 		return nil, false
 	}
@@ -374,7 +378,7 @@ func cleanPickerFlow(preview []backend.CleanPreviewItem, olderThan *time.Time) (
 		if olderThan != nil {
 			cutoff = fmt.Sprintf(" older than the cutoff (before %s)", olderThan.Format("2006-01-02 15:04"))
 		}
-		warn := fmt.Sprintf("WARNING: this cannot be undone!\nDelete ALL %d tasks of %s%s — every file and record (%s)?",
+		warn := fmt.Sprintf("WARNING: this cannot be undone!\nDelete ALL %d runs of %s%s — every file and record (%s)?",
 			totalTasks, project, cutoff, humanBytes(totalBytes))
 		if !confirmYN(warn) {
 			return nil, false
@@ -391,10 +395,10 @@ func cleanPickerFlow(preview []backend.CleanPreviewItem, olderThan *time.Time) (
 	g := groups[idx-1]
 	path := "(no files on disk)"
 	if dir := firstTaskDir(g); dir != "" {
-		path = filepath.Dir(dir) // the job's workspace dir
+		path = filepath.Dir(dir) // the flow run's directory
 	}
-	warn := fmt.Sprintf("Delete experiment %s (%d versions, %s, path: %s)?\nThis cannot be undone — all files will be removed.",
-		shortID(g.jobID), len(g.tasks), humanBytes(g.bytes()), path)
+	warn := fmt.Sprintf("Delete flow run %s (%d runs, %s, path: %s)?\nThis cannot be undone — all files will be removed.",
+		g.jobID, len(g.tasks), humanBytes(g.bytes()), path)
 	if !confirmYN(warn) {
 		return nil, false
 	}
@@ -405,15 +409,27 @@ func cleanPickerFlow(preview []backend.CleanPreviewItem, olderThan *time.Time) (
 	return ids, true
 }
 
-func jobNoteOf(g *cleanJobGroup) string {
-	// Reason doubles as a terse status hint; keep the line compact.
-	if len(g.tasks) > 0 && g.tasks[0].Reason != "" {
-		return g.tasks[0].Reason
+// groupReason says why a flow run's runs were selected.
+func groupReason(g *cleanFlowRun) string {
+	if len(g.tasks) > 0 {
+		return cleanReason(g.tasks[0].Reason)
 	}
 	return ""
 }
 
-func firstTaskDir(g *cleanJobGroup) string {
+// cleanReason names a selector as the flags do (the service still says job
+// and task).
+func cleanReason(r string) string {
+	switch r {
+	case "job":
+		return "flow-run"
+	case "task":
+		return "run"
+	}
+	return r
+}
+
+func firstTaskDir(g *cleanFlowRun) string {
 	for _, p := range g.tasks {
 		if p.TaskDir != "" {
 			return p.TaskDir
@@ -422,15 +438,8 @@ func firstTaskDir(g *cleanJobGroup) string {
 	return ""
 }
 
-func shortID(id string) string {
-	if len(id) > 10 {
-		return id[:10]
-	}
-	return id
-}
-
 func printCleanPreview(items []backend.CleanPreviewItem) {
-	fmt.Printf("Detected %d tasks:\n", len(items))
+	fmt.Printf("%d runs:\n", len(items))
 	for _, p := range items {
 		detail := "all files"
 		if p.Action == backend.CleanActionDBOnly {
@@ -449,7 +458,7 @@ func printCleanPreview(items []backend.CleanPreviewItem) {
 			size = " ~" + humanBytes(b)
 		}
 		fmt.Printf("  %s  %-8s  (%s)%s%s  reason=%s%s\n",
-			shortID(p.TaskID), p.Status, detail, size, orphanTag, p.Reason, finished)
+			p.TaskID, p.Status, detail, size, orphanTag, cleanReason(p.Reason), finished)
 	}
 }
 

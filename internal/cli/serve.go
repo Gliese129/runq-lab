@@ -197,7 +197,7 @@ func init() {
 	serveCmd.AddCommand(serveStopCmd)
 	serveCmd.AddCommand(serveRestartCmd)
 	serveCmd.AddCommand(serveStatusCmd)
-	serveCmd.GroupID = groupManagement
+	serveCmd.GroupID = groupSetup
 	rootCmd.AddCommand(serveCmd)
 }
 

@@ -21,6 +21,12 @@ type TargetKiller interface {
 	KillJobOnTarget(ctx context.Context, jobID, target string) error
 }
 
+// SharedKiller cancels a flow run together with the runs other flow runs
+// need; KillFlowRun leaves those going.
+type SharedKiller interface {
+	KillFlowRunAndShared(ctx context.Context, flowRunID string) error
+}
+
 // JobTargets lists the targets an experiment's versions run on, sorted. A
 // version without a recorded target runs on the experiment's.
 func JobTargets(jobTarget string, taskTargets []string) []string {
@@ -59,20 +65,20 @@ func NotOnTargetError(what, id, target string, on []string) error {
 // only acts on the tasks that lane owns.
 func (m *MultiBackend) KillJobOnTarget(ctx context.Context, jobID, target string) error {
 	if target == "" {
-		return m.KillJob(ctx, jobID)
+		return m.KillFlowRun(ctx, jobID)
 	}
 	m.controlMu.Lock()
 	defer m.controlMu.Unlock()
 	m.routingMu.RLock()
 	defer m.routingMu.RUnlock()
-	j, err := m.store.GetJob(ctx, jobID)
+	j, err := m.store.GetFlowRun(ctx, jobID)
 	if err != nil {
 		return err
 	}
 	if j == nil {
 		return fmt.Errorf("job %q: %w", jobID, ErrNotFound)
 	}
-	tasks, err := m.store.ListTasks(ctx, store.TaskFilter{JobID: j.ID})
+	tasks, err := m.store.ListRuns(ctx, store.RunFilter{FlowRunID: j.ID})
 	if err != nil {
 		return fmt.Errorf("list versions of %s: %w", j.ID, err)
 	}
@@ -92,9 +98,24 @@ func (m *MultiBackend) KillJobOnTarget(ctx context.Context, jobID, target string
 	if len(owners) == 0 {
 		return fmt.Errorf("unknown target %q", target)
 	}
+	if err := m.store.KeepShared(ctx, j.ID, true); err != nil {
+		return err
+	}
+	// Stopping everything that still runs is a cancel, whoever named the
+	// target; a flow run that goes on elsewhere is not cancelled.
+	whole := true
+	for _, t := range tasks {
+		if t.Target == "" {
+			t.Target = j.Target
+		}
+		whole = whole && (t.Target == target || store.IsTerminalTaskStatus(t.Status))
+	}
+	if whole {
+		return m.cancelFlowRun(ctx, j.ID, owners)
+	}
 	var killErrs []error
 	for i, be := range owners {
-		if err := be.KillJob(ctx, j.ID); err != nil {
+		if err := be.KillFlowRun(ctx, j.ID); err != nil {
 			killErrs = append(killErrs, fmt.Errorf("kill job %s on %s owner lane %d: %w", j.ID, target, i+1, err))
 		}
 	}

@@ -1,8 +1,0 @@
-# Minimal job.yaml — single grid sweep, no overrides.
-# Preview: runq draft job_simple.yaml   → lr(3) × batch_size(2) = 6 tasks
-project: resnet50
-sweep:
-  - method: grid
-    parameters:
-      lr: [0.001, 0.01, 0.1]
-      batch_size: [32, 64]

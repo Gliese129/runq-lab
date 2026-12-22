@@ -3,10 +3,13 @@ package backend
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/gliese129/runq-lab/internal/config"
+	"github.com/gliese129/runq-lab/internal/logfile"
 	"github.com/gliese129/runq-lab/internal/rfs"
 	"github.com/gliese129/runq-lab/internal/store"
 )
@@ -48,17 +51,17 @@ func TestSSHListObservationFailureMarksReturnedSnapshotStale(t *testing.T) {
 	t.Cleanup(func() { _ = be.Close() })
 	ctx := context.Background()
 	if _, err := st.DB().ExecContext(ctx,
-		`INSERT INTO projects (name, config_json) VALUES ('p', '{}')`); err != nil {
+		`INSERT INTO projects (name, id, config_json) VALUES ('p', 'pj-p', '{}')`); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.InsertJob(ctx, &store.JobRow{
-		ID: "job-read-failure", ProjectName: "p", Status: "running", TotalTasks: 1,
+	if err := st.ImportFlowRun(ctx, store.FlowRun{
+		ID: "job-read-failure", ProjectName: "p", Status: "running", TotalRuns: 1,
 		Target: "hpc", CreatedAt: time.Now(),
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.InsertTask(ctx, &store.TaskRow{
-		ID: "task-read-failure", JobID: "job-read-failure", ProjectName: "p",
+	if err := st.InsertRun(ctx, &store.Run{
+		ID: "task-read-failure", FlowRunID: "job-read-failure", ProjectName: "p",
 		Command: "true", ParamsJSON: "{}", Status: "running", ExternalID: "42",
 		Target: "hpc", TargetGeneration: be.Generation(), TaskDir: t.TempDir(),
 		EnqueuedAt: time.Now(),
@@ -66,7 +69,7 @@ func TestSSHListObservationFailureMarksReturnedSnapshotStale(t *testing.T) {
 		t.Fatal(err)
 	}
 	be.recordTasksSync(nil)
-	jobs, err := be.ListJobs(ctx, "")
+	jobs, err := be.ListFlowRuns(ctx, "")
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("best-effort list jobs = %+v, err %v", jobs, err)
 	}
@@ -102,17 +105,17 @@ func TestMultiListObservationFailureMarksReturnedSnapshotStale(t *testing.T) {
 	t.Cleanup(func() { _ = be.Close() })
 	ctx := context.Background()
 	if _, err := st.DB().ExecContext(ctx,
-		`INSERT INTO projects (name, config_json) VALUES ('p', '{}')`); err != nil {
+		`INSERT INTO projects (name, id, config_json) VALUES ('p', 'pj-p', '{}')`); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.InsertJob(ctx, &store.JobRow{
-		ID: "job-multi-read-failure", ProjectName: "p", Status: "running", TotalTasks: 1,
+	if err := st.ImportFlowRun(ctx, store.FlowRun{
+		ID: "job-multi-read-failure", ProjectName: "p", Status: "running", TotalRuns: 1,
 		Target: "hpc", CreatedAt: time.Now(),
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.InsertTask(ctx, &store.TaskRow{
-		ID: "task-multi-read-failure", JobID: "job-multi-read-failure", ProjectName: "p",
+	if err := st.InsertRun(ctx, &store.Run{
+		ID: "task-multi-read-failure", FlowRunID: "job-multi-read-failure", ProjectName: "p",
 		Command: "true", ParamsJSON: "{}", Status: "running", ExternalID: "42",
 		Target: "hpc", TargetGeneration: be.Generation(), TaskDir: t.TempDir(),
 		EnqueuedAt: time.Now(),
@@ -124,7 +127,7 @@ func TestMultiListObservationFailureMarksReturnedSnapshotStale(t *testing.T) {
 		t.Fatal(err)
 	}
 	be.recordTasksSync(nil)
-	jobs, err := m.ListJobs(ctx, "")
+	jobs, err := m.ListFlowRuns(ctx, "")
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("best-effort multi list jobs = %+v, err %v", jobs, err)
 	}
@@ -242,13 +245,13 @@ func TestSyncInfoNudgesOnlyALaneThatHasNotTriedLately(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 	ctx := context.Background()
 	be := newFreshnessSSHBackend(t, st, "submit {{run_sh}}")
-	if _, err := st.DB().ExecContext(ctx, `INSERT INTO projects (name, config_json) VALUES ('p', '{}')`); err != nil {
+	if _, err := st.DB().ExecContext(ctx, `INSERT INTO projects (name, id, config_json) VALUES ('p', 'pj-p', '{}')`); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.InsertJob(ctx, &store.JobRow{ID: "jb1", ProjectName: "p", Status: "running", TotalTasks: 1, Target: "hpc", CreatedAt: time.Now()}); err != nil {
+	if err := st.ImportFlowRun(ctx, store.FlowRun{ID: "jb1", ProjectName: "p", Status: "running", TotalRuns: 1, Target: "hpc", CreatedAt: time.Now()}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.InsertTask(ctx, &store.TaskRow{ID: "tk1", JobID: "jb1", ProjectName: "p", Command: "true", ParamsJSON: "{}",
+	if err := st.InsertRun(ctx, &store.Run{ID: "tk1", FlowRunID: "jb1", ProjectName: "p", Command: "true", ParamsJSON: "{}",
 		Status: "running", ExternalID: "42", Target: "hpc", TargetGeneration: be.Generation(), TaskDir: t.TempDir(), EnqueuedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
@@ -280,5 +283,68 @@ func TestSyncInfoNudgesOnlyALaneThatHasNotTriedLately(t *testing.T) {
 	be.SyncInfo(ctx)
 	if !drained() {
 		t.Fatal("a stale lane that stopped trying was not nudged")
+	}
+}
+
+// Two signs that the store is behind ask for a pass at once: contact coming
+// back after failed passes, and output in the log of a run still queued.
+func TestSignsOfBeingBehindAskForAPass(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+	be := newFreshnessSSHBackend(t, st, "submit {{run_sh}}")
+	if _, err := st.DB().ExecContext(ctx, `INSERT INTO projects (name, id, config_json) VALUES ('p', 'pj-p', '{}')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ImportFlowRun(ctx, store.FlowRun{ID: "fr1", ProjectName: "p", Status: "pending", TotalRuns: 1, Target: "hpc", CreatedAt: time.Now()}, nil); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(t.TempDir(), "tk1.log")
+	if err := st.InsertRun(ctx, &store.Run{ID: "tk1", FlowRunID: "fr1", ProjectName: "p", Command: "true", ParamsJSON: "{}", LogPath: log,
+		Status: "pending", ExternalID: "42", Target: "hpc", TargetGeneration: be.Generation(), TaskDir: t.TempDir(), EnqueuedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	asked := func() bool {
+		select {
+		case <-be.nudgeCh:
+			return true
+		default:
+			return false
+		}
+	}
+
+	be.recordTasksSync(nil)
+	be.RecordContactOK()
+	if asked() {
+		t.Fatal("contact with a lane that is up to date asked for a pass")
+	}
+	be.recordTasksSync(errors.New("ssh: no route to host"))
+	be.RecordContactOK()
+	if !asked() {
+		t.Fatal("contact after a failed pass asked for nothing")
+	}
+	be.RecordContactOK()
+	if asked() {
+		t.Fatal("a flapping connection asked twice within the floor")
+	}
+
+	be.lastCatchUp = time.Time{}
+	if _, err := be.TaskLogPage(ctx, "tk1", logfile.PageRequest{Tail: true, MaxBytes: 1024}); err != nil {
+		t.Fatal(err)
+	}
+	if asked() {
+		t.Fatal("an empty log asked for a pass")
+	}
+	if err := os.WriteFile(log, []byte("started\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.TaskLogPage(ctx, "tk1", logfile.PageRequest{Tail: true, MaxBytes: 1024}); err != nil {
+		t.Fatal(err)
+	}
+	if !asked() {
+		t.Fatal("output of a queued run asked for nothing")
 	}
 }

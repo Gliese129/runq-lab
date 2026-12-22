@@ -1,33 +1,27 @@
 # examples/
 
-Copy-paste starting points for runq configs. Every file is fully annotated —
-reading them IS the schema reference (also see
-[docs/configuration.md](../docs/configuration.md)).
+Starting points to copy. The files are annotated; the full reference is
+[docs/configuration.md](../docs/configuration.md).
 
-| You want to... | Copy |
+| You want to… | Copy |
 |---|---|
-| Submit your first sweep with minimum ceremony | [`job_simple.yaml`](./job_simple.yaml) |
-| See every job.yaml feature: grid × zip blocks, name, overrides | [`job.yaml`](./job.yaml) |
-| See every project.yaml feature: constraints, mandatory choices, env | [`project.yaml`](./project.yaml) |
-| Run model × benchmark evals on an HPC cluster, each benchmark with its own walltime | [`hpc/`](./hpc/) |
-| A training script that reads params via the SDK and feeds the dashboard charts | [`test_train.py`](./test_train.py) |
-
-Quick start:
+| Submit a first sweep | [`flow_simple.yaml`](./flow_simple.yaml) |
+| See a whole study: prepare → train → eval → report, with every field | [`flow.yaml`](./flow.yaml) |
+| See every project.yaml field | [`project.yaml`](./project.yaml) |
+| Evaluate models × benchmarks on a cluster, each benchmark with its own walltime | [`hpc/`](./hpc/) |
+| Read params, log curves, record results in a script | [`test_train.py`](./test_train.py), [`evaluate.py`](./evaluate.py) |
+| Read the runs of an earlier step | [`report.py`](./report.py) |
 
 ```bash
-cp project.yaml job_simple.yaml ~/my-code/ && cd ~/my-code   # edit both
+cp *.yaml *.py ~/my-code/ && cd ~/my-code     # then edit project.yaml
 runq project project.yaml
-runq draft job_simple.yaml          # preview the exact expansion — free
-runq submit job_simple.yaml --json
+runq draft flow.yaml                # the plan, free → dr-…
+runq submit dr-… --note "first pass"
 ```
 
-Two rules that explain most of the schema:
-
-- **project.yaml is the code base** (where it lives, how it runs, its
-  environment); **job.yaml is one experiment** (command/target if different,
-  `fixed_params`, `sweep`). New experiment = new job file, not a new project.
-  Defaults for params live in the training code (`ctx.params.get(...)`).
-- **`grid` = cartesian product, `list` = zip 1-to-1.** Values that belong
-  together (benchmark + its walltime, model + its parser) go in one `list`
-  block; independent dimensions go in `grid`. Blocks combine by
-  cross-product.
+- **project.yaml is the code base**: where it lives, how it runs, its environment.
+  **A flow file is one study.** A new study is a new flow file; a new cell, another seed
+  or one more evaluation is the same file edited and drafted again.
+- **A mapping under `sweep:` is a grid, a list of mappings is several grids side by
+  side.** Values that belong together (a benchmark and its walltime) share a mapping.
+- **`{{@step}}` is that step's run directory**, and the dependency on it.

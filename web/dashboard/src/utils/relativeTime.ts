@@ -43,7 +43,23 @@ export function formatDuration(sec: number): string {
   return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`
 }
 
+/** The same at a glance: "45s", "12m", "4h 12m". */
+export function shortDuration(sec: number): string {
+  const s = Math.round(sec)
+  if (s < 60) return `${s}s`
+  if (s < 3600) return `${Math.floor(s / 60)}m`
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`
+}
+
 /** Unknown and valid zero remain distinct; estimates keep their provenance. */
 export function formatTaskDuration(sec?: number | null, estimated = false): string {
   return sec == null ? '—' : `${estimated ? '≈' : ''}${formatDuration(sec)}`
+}
+
+/** "12-14" this year, "2025-12-14" before: how a flow run is dated. */
+export function shortDate(ts: number, now: Date = new Date()): string {
+  const d = new Date(ts * 1000)
+  const two = (n: number) => String(n).padStart(2, '0')
+  const day = `${two(d.getMonth() + 1)}-${two(d.getDate())}`
+  return d.getFullYear() === now.getFullYear() ? day : `${d.getFullYear()}-${day}`
 }

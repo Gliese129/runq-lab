@@ -214,7 +214,7 @@ func (s *Store) ProjectTags(ctx context.Context, project string) ([]tags.Count, 
 		}
 		return c
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT tags FROM jobs WHERE project_name=? AND archived_at IS NULL AND tags IS NOT NULL`, project)
+	rows, err := s.db.QueryContext(ctx, `SELECT tags FROM experiments WHERE project_name=? AND archived_at IS NULL`, project)
 	if err != nil {
 		return nil, err
 	}
@@ -258,7 +258,7 @@ func (s *Store) DeleteView(ctx context.Context, project, name string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM views WHERE project_name=? AND name=?`, project, name)
 	return err
 }
-func (s *Store) ViewJobs(ctx context.Context, spec views.Spec, override []string) ([]JobRow, error) {
+func (s *Store) ViewJobs(ctx context.Context, spec views.Spec, override []string) ([]Experiment, error) {
 	ids := override
 	explicit := len(override) > 0
 	note := "*"
@@ -284,7 +284,7 @@ func (s *Store) ViewJobs(ctx context.Context, spec views.Spec, override []string
 			}
 		}
 	}
-	out := []JobRow{}
+	out := []Experiment{}
 	seen := map[string]bool{}
 	// A view filed under a section reads that section's experiments (all of
 	// them, so new ones join), plus any `jobs:` listed as extras — unless
@@ -293,7 +293,7 @@ func (s *Store) ViewJobs(ctx context.Context, spec views.Spec, override []string
 		var sid sql.NullString
 		_ = s.db.QueryRowContext(ctx, `SELECT section_id FROM views WHERE project_name=? AND name=?`, spec.Project, spec.Name).Scan(&sid)
 		if sid.Valid && sid.String != "" {
-			all, err := s.ListJobs(ctx, spec.Project, "")
+			all, err := s.ListExperiments(ctx, spec.Project, "", true)
 			if err != nil {
 				return nil, err
 			}
@@ -311,12 +311,12 @@ func (s *Store) ViewJobs(ctx context.Context, spec views.Spec, override []string
 	}
 	if explicit {
 		for _, id := range ids {
-			j, err := s.GetJob(ctx, id)
+			j, err := s.GetExperiment(ctx, id)
 			if err != nil {
 				return nil, err
 			}
 			if j == nil || j.ProjectName != spec.Project {
-				return nil, &views.Invalid{Errors: []string{fmt.Sprintf("job %q is absent or belongs to another project", id)}}
+				return nil, &views.Invalid{Errors: []string{fmt.Sprintf("table %q is absent or belongs to another project", id)}}
 			}
 			if !seen[j.ID] {
 				out = append(out, *j)
@@ -325,7 +325,7 @@ func (s *Store) ViewJobs(ctx context.Context, spec views.Spec, override []string
 		}
 		return out, nil
 	}
-	all, err := s.ListJobs(ctx, spec.Project, "")
+	all, err := s.ListExperiments(ctx, spec.Project, "", true)
 	if err != nil {
 		return nil, err
 	}
@@ -362,7 +362,7 @@ func (s *Store) ViewInput(ctx context.Context, spec views.Spec, override []strin
 func (s *Store) ScopeInput(ctx context.Context, sc *ViewScope) (views.Input, error) {
 	in := views.Input{Extras: map[string]map[string]any{}}
 	spec := sc.Spec
-	jobs := append([]JobRow{}, sc.Jobs...)
+	jobs := append([]Experiment{}, sc.Jobs...)
 	tableJobs := map[string]bool{}
 	for _, j := range jobs {
 		tableJobs[j.ID] = true
@@ -377,7 +377,7 @@ func (s *Store) ScopeInput(ctx context.Context, sc *ViewScope) (views.Input, err
 		if found {
 			continue
 		}
-		j, err := s.GetJob(ctx, e.Job)
+		j, err := s.GetExperiment(ctx, e.Job)
 		if err != nil {
 			return in, err
 		}
@@ -394,14 +394,17 @@ func (s *Store) ScopeInput(ctx context.Context, sc *ViewScope) (views.Input, err
 				return in, err
 			}
 		}
-		tasks := make([]TaskRow, len(versions))
+		tasks := make([]Run, len(versions))
 		byID := map[string]ViewVersion{}
 		for i, v := range versions {
-			tasks[i] = v.TaskRow
+			tasks[i] = v.Run
 			byID[v.ID] = v
 		}
-		source := views.Source{JobID: j.ID, Note: j.Name, Status: j.Status, Tasks: len(tasks), Attention: []map[string]any{}, ObservationState: "never"}
-		var err error
+		status, err := ProjectFlowRunStatus(tasks, false) // a table is not cancelled, its flow runs are
+		if err != nil {
+			return in, err
+		}
+		source := views.Source{JobID: j.ID, Note: j.Name, Status: status, Tasks: len(tasks), Attention: []map[string]any{}, ObservationState: "never"}
 		source.ObservedAt, source.ObservationState, err = s.JobObservation(ctx, tasks)
 		if err != nil {
 			return in, err
@@ -431,10 +434,10 @@ func (s *Store) ScopeInput(ctx context.Context, sc *ViewScope) (views.Input, err
 				source.LastDataAt = &ts
 			}
 			if tableJobs[j.ID] {
-				taskID, producer := SplitSourceID(r.TaskID)
+				taskID, producer := SplitSourceID(r.RunID)
 				version := byID[taskID]
-				version.JobID = r.JobID
-				v := version.record(r.TaskID, producer, r.Section, r.TS, nil, nil)
+				version.ExperimentID = r.ExperimentID
+				v := version.record(r.RunID, producer, r.Section, r.TS, nil, nil)
 				if err := json.Unmarshal([]byte(r.AxesJSON), &v.Axes); err != nil {
 					return in, err
 				}
@@ -460,8 +463,8 @@ func (s *Store) ScopeInput(ctx context.Context, sc *ViewScope) (views.Input, err
 			source.Attention = append(source.Attention, map[string]any{"job_id": j.ID, "reason": "observation " + source.ObservationState})
 		}
 		in.Sources = append(in.Sources, source)
-		vals := map[string]any{"status": j.Status}
-		rows, err := s.db.QueryContext(ctx, `SELECT m.key,m.last,m.last_ts,m.task_id FROM metric_summary m JOIN tasks t ON t.id=m.task_id WHERE m.job_id=? AND t.superseded_by IS NULL UNION ALL SELECT key,last,last_ts,source_id FROM consumer_metrics WHERE job_id=? ORDER BY 3,4`, j.ID, j.ID) // selected versions only; consumer_metrics: removed consumers, read-only
+		vals := map[string]any{"status": status}
+		rows, err := s.db.QueryContext(ctx, `SELECT m.key,m.last,m.last_ts,m.run_id FROM metric_summary m WHERE m.experiment_id=? AND m.run_id IN (SELECT run_id FROM shown_runs) ORDER BY 3,4`, j.ID) // shown versions only
 		if err != nil {
 			return in, err
 		}

@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/gliese129/runq-lab/internal/config"
-	"github.com/gliese129/runq-lab/internal/job"
 	"github.com/gliese129/runq-lab/internal/project"
 	"github.com/gliese129/runq-lab/internal/rfs"
 	"github.com/gliese129/runq-lab/internal/store"
@@ -32,7 +31,7 @@ func TestStorageContractLayout(t *testing.T) {
 	b := &Backend{Cfg: cfg, Store: st, FS: rfs.NewLocalFS()}
 	proj := &project.Config{ProjectName: "kl", WorkingDir: working, CmdTemplate: "true"}
 
-	jobID, rows, err := b.Prepare(ctx, job.JobConfig{Project: "kl", Name: "A1 原始基线"}, proj, SubmitOpts{})
+	jobID, rows, err := prepareJob(b, ctx, testJob{Project: "kl", Name: "A1 原始基线"}, proj, SubmitOpts{})
 	if err != nil {
 		t.Fatal(err)
 	}

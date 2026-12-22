@@ -72,10 +72,7 @@ func (s *Server) viewSeries(ctx context.Context, scope *store.ViewScope, metrics
 		if err != nil {
 			return nil, err
 		}
-		cell := t.RunName
-		if cell == "" {
-			cell = t.ID
-		}
+		cell := t.CellName()
 		for _, raw := range history.Series {
 			if !slices.Contains(metrics, raw.Key) {
 				continue

@@ -35,32 +35,30 @@ var helpFuncs = template.FuncMap{
 	},
 }
 
-// Command group IDs.
+// Command group IDs: what a person uses every day; planning and reading
+// results, mostly an agent's work; setting runq up and looking after it.
 const (
-	groupCore       = "core"
-	groupManagement = "mgmt"
-	groupDiag       = "diag"
+	groupDaily    = "daily"
+	groupAdvanced = "advanced"
+	groupSetup    = "setup"
 )
 
 var rootCmd = &cobra.Command{
 	Use:   "runq",
 	Short: "Run ablation sweeps on HPC clusters — built to be driven by AI agents",
-	Long: `runq — run ablation sweeps on HPC clusters, built to be driven by AI agents.
+	Long: `runq — run ablation studies on HPC clusters.
 
-  A project is a code base; a job.yaml is one experiment (command, target,
-  fixed_params, sweep). Every task gets its own workspace, log and params.json;
-  the training code reads swept values with the Python SDK (ctx.params), so
-  ablation axes need no command-line plumbing and no wrapper scripts.
+  runq ps                  what is running, what ended
+  runq show fr-…           a flow run: its graph, what failed
+  runq logs fr-…           the output of its running or failed run
+  runq submit flow.yaml    look at the plan, then submit it
+  runq kill fr-…           stop a flow run
 
-  Typical loop:
-    runq project project.yaml               register / update the code base
-    runq draft job.yaml                     plan: tasks, target, rendered command -> dr…
-    runq submit dr… --json                  submit -> {job_id, total_tasks}
-    runq ps <job_id> --json --fresh         task states
-    runq logs <task_id> --grep 'loss' -n 20 last matching log lines
-    runq kill <job_id|task_id>
+  fr- flow run (one submit) · tk- run · ex- table · pj- project. Any unique
+  prefix of an id works; ps, show and logs take the name of a flow or project
+  too. The dashboard shows the same: runq dashboard.
 
-  Agents: run "runq skill install" once — the skill has the rules and recipes.`,
+  Planning is usually an agent's work: "runq skill install" teaches it.`,
 	// main() prints the returned error; without this cobra prints it too
 	// and every failure shows up twice.
 	SilenceErrors: true,
@@ -77,18 +75,12 @@ func init() {
 	// --fresh（spec §7 全局 flag）：绕过 daemon 缓存 TTL 强制刷新（受服务端
 	// 5min 下限保护）；未真刷时提示「x 秒前已刷新」而非静默 no-op（D22）。
 	rootCmd.PersistentFlags().Bool("fresh", false, "force-refresh cached target data before the command (rate-limited server-side)")
-	// 旧的全局 --wait 已退役（approach/wait-global-flag v2 → runq wait）：
-	// 仍可解析但隐藏，带了就提示改用 runq wait。
-	rootCmd.PersistentFlags().String("wait", "", "removed: use runq wait")
-	rootCmd.PersistentFlags().Lookup("wait").NoOptDefVal = "30m"
-	rootCmd.PersistentFlags().Lookup("wait").Hidden = true
-	rootCmd.PersistentPreRunE = checkWaitRetired
 
 	// Register command groups.
 	rootCmd.AddGroup(
-		&cobra.Group{ID: groupCore, Title: "Core Commands:"},
-		&cobra.Group{ID: groupManagement, Title: "Management:"},
-		&cobra.Group{ID: groupDiag, Title: "Setup & Diagnostics:"},
+		&cobra.Group{ID: groupDaily, Title: "Every day:"},
+		&cobra.Group{ID: groupAdvanced, Title: "Advanced (agents use these most):"},
+		&cobra.Group{ID: groupSetup, Title: "Setup and upkeep:"},
 	)
 
 	// Flag errors ARE usage errors — point at --help without the dump.
@@ -113,7 +105,7 @@ func init() {
 // Execute is the entry point called from main.
 func Execute() error {
 	rootCmd.SetOut(os.Stdout)
-	rootCmd.SetArgs(joinWaitValue(os.Args[1:]))
+	rootCmd.SetArgs(os.Args[1:])
 	printRemoteContextBanner()
 	err := rootCmd.Execute()
 	if err != nil && os.Getenv("RUNQ_SOCKET") != "" && isSocketDialError(err) {

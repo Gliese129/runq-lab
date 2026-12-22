@@ -13,7 +13,7 @@ func TestMarkUnknownPersistenceFailureLeavesQueueRunning(t *testing.T) {
 	s, q, _ := newKillRaceHarness(t, &fakeRemoteLauncher{})
 	task := seedRunningTask(t, s, q, "t-unknown-persist-fail")
 	if _, err := s.store.DB().Exec(`
-		CREATE TRIGGER fail_unknown BEFORE UPDATE OF status ON tasks
+		CREATE TRIGGER fail_unknown BEFORE UPDATE OF status ON runs
 		WHEN NEW.status = 'unknown'
 		BEGIN SELECT RAISE(ABORT, 'injected unknown write failure'); END;
 	`); err != nil {
@@ -35,7 +35,7 @@ func TestFailurePersistenceErrorLeavesQueueRunning(t *testing.T) {
 	task := seedRunningTask(t, s, q, "t-failure-persist-fail")
 	s.slots.Reserve(task.ID)
 	if _, err := s.store.DB().Exec(`
-		CREATE TRIGGER fail_terminal BEFORE UPDATE OF status ON tasks
+		CREATE TRIGGER fail_terminal BEFORE UPDATE OF status ON runs
 		WHEN NEW.status = 'failed'
 		BEGIN SELECT RAISE(ABORT, 'injected terminal write failure'); END;
 	`); err != nil {
@@ -47,7 +47,7 @@ func TestFailurePersistenceErrorLeavesQueueRunning(t *testing.T) {
 	if got := q.Get(task.ID); got == nil || got.Status != StatusRunning {
 		t.Fatalf("queue advanced despite failed persistence: %+v", got)
 	}
-	row, err := s.store.GetTask(context.Background(), task.ID)
+	row, err := s.store.GetRun(context.Background(), task.ID)
 	if err != nil {
 		t.Fatalf("get task: %v", err)
 	}
@@ -62,7 +62,7 @@ func TestFailurePersistenceErrorLeavesQueueRunning(t *testing.T) {
 func TestFailureCarriesCompleteExecutionFence(t *testing.T) {
 	s, q, _ := newKillRaceHarness(t, &fakeRemoteLauncher{})
 	task := seedRunningTask(t, s, q, "t-failure-fence")
-	if err := s.store.UpdateTaskStatus(context.Background(), task.ID, "running", map[string]any{
+	if err := s.store.UpdateRunStatus(context.Background(), task.ID, "running", map[string]any{
 		"status_source":     "scheduler",
 		"external_id":       "attempt-0",
 		"target_generation": "generation-a",
@@ -71,24 +71,24 @@ func TestFailureCarriesCompleteExecutionFence(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	loaded, err := s.store.GetTask(context.Background(), task.ID)
+	loaded, err := s.store.GetRun(context.Background(), task.ID)
 	if err != nil || loaded == nil {
 		t.Fatalf("load attempt: %v", err)
 	}
 	extra := map[string]any{"status_source": "wrapper"}
-	store.FenceTaskStatusUpdate(extra, *loaded)
+	store.FenceRunStatusUpdate(extra, *loaded)
 
 	// A stronger concurrent verdict wins durably while this failure remains
 	// queued in the stale scheduler view. The fence must prevent the stale
 	// failure from overwriting the terminal row.
-	if err := s.store.UpdateTaskStatus(context.Background(), task.ID, "success", map[string]any{
+	if err := s.store.UpdateRunStatus(context.Background(), task.ID, "success", map[string]any{
 		"status_source": "wrapper",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	s.FinishTask(task, StatusFailed, extra)
 
-	row, err := s.store.GetTask(context.Background(), task.ID)
+	row, err := s.store.GetRun(context.Background(), task.ID)
 	if err != nil || row == nil {
 		t.Fatalf("read winner: %v", err)
 	}
@@ -103,7 +103,7 @@ func TestFailureCarriesCompleteExecutionFence(t *testing.T) {
 func TestFailurePreservesExecutionIdentity(t *testing.T) {
 	s, q, _ := newKillRaceHarness(t, &fakeRemoteLauncher{})
 	task := seedRunningTask(t, s, q, "t-failure-identity")
-	if err := s.store.UpdateTaskStatus(context.Background(), task.ID, "running", map[string]any{
+	if err := s.store.UpdateRunStatus(context.Background(), task.ID, "running", map[string]any{
 		"status_source":     "scheduler",
 		"external_id":       "attempt-0",
 		"target_generation": "generation-a",
@@ -112,15 +112,15 @@ func TestFailurePreservesExecutionIdentity(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	loaded, err := s.store.GetTask(context.Background(), task.ID)
+	loaded, err := s.store.GetRun(context.Background(), task.ID)
 	if err != nil || loaded == nil {
 		t.Fatalf("load attempt: %v", err)
 	}
 	extra := map[string]any{"status_source": "wrapper"}
-	store.FenceTaskStatusUpdate(extra, *loaded)
+	store.FenceRunStatusUpdate(extra, *loaded)
 	s.FinishTask(task, StatusFailed, extra)
 
-	row, err := s.store.GetTask(context.Background(), task.ID)
+	row, err := s.store.GetRun(context.Background(), task.ID)
 	if err != nil || row == nil {
 		t.Fatalf("read failure: %v", err)
 	}
@@ -166,7 +166,7 @@ func TestRemoteDispatchPersistsSubmittingBeforeExternalEffect(t *testing.T) {
 	launcher := &observingRemoteLauncher{
 		release: release,
 		onLaunch: func() {
-			row, err := st.GetTask(context.Background(), task.ID)
+			row, err := st.GetRun(context.Background(), task.ID)
 			if err != nil {
 				observed <- "error: " + err.Error()
 				return
@@ -275,7 +275,7 @@ func TestSubmittingPersistenceFailurePreventsExternalLaunch(t *testing.T) {
 	seedTask(t, st, task)
 	q.Push(task)
 	if _, err := st.DB().Exec(`
-		CREATE TRIGGER fail_submitting BEFORE UPDATE OF status ON tasks
+		CREATE TRIGGER fail_submitting BEFORE UPDATE OF status ON runs
 		WHEN NEW.status = 'submitting'
 		BEGIN SELECT RAISE(ABORT, 'injected submitting write failure'); END;
 	`); err != nil {
@@ -311,7 +311,7 @@ func TestTransientRequeuePersistenceFailureRetainsSubmittingOwnership(t *testing
 	seedJob(t, st, task.JobID, task.ProjectName, 1)
 	seedTask(t, st, task)
 	q.Push(task)
-	if err := st.UpdateTaskStatus(context.Background(), task.ID, "submitting", nil); err != nil {
+	if err := st.UpdateRunStatus(context.Background(), task.ID, "submitting", nil); err != nil {
 		t.Fatalf("mark submitting: %v", err)
 	}
 	if err := q.MarkRunning(task.ID); err != nil {
@@ -319,7 +319,7 @@ func TestTransientRequeuePersistenceFailureRetainsSubmittingOwnership(t *testing
 	}
 	pool.Reserve(task.ID)
 	if _, err := st.DB().Exec(`
-		CREATE TRIGGER fail_transient_pending BEFORE UPDATE OF status ON tasks
+		CREATE TRIGGER fail_transient_pending BEFORE UPDATE OF status ON runs
 		WHEN OLD.status = 'submitting' AND NEW.status = 'pending'
 		BEGIN SELECT RAISE(ABORT, 'injected transient requeue failure'); END;
 	`); err != nil {
@@ -355,7 +355,7 @@ func TestTerminalPersistenceFailureRetainsSubmissionSlot(t *testing.T) {
 	task.Status = StatusRunning
 	pool.Reserve(task.ID)
 	if _, err := st.DB().Exec(`
-		CREATE TRIGGER fail_terminal BEFORE UPDATE OF status ON tasks
+		CREATE TRIGGER fail_terminal BEFORE UPDATE OF status ON runs
 		WHEN NEW.status IN ('failed', 'killed', 'success')
 		BEGIN SELECT RAISE(ABORT, 'injected terminal write failure'); END;
 	`); err != nil {
@@ -379,13 +379,13 @@ func TestTerminalPersistenceFailureRetainsSubmissionSlot(t *testing.T) {
 func TestFailureRetainsExecutionTimes(t *testing.T) {
 	s, q, _ := newKillRaceHarness(t, &fakeRemoteLauncher{})
 	task := seedRunningTask(t, s, q, "t-failure-times")
-	row, err := s.store.GetTask(context.Background(), task.ID)
+	row, err := s.store.GetRun(context.Background(), task.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	fields := store.TimingFields(*row, map[string]store.TimeEvidence{"execution_started_at": {At: 100, Source: "wrapper"}, "execution_finished_at": {At: 101, Source: "wrapper"}})
 	s.FinishTask(task, StatusFailed, fields)
-	row, err = s.store.GetTask(context.Background(), task.ID)
+	row, err = s.store.GetRun(context.Background(), task.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +423,7 @@ func TestRequeueUnknownOnlyMovesUnknownTasks(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := st.UpdateTaskStatus(context.Background(), task.ID, "unknown", nil); err != nil {
+			if err := st.UpdateRunStatus(context.Background(), task.ID, "unknown", nil); err != nil {
 				t.Fatal(err)
 			}
 			pool.Reserve(task.ID)

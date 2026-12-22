@@ -75,7 +75,7 @@ func TestUnconfiguredBootstrapAndHealth(t *testing.T) {
 
 func TestUnconfiguredDraftIsActionableConflict(t *testing.T) {
 	server := newUnconfiguredServer(t)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/drafts", strings.NewReader(`{"job_yaml":"project: demo\ntasks: [{run: a}]\n"}`))
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/drafts", strings.NewReader(`{"source":"project: demo\nname: f\nsteps:\n  s: {command: x}\n"}`))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	server.Handler().ServeHTTP(rec, req)

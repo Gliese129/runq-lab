@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { targetRows } from './targetsView'
-import type { HealthResponse, JobSummary, TargetConfig } from '@/types/api'
+import type { HealthResponse, FlowRunSummary, TargetConfig } from '@/types/api'
 
 const targets: TargetConfig[] = [
   { name: 'tsubame', scheduler: 'tsubame', ssh: { host: 'tsubame1', user: 'me' }, max_inflight: 4, remote_cli: true, submit_template: 'qsub {{run_sh}}', kill_template: 'qdel {{ext_id}}' },
@@ -16,7 +16,7 @@ const jobs = [
   { id: 'jb1', target: 'tsubame', status: 'running' },
   { id: 'jb2', target: 'tsubame', status: 'done' },
   { id: 'jb3', target: 'ar9094', status: 'pending' },
-] as JobSummary[]
+] as FlowRunSummary[]
 
 describe('targetRows', () => {
   const rows = targetRows(targets, health, jobs, 'tsubame')

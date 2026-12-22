@@ -5,8 +5,8 @@ import (
 	"io"
 
 	"github.com/gliese129/runq-lab/internal/backend"
-	"github.com/gliese129/runq-lab/internal/job"
 	"github.com/gliese129/runq-lab/internal/preflight"
+	"github.com/gliese129/runq-lab/internal/project"
 	"github.com/gliese129/runq-lab/internal/store"
 	"github.com/gliese129/runq-lab/internal/views"
 	"github.com/spf13/cobra"
@@ -15,9 +15,9 @@ import (
 // ── --json is compact; --detail is the full payload ──
 //
 // Agents read --json, and most of what the HTTP API returns is for the
-// dashboard: every version's params, rendered commands, the job config,
-// scheduler fields, chart specs. The CLI keeps what an agent acts on —
-// ids, names, statuses, counts, times, cell/version refs, metrics, links —
+// dashboard: every run's params, rendered commands, the flow file, scheduler
+// fields, chart specs. The CLI keeps what an agent acts on — ids, names,
+// statuses, counts, times, cell numbers, metrics, links —
 // with the API's field names, so the compact form is a subset of the full
 // one. --detail prints the API response as it is. The API stays whole.
 
@@ -40,16 +40,20 @@ func writeJSON(w io.Writer, v any) {
 	enc.Encode(v)
 }
 
-// jobJSON is one experiment.
-type jobJSON struct {
+// flowRunJSON is one flow run.
+type flowRunJSON struct {
 	ID          string                 `json:"id"`
-	Name        string                 `json:"name"`
+	Flow        string                 `json:"flow"`
+	Seq         int                    `json:"seq"`
 	Project     string                 `json:"project"`
 	Section     string                 `json:"section"`
-	Tags        []string               `json:"tags,omitempty"`
 	Status      string                 `json:"status"`
 	Target      string                 `json:"target"`
-	Tasks       backend.TaskCountGroup `json:"tasks"`
+	Note        string                 `json:"note,omitempty"`
+	ParentFR    string                 `json:"parent_flow_run,omitempty"`
+	Runs        backend.TaskCountGroup `json:"runs"`
+	New         int                    `json:"new"`
+	Reused      int                    `json:"reused"`
 	CreatedAt   int64                  `json:"created_at"`
 	FinishedAt  *int64                 `json:"finished_at,omitempty"`
 	RefreshedAt *int64                 `json:"refreshed_at,omitempty"`
@@ -57,29 +61,34 @@ type jobJSON struct {
 	URL         string                 `json:"url,omitempty"`
 }
 
-func compactJob(j backend.JobSummary) jobJSON {
-	return jobJSON{ID: j.ID, Name: j.Name, Project: j.Project, Section: j.Section, Tags: j.Tags, Status: j.Status,
-		Target: j.Target, Tasks: j.Tasks, CreatedAt: j.CreatedAt, FinishedAt: j.FinishedAt,
-		RefreshedAt: j.RefreshedAt, Stale: j.Stale, URL: j.URL}
+func compactFlowRun(f backend.FlowRunSummary) flowRunJSON {
+	return flowRunJSON{ID: f.ID, Flow: f.Flow, Seq: f.Seq, Project: f.Project, Section: f.Section, Status: f.Status,
+		Target: f.Target, Note: f.Note, ParentFR: f.ParentFR, Runs: f.Tasks, New: f.New, Reused: f.Reused,
+		CreatedAt: f.CreatedAt, FinishedAt: f.FinishedAt, RefreshedAt: f.RefreshedAt, Stale: f.Stale, URL: f.URL}
 }
 
-func compactJobs(jobs []backend.JobSummary) []jobJSON {
-	out := make([]jobJSON, len(jobs))
-	for i, j := range jobs {
-		out[i] = compactJob(j)
+func compactFlowRuns(frs []backend.FlowRunSummary) []flowRunJSON {
+	out := make([]flowRunJSON, len(frs))
+	for i, f := range frs {
+		out[i] = compactFlowRun(f)
 	}
 	return out
 }
 
-// taskJSON is one version. In a list it carries the cell's selected
-// version only; `runq show tk…` adds job, project and failure evidence.
-type taskJSON struct {
+// runJSON is one run. `runq show tk-…` adds its flow run, project, failure
+// evidence and links.
+type runJSON struct {
 	ID            string             `json:"id"`
-	RunName       string             `json:"run_name,omitempty"`
-	Version       int                `json:"version,omitempty"`
-	JobID         string             `json:"job_id,omitempty"`
+	FlowRunID     string             `json:"flow_run_id,omitempty"`
 	Project       string             `json:"project,omitempty"`
-	SupersededBy  string             `json:"superseded_by,omitempty"`
+	Step          string             `json:"step,omitempty"`
+	ExperimentID  string             `json:"experiment_id,omitempty"`
+	Table         string             `json:"table,omitempty"`
+	Cell          int                `json:"cell,omitempty"`
+	Version       int                `json:"version,omitempty"`
+	ShardIndex    *int               `json:"shard_index,omitempty"` // only when sharded
+	ShardCount    int                `json:"shard_count,omitempty"`
+	Role          string             `json:"role,omitempty"`
 	Status        string             `json:"status"`
 	KillRequested bool               `json:"kill_requested,omitempty"`
 	CurrentStep   *int               `json:"current_step,omitempty"`
@@ -97,126 +106,170 @@ type taskJSON struct {
 	URL           string             `json:"url,omitempty"`
 }
 
-func compactTask(t backend.TaskView) taskJSON {
-	return taskJSON{ID: t.ID, RunName: t.RunName, Version: t.Version, Status: t.Status,
-		KillRequested: t.KillRequested,
-		CurrentStep:   t.CurrentStep, Metrics: t.Metrics, StartedAt: t.StartedAt, FinishedAt: t.FinishedAt,
-		QueueSec: t.QueueSec, SchedulerSec: t.SchedulerSec, ElapsedSec: t.ElapsedSec, ExitCode: t.ExitCode, RefreshedAt: t.RefreshedAt, Stale: t.Stale, URL: t.URL}
+func compactRun(t backend.TaskView) runJSON {
+	r := runJSON{ID: t.ID, Step: t.Step, ExperimentID: t.ExperimentID, Table: t.Table, Cell: t.Cell, Version: t.Version,
+		Role: t.Role, Status: t.Status, KillRequested: t.KillRequested,
+		CurrentStep: t.CurrentStep, Metrics: t.Metrics, StartedAt: t.StartedAt, FinishedAt: t.FinishedAt,
+		QueueSec: t.QueueSec, SchedulerSec: t.SchedulerSec, ElapsedSec: t.ElapsedSec, ExitCode: t.ExitCode,
+		RefreshedAt: t.RefreshedAt, Stale: t.Stale, URL: t.URL}
+	if t.ShardCount > 1 {
+		r.ShardCount, r.ShardIndex = t.ShardCount, &t.ShardIndex
+	}
+	return r
 }
 
-// compactTasks keeps each cell's selected version: replaced ones are
-// history (--detail lists them).
-func compactTasks(tasks []backend.TaskView) []taskJSON {
-	out := []taskJSON{}
-	for _, t := range tasks {
-		if t.SupersededBy == "" {
-			out = append(out, compactTask(t))
+func compactRuns(runs []backend.TaskView) []runJSON {
+	out := make([]runJSON, 0, len(runs))
+	for _, t := range runs {
+		out = append(out, compactRun(t))
+	}
+	return out
+}
+
+// compactRunShow is `runq show tk-…`: one run, with what explains it.
+func compactRunShow(t backend.TaskView) runJSON {
+	r := compactRun(t)
+	r.FlowRunID, r.Project = t.FlowRunID, t.Project
+	r.FailureDetail, r.Links = t.FailureDetail, t.Links
+	return r
+}
+
+// flowRunDetailJSON is `runq show fr-… --json`: the graph, folded (steps)
+// and run by run (runs, edges).
+type flowRunDetailJSON struct {
+	FlowRun    flowRunJSON        `json:"flow_run"`
+	Steps      []stepJSON         `json:"steps"`
+	Runs       []runJSON          `json:"runs"`
+	Edges      []backend.EdgeView `json:"edges,omitempty"`
+	MetricKeys []string           `json:"metric_keys,omitempty"`
+}
+
+type stepJSON struct {
+	Name         string                 `json:"name"`
+	Kind         string                 `json:"kind"`
+	ExperimentID string                 `json:"experiment_id,omitempty"`
+	Table        string                 `json:"table,omitempty"`
+	Upstream     []string               `json:"upstream,omitempty"`
+	Counts       backend.TaskCountGroup `json:"counts"`
+}
+
+func compactFlowRunDetail(d *backend.FlowRunDetail) flowRunDetailJSON {
+	out := flowRunDetailJSON{FlowRun: compactFlowRun(d.FlowRun), Steps: []stepJSON{}, Runs: compactRuns(d.Tasks), Edges: d.Edges, MetricKeys: d.MetricKeys}
+	for _, st := range d.Steps {
+		out.Steps = append(out.Steps, stepJSON{Name: st.Name, Kind: st.Kind, ExperimentID: st.ExperimentID, Table: st.Table, Upstream: st.Upstream, Counts: st.Counts})
+	}
+	return out
+}
+
+// draftJSON is a draft: what each cell does and why, and the checks that
+// found something. A run's cell_params are the ones that tell the step's
+// cells apart; commands, every param, run.sh and passed checks are --detail.
+type draftJSON struct {
+	Draft     backend.DraftView       `json:"draft"`
+	Plan      planJSON                `json:"plan"`
+	Jobs      []string                `json:"jobs,omitempty"` // how the runs become scheduler jobs, and how to regroup them
+	Warnings  []string                `json:"warnings,omitempty"`
+	Preflight []preflight.CheckResult `json:"preflight,omitempty"`
+	URL       string                  `json:"url,omitempty"`
+}
+
+type planJSON struct {
+	Steps []planStepJSON `json:"steps"`
+	Runs  []planRunJSON  `json:"runs"`
+}
+
+type planStepJSON struct {
+	Name     string   `json:"name"`
+	Kind     string   `json:"kind"`
+	Into     string   `json:"into,omitempty"`
+	Upstream []string `json:"upstream,omitempty"`
+}
+
+type planRunJSON struct {
+	Key          string         `json:"key"`
+	Step         string         `json:"step"`
+	CellParams   map[string]any `json:"cell_params,omitempty"`
+	Decision     string         `json:"decision"`
+	Reused       []string       `json:"reused,omitempty"`
+	ReusedStatus string         `json:"reused_status,omitempty"`
+	Note         string         `json:"note,omitempty"`
+	Kept         []string       `json:"kept,omitempty"` // per shard: the run that stands, "" = runs again
+}
+
+func compactDraft(res *backend.DraftResult, url string) draftJSON {
+	out := draftJSON{Draft: res.Draft, Warnings: res.Warnings, URL: url, Plan: planJSON{Steps: []planStepJSON{}, Runs: []planRunJSON{}}}
+	for _, c := range res.Preflight {
+		if c.Status == "warning" {
+			out.Preflight = append(out.Preflight, c)
+		}
+	}
+	if res.Plan == nil {
+		return out
+	}
+	out.Jobs = groupingLines(res)
+	for _, st := range res.Plan.Steps {
+		out.Plan.Steps = append(out.Plan.Steps, planStepJSON{Name: st.Name, Kind: st.Kind, Into: st.Into, Upstream: st.Upstream})
+		var sets []map[string]any
+		for _, key := range st.Runs {
+			sets = append(sets, res.Plan.Run(key).CellParams)
+		}
+		names := varying(sets)
+		for _, key := range st.Runs {
+			r := res.Plan.Run(key)
+			j := planRunJSON{Key: r.Key, Step: r.Step, Decision: r.Decision, Reused: r.Reused, ReusedStatus: r.ReusedStatus, Note: r.Note, Kept: r.Kept}
+			for _, n := range names {
+				if v, ok := r.CellParams[n]; ok {
+					if j.CellParams == nil {
+						j.CellParams = map[string]any{}
+					}
+					j.CellParams[n] = v
+				}
+			}
+			out.Plan.Runs = append(out.Plan.Runs, j)
 		}
 	}
 	return out
 }
 
-// compactTaskShow is `runq show tk…`: one version, with what explains it.
-func compactTaskShow(t backend.TaskView) taskJSON {
-	c := compactTask(t)
-	c.JobID, c.Project, c.SupersededBy = t.JobID, t.Project, t.SupersededBy
-	c.FailureDetail, c.Links = t.FailureDetail, t.Links
-	return c
+// tableJSON is `runq show ex-… --json`: the cells with their params and the
+// runs the table shows; every version with its command is --detail.
+type tableJSON struct {
+	ID              string        `json:"id"`
+	Name            string        `json:"name"`
+	Project         string        `json:"project"`
+	Flow            string        `json:"flow"`
+	Section         string        `json:"section"`
+	Tags            []string      `json:"tags,omitempty"`
+	BaselineCell    string        `json:"baseline_cell,omitempty"`
+	SelectedFlowRun string        `json:"selected_flow_run,omitempty"`
+	Cells           []cellJSON    `json:"cells"`
+	FlowRuns        []flowRunJSON `json:"flow_runs"`
+	URL             string        `json:"url,omitempty"`
 }
 
-type batchJSON struct {
-	Seq         int    `json:"seq"`
-	SubmittedAt int64  `json:"submitted_at"`
-	TaskCount   int    `json:"task_count"`
-	DraftID     string `json:"draft_id,omitempty"`
-	Note        string `json:"note,omitempty"`
+type cellJSON struct {
+	Ordinal int            `json:"ordinal"`
+	Params  map[string]any `json:"params"`
+	Shown   []string       `json:"shown,omitempty"`
 }
 
-// jobDetailJSON is `runq show ex…`.
-type jobDetailJSON struct {
-	Job        jobJSON           `json:"job"`
-	Tasks      []taskJSON        `json:"tasks"`
-	MetricKeys []string          `json:"metric_keys,omitempty"`
-	Batches    []batchJSON       `json:"batches,omitempty"`
-	Pinned     map[string]string `json:"pinned,omitempty"`
-}
-
-func compactJobDetail(d *backend.JobDetail) jobDetailJSON {
-	out := jobDetailJSON{Job: compactJob(d.Job), Tasks: compactTasks(d.Tasks), MetricKeys: d.MetricKeys,
-		Pinned: d.Pinned}
-	for _, b := range d.Batches {
-		out.Batches = append(out.Batches, batchJSON{Seq: b.Seq, SubmittedAt: b.SubmittedAt,
-			TaskCount: b.TaskCount, DraftID: b.DraftID, Note: b.Note})
+func compactTable(v *backend.ExperimentView, url string) tableJSON {
+	out := tableJSON{ID: v.ID, Name: v.Name, Project: v.Project, Flow: v.Flow, Section: v.Section, Tags: v.Tags,
+		BaselineCell: v.BaselineCell, SelectedFlowRun: v.SelectedFlowRun, Cells: []cellJSON{}, FlowRuns: []flowRunJSON{}, URL: url}
+	for _, c := range v.Cells {
+		out.Cells = append(out.Cells, cellJSON{Ordinal: c.Ordinal, Params: c.Params, Shown: c.Shown})
 	}
+	out.FlowRuns = compactFlowRuns(v.FlowRuns)
 	return out
 }
 
-// draftJSON is one draft.
-type draftJSON struct {
-	ID        string   `json:"id"`
-	Project   string   `json:"project"`
-	Name      string   `json:"name"`
-	Note      string   `json:"note,omitempty"`
-	Section   string   `json:"section,omitempty"`
-	Target    string   `json:"target"`
-	Into      string   `json:"into,omitempty"`
-	Rerun     []string `json:"rerun,omitempty"`
-	Rows      int      `json:"rows"`
-	NeedsCode int      `json:"needs_code"`
-	Rev       int      `json:"rev"`
-	Edited    bool     `json:"edited,omitempty"`
-	Status    string   `json:"status"`
-	JobID     string   `json:"job_id,omitempty"`
-	UpdatedAt int64    `json:"updated_at"`
-	ExpiresAt int64    `json:"expires_at,omitempty"`
-}
-
-func compactDraft(v backend.DraftView) draftJSON {
-	return draftJSON{ID: v.ID, Project: v.Project, Name: v.Name, Note: v.Note, Section: v.Section,
-		Target: v.Target, Into: v.Into, Rerun: v.Rerun, Rows: v.Rows, NeedsCode: v.NeedsCode, Rev: v.Rev,
-		Edited: v.Edited, Status: v.Status, JobID: v.JobID, UpdatedAt: v.UpdatedAt, ExpiresAt: v.ExpiresAt}
-}
-
-func compactDrafts(list []backend.DraftView) []draftJSON {
-	out := make([]draftJSON, len(list))
-	for i, v := range list {
-		out[i] = compactDraft(v)
+func compactProject(cfg *project.Config, tables []backend.ExperimentView, url string) projectJSON {
+	out := projectJSON{ID: cfg.ID, ProjectName: cfg.ProjectName, WorkingDir: cfg.WorkingDir, Target: cfg.Target, Targets: cfg.Targets,
+		Command: cfg.CmdTemplate, SourcePath: cfg.SourcePath, Experiments: []projectTableJSON{}, URL: url}
+	for _, t := range tables {
+		out.Experiments = append(out.Experiments, projectTableJSON{ID: t.ID, Name: t.Name, Flow: t.Flow, Section: t.Section, Tags: t.Tags})
 	}
 	return out
-}
-
-// appendJSON is an append's counts; --detail lists each cell's class.
-type appendJSON struct {
-	Into       string `json:"into"`
-	Batch      int    `json:"batch"`
-	New        int    `json:"new"`
-	NewVersion int    `json:"new_version"`
-	Skipped    int    `json:"skipped"`
-	Rerun      int    `json:"rerun,omitempty"`
-}
-
-func compactAppend(a *job.AppendSummary) *appendJSON {
-	if a == nil {
-		return nil
-	}
-	return &appendJSON{Into: a.Into, Batch: a.Batch, New: a.New, NewVersion: a.NewVersion, Skipped: a.Skipped, Rerun: a.Rerun}
-}
-
-// draftResultJSON is `runq draft` and `runq show dr…`: the plan table and
-// what needs a look before submit; preview, YAML and the row model are
-// --detail.
-type draftResultJSON struct {
-	Draft     draftJSON               `json:"draft"`
-	Table     string                  `json:"table"`
-	Baseline  string                  `json:"baseline,omitempty"`
-	Warnings  []string                `json:"warnings,omitempty"`
-	Preflight []preflight.CheckResult `json:"preflight,omitempty"` // warnings only
-	Append    *appendJSON             `json:"append,omitempty"`
-}
-
-func compactDraftResult(r *backend.DraftResult) draftResultJSON {
-	return draftResultJSON{Draft: compactDraft(r.Draft), Table: r.Table, Baseline: r.Baseline, Warnings: r.Warnings,
-		Preflight: preflight.Report{Results: r.Preflight}.Warnings(), Append: compactAppend(r.Append)}
 }
 
 type viewSummaryJSON struct {
@@ -236,7 +289,7 @@ func compactViewList(list []store.ViewSummary) []viewSummaryJSON {
 }
 
 // viewJSON is a rendered view: its table (values and their text), the
-// jobs behind it and what needs attention; chart specs, formats and each
+// tables (ex-…, job_id in the view API) behind it and what needs attention; chart specs, formats and each
 // cell's statistics are --detail.
 type viewJSON struct {
 	Name        string                `json:"name"`

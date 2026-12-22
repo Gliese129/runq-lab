@@ -77,7 +77,7 @@ func newLogTestServer(t *testing.T) (*Server, *logCaptureBackend) {
 func TestTaskLogStream_LastEventIDBeatsOffsetParam(t *testing.T) {
 	server, be := newLogTestServer(t)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/tasks/t1/log/stream?offset=10&max_bytes=1024", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/runs/t1/log/stream?offset=10&max_bytes=1024", nil)
 	req.Header.Set("Last-Event-ID", "42")
 	rec := httptest.NewRecorder()
 	server.Handler().ServeHTTP(rec, req)
@@ -103,7 +103,7 @@ func TestTaskLogStream_LastEventIDBeatsOffsetParam(t *testing.T) {
 func TestTaskLogStream_OffsetParamWithoutHeader(t *testing.T) {
 	server, be := newLogTestServer(t)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/tasks/t1/log/stream?offset=10", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/runs/t1/log/stream?offset=10", nil)
 	rec := httptest.NewRecorder()
 	server.Handler().ServeHTTP(rec, req)
 
@@ -121,7 +121,7 @@ func TestTaskLog_MaxBytesBeatsLines(t *testing.T) {
 	server, be := newLogTestServer(t)
 
 	req := httptest.NewRequest(http.MethodGet,
-		"/api/v1/tasks/t1/log?max_bytes=1024&offset=99&count_lines=1&lines=50", nil)
+		"/api/v1/runs/t1/log?max_bytes=1024&offset=99&count_lines=1&lines=50", nil)
 	rec := httptest.NewRecorder()
 	server.Handler().ServeHTTP(rec, req)
 
@@ -141,7 +141,7 @@ func TestTaskLog_TailParamAndDefault(t *testing.T) {
 	server, be := newLogTestServer(t)
 
 	// Explicit tail=1.
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/tasks/t1/log?tail=1&max_bytes=512", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/runs/t1/log?tail=1&max_bytes=512", nil)
 	server.Handler().ServeHTTP(httptest.NewRecorder(), req)
 	if be.pageReq == nil || !be.pageReq.Tail || be.pageReq.MaxBytes != 512 {
 		t.Fatalf("tail=1 request = %+v", be.pageReq)
@@ -149,7 +149,7 @@ func TestTaskLog_TailParamAndDefault(t *testing.T) {
 
 	// v2 without offset defaults to tail (first paint has no coordinates).
 	be.pageReq = nil
-	req = httptest.NewRequest(http.MethodGet, "/api/v1/tasks/t1/log?max_bytes=512", nil)
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/runs/t1/log?max_bytes=512", nil)
 	server.Handler().ServeHTTP(httptest.NewRecorder(), req)
 	if be.pageReq == nil || !be.pageReq.Tail {
 		t.Fatalf("offset-less v2 request should default to tail: %+v", be.pageReq)
@@ -160,7 +160,7 @@ func TestTaskLog_LegacyLinesPathPreserved(t *testing.T) {
 	server, be := newLogTestServer(t)
 
 	// Old CLI tail: lines only → TaskLogTail.
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/tasks/t1/log?lines=100", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/runs/t1/log?lines=100", nil)
 	server.Handler().ServeHTTP(httptest.NewRecorder(), req)
 	if be.tailLines != 100 {
 		t.Fatalf("legacy tail lines = %d, want 100", be.tailLines)
@@ -170,7 +170,7 @@ func TestTaskLog_LegacyLinesPathPreserved(t *testing.T) {
 	}
 
 	// Old CLI positional read: offset+lines → TaskLogRead.
-	req = httptest.NewRequest(http.MethodGet, "/api/v1/tasks/t1/log?offset=5&lines=100", nil)
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/runs/t1/log?offset=5&lines=100", nil)
 	server.Handler().ServeHTTP(httptest.NewRecorder(), req)
 	if be.readOffset != 5 || be.readLines != 100 {
 		t.Fatalf("legacy read = (%d, %d), want (5, 100)", be.readOffset, be.readLines)

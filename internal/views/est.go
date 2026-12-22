@@ -349,7 +349,22 @@ func compareValues(a, b any) int {
 	case yn:
 		return 1
 	}
+	if x, ok := cellNumber(a); ok {
+		if y, ok := cellNumber(b); ok {
+			return x - y
+		}
+	}
 	return strings.Compare(canonical(a), canonical(b))
+}
+
+// cellNumber reads a cell's name, "#n": cells go by number (#2 before #10).
+func cellNumber(v any) (int, bool) {
+	s, ok := v.(string)
+	if !ok || !strings.HasPrefix(s, "#") {
+		return 0, false
+	}
+	n, err := strconv.Atoi(s[1:])
+	return n, err == nil
 }
 
 // slotNames reads a chart slot: one name or a list of names.

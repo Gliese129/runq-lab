@@ -48,6 +48,6 @@ func (p *Proxy) RenderView(ctx context.Context, project, name string, jobs []str
 // the service resolves a short id.
 func (p *Proxy) RenderJobView(ctx context.Context, job string) (*views.JobView, error) {
 	var out views.JobView
-	err := p.do(ctx, "GET", "/api/v1/jobs/"+url.PathEscape(job)+"/view", nil, &out)
+	err := p.do(ctx, "GET", "/api/v1/experiments/"+url.PathEscape(job)+"/view", nil, &out)
 	return &out, err
 }

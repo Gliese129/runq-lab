@@ -1,75 +1,98 @@
 package cli
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
+	"os/signal"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/gliese129/runq-lab/internal/backend"
+	"github.com/spf13/cobra"
 	"golang.org/x/term"
 	"gopkg.in/yaml.v3"
 )
 
-// submitTUI is the human entry point (`runq submit job.yaml` in a terminal):
-// the job file becomes a draft first, so the screen shows exactly what
-// `runq draft` would; then one key decides — submit, edit, switch project,
-// or quit keeping the draft. Everything it touches is injected for tests.
+// submitTUI is the person's way in (`runq submit flow.yaml` at a terminal):
+// the flow file becomes a draft, the screen shows exactly what `runq draft`
+// prints, and one key decides. Leaving without submitting throws the draft
+// away. Everything it touches is injected for tests.
 type submitTUI struct {
 	ctx         context.Context
 	d           backend.Drafter
 	out         io.Writer
-	key         func() (byte, error)     // one keypress
-	edit        func(path string) error  // $EDITOR on a file
-	projects    func() ([]string, error) // candidates, best first
-	req         backend.DraftRequest
-	fileWarning func(project string) string // project.yaml changed since registration
+	width       int
+	key         func() (byte, error)                // one keypress
+	ask         func(prompt string) (string, error) // one typed line
+	edit        func(path string) error             // $EDITOR on a file
+	projects    func() ([]string, error)            // candidates, best first
+	fileWarning func(project string) string         // project.yaml changed since registration
+	receipt     func(*backend.DraftSubmitResult) submitJSON
+	note        string
+	file        string // the flow file's path, for the closing hint
 
+	req     backend.DraftRequest // Project is set only by -p or [p]: else the file decides
+	project string               // the draft's project, or the file's while it does not plan
 	draft   *backend.DraftResult
 	planErr error
-	pending string // temp file holding edits that failed to save
+	edited  bool   // the draft's file differs from the one on disk
+	pending string // temp file holding edits that did not plan
 }
 
 func (t *submitTUI) run() error {
+	defer t.discard()
 	t.plan()
+	t.render()
 	for {
-		t.render()
 		k, err := t.key()
 		if err != nil {
 			return err
 		}
 		switch k {
 		case 's', 'S':
-			if t.draft == nil {
-				fmt.Fprintln(t.out, "nothing to submit yet — fix the plan with [e] or pick a project with [p]")
-				continue
-			}
-			res, err := t.d.SubmitDraft(t.ctx, t.draft.Draft.ID, backend.DraftSubmitOptions{Rev: t.draft.Draft.Rev})
-			if err != nil {
-				fmt.Fprintf(t.out, "submit failed: %v\nthe draft is kept: runq submit %s\n", err, t.draft.Draft.ID)
+			done, err := t.submit()
+			if done || err != nil {
 				return err
 			}
-			fmt.Fprintln(t.out, submittedLine(res))
-			printPreflightWarnings(t.out, res.PreflightWarnings)
-			return nil
 		case 'e', 'E':
-			t.editPlan()
+			t.editFile()
+		case 'g', 'G':
+			t.group()
 		case 'p', 'P':
 			t.pickProject()
 		case 'q', 'Q', 3, 4: // q, Ctrl-C, Ctrl-D
-			if t.draft != nil {
-				fmt.Fprintf(t.out, "draft %s kept — submit it later with: runq submit %s (list: runq draft ps)\n", t.draft.Draft.ID, t.draft.Draft.ID)
+			fmt.Fprintln(t.out, "nothing submitted; the draft is gone")
+			if t.edited {
+				fmt.Fprintln(t.out, "(your edits were in the draft only)")
 			}
 			return nil
+		default:
+			continue
 		}
+		t.render()
 	}
 }
 
-// plan (re)creates the draft from t.req; a planning error is shown, not fatal.
+// discard drops the draft on the way out, however the way out is taken. A
+// submitted draft is already gone.
+func (t *submitTUI) discard() {
+	if t.draft != nil {
+		ctx := context.WithoutCancel(t.ctx)
+		_ = t.d.DiscardDraft(ctx, t.draft.Draft.ID)
+		t.draft = nil
+	}
+	if t.pending != "" {
+		os.Remove(t.pending)
+	}
+}
+
+// plan makes the draft from t.req; a plan error is shown, not fatal.
 func (t *submitTUI) plan() {
 	t.draft, t.planErr = nil, nil
 	res, err := t.d.CreateDraft(t.ctx, t.req)
@@ -77,112 +100,173 @@ func (t *submitTUI) plan() {
 		t.planErr = err
 		return
 	}
+	t.take(res)
+}
+
+func (t *submitTUI) take(res *backend.DraftResult) {
 	t.draft = res
-	t.req.Project = res.Draft.Project
+	t.project = res.Draft.Project
+	t.req.Shards, t.req.Pack = res.Draft.Shards, res.Draft.Pack
 	if t.fileWarning != nil {
 		if w := t.fileWarning(res.Draft.Project); w != "" {
-			res.Warnings = append(res.Warnings, strings.TrimPrefix(w, "warning: "))
+			res.Warnings = append(res.Warnings, w)
 		}
 	}
 }
 
 func (t *submitTUI) render() {
 	fmt.Fprintln(t.out)
-	if t.draft != nil {
-		for _, w := range t.draft.Warnings {
-			fmt.Fprintf(t.out, "warning: %s\n", w)
-		}
-		fmt.Fprint(t.out, t.draft.Preview)
-		fmt.Fprintln(t.out)
-		fmt.Fprint(t.out, t.draft.Table)
-		v := t.draft.Draft
-		fmt.Fprintln(t.out, draftLine(v))
-		fmt.Fprintf(t.out, "[s] submit  [e] edit  [p] project (%s)  [q] quit, keep the draft\n", v.Project)
-		return
-	}
-	project := t.req.Project
+	project := t.project
 	if project == "" {
 		project = "none"
 	}
-	fmt.Fprintf(t.out, "the plan does not validate:\n  %v\n", t.planErr)
-	fmt.Fprintf(t.out, "[e] edit  [p] project (%s)  [q] quit\n", project)
+	if t.draft != nil {
+		printDraft(t.out, t.draft, t.width)
+		fmt.Fprintf(t.out, "\n[s] submit  [e] edit  [g] shards and jobs  [p] project (%s)  [q] quit\n", project)
+		return
+	}
+	fmt.Fprintf(t.out, "the flow file does not plan:\n  %v\n\n[e] edit  [p] project (%s)  [q] quit\n", t.planErr, project)
 }
 
-// editPlan opens the draft (or, with no draft yet, the job file's text) in
-// the editor and re-plans. Edits that fail to save stay in a temp file and
-// reopen on the next [e].
-func (t *submitTUI) editPlan() {
-	var current []byte
-	if t.draft != nil {
-		y, err := t.d.DraftYAML(t.ctx, t.draft.Draft.ID)
-		if err != nil {
-			fmt.Fprintf(t.out, "read draft: %v\n", err)
-			return
-		}
-		current = y
-	} else {
-		current = []byte(t.req.JobYAML)
+// submit reports done once the flow run exists. A draft that went idle past
+// its hour is planned again and shown again: what was read may have changed.
+func (t *submitTUI) submit() (bool, error) {
+	if t.draft == nil {
+		fmt.Fprintln(t.out, "nothing to submit yet")
+		return false, nil
 	}
+	res, err := t.d.SubmitDraft(t.ctx, t.draft.Draft.ID, backend.DraftSubmitOptions{Rev: t.draft.Draft.Rev, Note: t.note})
+	switch {
+	case errors.Is(err, backend.ErrDraftGone):
+		fmt.Fprintln(t.out, "the draft sat idle too long and was planned again; look once more")
+		t.plan()
+		return false, nil
+	case err != nil:
+		fmt.Fprintf(t.out, "not submitted: %v\n", err)
+		return false, nil
+	}
+	t.draft = nil
+	printReceipt(t.out, t.receipt(res))
+	if t.edited {
+		fmt.Fprintf(t.out, "%s you edited the file here; write it back with: runq export %s -o %s\n", padRight("edits", 9), res.FlowRunID, t.file)
+	}
+	return true, nil
+}
+
+// editFile opens the draft's flow file in the editor and plans the result.
+// Edits that do not plan stay in their temp file and reopen on the next [e].
+func (t *submitTUI) editFile() {
 	path := t.pending
 	if path == "" {
-		f, err := os.CreateTemp("", "runq-plan-*.yaml")
+		f, err := os.CreateTemp("", "runq-flow-*.yaml")
 		if err != nil {
 			fmt.Fprintf(t.out, "temp file: %v\n", err)
 			return
 		}
-		_, _ = f.Write(current)
+		_, _ = f.WriteString(t.req.Source)
 		f.Close()
 		path = f.Name()
 	}
+	t.pending = path
 	if err := t.edit(path); err != nil {
-		fmt.Fprintf(t.out, "editor: %v (edits in %s)\n", err, path)
-		t.pending = path
+		fmt.Fprintf(t.out, "editor: %v\n", err)
 		return
 	}
-	edited, err := os.ReadFile(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		fmt.Fprintf(t.out, "read %s: %v\n", path, err)
 		return
 	}
-	if string(edited) == string(current) {
+	text := string(data)
+	if text == t.req.Source {
 		os.Remove(path)
 		t.pending = ""
 		return
 	}
-	if t.draft == nil {
-		os.Remove(path)
-		t.pending = ""
-		t.req.JobYAML = string(edited)
-		t.plan()
-		return
-	}
-	res, err := t.d.EditDraft(t.ctx, t.draft.Draft.ID, string(edited))
-	if err != nil {
-		fmt.Fprintf(t.out, "not saved: %v\nyour edits are kept; [e] reopens them\n", err)
-		t.pending = path
-		return
+	if t.draft != nil {
+		res, err := t.d.EditDraft(t.ctx, t.draft.Draft.ID, backend.DraftEdit{Rev: t.draft.Draft.Rev, Source: &text})
+		if errors.Is(err, backend.ErrDraftGone) {
+			t.draft = nil // plan the edits as a new draft below
+		} else if err != nil {
+			fmt.Fprintf(t.out, "the edited file does not plan, so the draft is as before:\n  %v\n[e] reopens your edits\n", err)
+			return
+		} else {
+			t.take(res)
+		}
 	}
 	os.Remove(path)
 	t.pending = ""
-	t.draft = res
+	t.req.Source, t.edited = text, true
+	if t.draft == nil {
+		t.plan()
+	}
 }
 
-// pickProject lists up to 9 projects (this directory's first, most
-// recently used first) and re-plans with the chosen one. A draft keeps its
-// project, so the old draft is discarded and a new one made.
+// group changes how many runs a step splits into and shares jobs by.
+func (t *submitTUI) group() {
+	if t.draft == nil {
+		return
+	}
+	line, err := t.ask("shard or pack a step, e.g. 'shard votes=3' or 'pack eval=9' (1 = undo): ")
+	if err != nil || strings.TrimSpace(line) == "" {
+		return
+	}
+	edit := backend.DraftEdit{Rev: t.draft.Draft.Rev}
+	change := map[string][]string{}
+	kind := ""
+	for _, w := range strings.Fields(line) {
+		if w == "shard" || w == "pack" {
+			kind = w
+			continue
+		}
+		if kind == "" {
+			fmt.Fprintf(t.out, "start with shard or pack: %q\n", line)
+			return
+		}
+		change[kind] = append(change[kind], w)
+	}
+	for kind, terms := range change {
+		g, err := parseGrouping(kind, terms)
+		if err != nil {
+			fmt.Fprintln(t.out, strings.ReplaceAll(err.Error(), "--", ""))
+			return
+		}
+		if kind == "shard" {
+			edit.Shards = mergeGrouping(t.draft.Draft.Shards, g)
+		} else {
+			edit.Pack = mergeGrouping(t.draft.Draft.Pack, g)
+		}
+	}
+	if edit.Shards == nil && edit.Pack == nil {
+		return
+	}
+	res, err := t.d.EditDraft(t.ctx, t.draft.Draft.ID, edit)
+	if errors.Is(err, backend.ErrDraftGone) {
+		t.req.Shards, t.req.Pack = edit.Shards, edit.Pack
+		t.plan()
+		return
+	}
+	if err != nil {
+		fmt.Fprintf(t.out, "not changed: %v\n", err)
+		return
+	}
+	t.take(res)
+}
+
+// pickProject lists up to 9 projects (this directory's first, then the most
+// recently used) and plans with the chosen one. A draft keeps its project,
+// so the old draft goes and a new one is made.
 func (t *submitTUI) pickProject() {
 	names, err := t.projects()
 	if err != nil {
 		fmt.Fprintf(t.out, "list projects: %v\n", err)
 		return
 	}
-	if len(names) > 9 {
-		names = names[:9]
-	}
 	if len(names) == 0 {
 		fmt.Fprintln(t.out, "no projects registered (runq project project.yaml)")
 		return
 	}
+	names = names[:min(len(names), 9)]
 	for i, n := range names {
 		fmt.Fprintf(t.out, "  [%d] %s\n", i+1, n)
 	}
@@ -192,27 +276,22 @@ func (t *submitTUI) pickProject() {
 		return
 	}
 	chosen := names[k-'1']
-	if chosen == t.req.Project && t.draft != nil {
+	if chosen == t.project && t.draft != nil {
 		return
 	}
 	if t.draft != nil {
-		// Re-plan from the draft as saved, not the original file: edits
-		// made with [e] move to the new project with it.
-		if y, err := t.d.DraftYAML(t.ctx, t.draft.Draft.ID); err == nil {
-			t.req.JobYAML = string(y)
-		}
 		_ = t.d.DiscardDraft(t.ctx, t.draft.Draft.ID)
 	}
-	t.req.Project = chosen
+	t.req.Project, t.project = chosen, chosen
 	t.plan()
 }
 
 // ── wiring for the real terminal ──
 
-// interactive reports whether a human is at a terminal: stdout is one and
-// /dev/tty opens (stdin may be the job file, as in `runq submit -`).
+// interactive reports whether a person is at the terminal: stdin and stdout
+// both are one. Keys come from /dev/tty.
 func interactive() (*os.File, bool) {
-	if !term.IsTerminal(int(os.Stdout.Fd())) {
+	if !term.IsTerminal(int(os.Stdout.Fd())) || !term.IsTerminal(int(os.Stdin.Fd())) {
 		return nil, false
 	}
 	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
@@ -231,11 +310,24 @@ func ttyKey(tty *os.File) func() (byte, error) {
 			return 0, err
 		}
 		defer term.Restore(fd, old)
-		var b [1]byte
-		if _, err := tty.Read(b[:]); err != nil {
+		var b [8]byte // an arrow key is several bytes: read them as one press
+		n, err := tty.Read(b[:])
+		if err != nil {
 			return 0, err
 		}
+		if n > 1 {
+			return 0, nil
+		}
 		return b[0], nil
+	}
+}
+
+// ttyLine reads one line the terminal's normal way (with its editing keys).
+func ttyLine(tty *os.File) func(string) (string, error) {
+	return func(prompt string) (string, error) {
+		fmt.Fprint(tty, prompt)
+		line, err := bufio.NewReader(tty).ReadString('\n')
+		return strings.TrimSpace(line), err
 	}
 }
 
@@ -256,7 +348,7 @@ func openEditor(tty *os.File) func(string) error {
 }
 
 // projectCandidates orders projects for the picker: those whose working_dir
-// holds the current directory first, each group by most recent job.
+// holds the current directory first, each group by most recent flow run.
 func projectCandidates(ctx context.Context, be backend.Backend) func() ([]string, error) {
 	return func() ([]string, error) {
 		all, err := be.ListProjects(ctx)
@@ -264,11 +356,9 @@ func projectCandidates(ctx context.Context, be backend.Backend) func() ([]string
 			return nil, err
 		}
 		recent := map[string]int64{}
-		if jobs, err := be.ListJobs(ctx, ""); err == nil {
-			for _, j := range jobs {
-				if j.CreatedAt > recent[j.Project] {
-					recent[j.Project] = j.CreatedAt
-				}
+		if frs, err := be.ListFlowRuns(ctx, ""); err == nil {
+			for _, fr := range frs {
+				recent[fr.Project] = max(recent[fr.Project], fr.CreatedAt)
 			}
 		}
 		here := map[string]bool{}
@@ -296,74 +386,51 @@ func projectCandidates(ctx context.Context, be backend.Backend) func() ([]string
 	}
 }
 
-// defaultProject is the job file's project, else this directory's most
-// recently used project ("" when none matches).
-func defaultProject(ctx context.Context, be backend.Backend, text string, candidates func() ([]string, error)) string {
-	var head struct {
-		Project string `yaml:"project"`
-	}
-	if yaml.Unmarshal([]byte(text), &head) == nil && head.Project != "" {
-		return head.Project
-	}
-	wd, err := os.Getwd()
+// runSubmitTUI is `runq submit flow.yaml` at a terminal.
+func runSubmitTUI(cmd *cobra.Command, tty *os.File, file, note string) error {
+	data, err := os.ReadFile(file)
 	if err != nil {
-		return ""
+		return err
 	}
-	m, err := be.MatchProjects(ctx, wd)
-	if err != nil || len(m) == 0 {
-		return ""
+	req := backend.DraftRequest{Source: string(data), SourcePath: sourcePath(file)}
+	req.Project, _ = cmd.Flags().GetString("project")
+	req.Section, _ = cmd.Flags().GetString("section")
+	req.Target, _ = cmd.Flags().GetString("target")
+	project := req.Project
+	if project == "" { // for the key line when the file does not plan
+		var head struct {
+			Project string `yaml:"project"`
+		}
+		_ = yaml.Unmarshal(data, &head)
+		project = head.Project
 	}
-	names, err := candidates()
-	if err != nil || len(names) == 0 {
-		return m[0].Name
-	}
-	return names[0] // here-first ordering puts a match first
-}
-
-const jobTemplate = `# New job for project %[1]s — save and quit to plan it; nothing runs until you press [s].
-project: %[1]s
-name: ""            # what this run set tests, in a few words
-description: ""
-# section: smoke    # an existing section (runq section ls %[1]s)
-fixed_params: {}
-tasks:
-  - { run: B0 }     # one row per run: {run: R1 lr, lr: 2e-6}
-`
-
-// templateYAML opens a fresh job file in the editor; "" when left empty
-// or unchanged.
-func templateYAML(project string, edit func(string) error) (string, error) {
-	if project == "" {
-		project = "REPLACE-ME"
-	}
-	f, err := os.CreateTemp("", "runq-job-*.yaml")
-	if err != nil {
-		return "", err
-	}
-	start := fmt.Sprintf(jobTemplate, project)
-	_, _ = f.WriteString(start)
-	f.Close()
-	defer os.Remove(f.Name())
-	if err := edit(f.Name()); err != nil {
-		return "", err
-	}
-	data, err := os.ReadFile(f.Name())
-	if err != nil {
-		return "", err
-	}
-	if s := string(data); strings.TrimSpace(s) != "" && s != start {
-		return s, nil
-	}
-	return "", nil
-}
-
-// sourcePathFor records a job file path as given (for path rules).
-func sourcePathFor(arg string) string {
-	switch arg {
-	case "", "-":
-		return ""
-	case ".":
-		return "job.yaml"
-	}
-	return filepath.ToSlash(arg)
+	return withBackend(cmd, func(be backend.Backend) error {
+		d, ok := be.(backend.Drafter)
+		if !ok {
+			return fmt.Errorf("this backend does not support drafts")
+		}
+		ui := &submitTUI{
+			ctx: cmd.Context(), d: d, out: os.Stdout, width: graphWidth(), key: ttyKey(tty), ask: ttyLine(tty), edit: openEditor(tty),
+			projects:    projectCandidates(cmd.Context(), be),
+			fileWarning: func(project string) string { return projectFileWarning(cmd, project) },
+			receipt: func(r *backend.DraftSubmitResult) submitJSON {
+				return receiptOf(cmd.Context(), be, r)
+			},
+			req: req, project: project, note: note, file: file,
+		}
+		// A closed terminal or a kill ends the wait for a key: throw the
+		// draft away then too (an hour idle would, anyway).
+		gone := make(chan os.Signal, 1)
+		signal.Notify(gone, syscall.SIGHUP, syscall.SIGTERM)
+		defer signal.Stop(gone)
+		done := make(chan error, 1)
+		go func() { done <- ui.run() }()
+		select {
+		case err := <-done:
+			return err
+		case <-gone:
+			ui.discard()
+			return fmt.Errorf("interrupted; nothing submitted")
+		}
+	})
 }

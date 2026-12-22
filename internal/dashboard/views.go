@@ -1,16 +1,16 @@
 package dashboard
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"time"
 
 	"github.com/gliese129/runq-lab/internal/backend"
-	"github.com/gliese129/runq-lab/internal/job"
+	"github.com/gliese129/runq-lab/internal/flow"
 	"github.com/gliese129/runq-lab/internal/store"
 	"github.com/gliese129/runq-lab/internal/views"
 )
@@ -40,7 +40,7 @@ func (s *Server) registerViews() {
 	s.mux.HandleFunc("PUT /api/v1/projects/{p}/views/{name}", s.handlePutView)
 	s.mux.HandleFunc("DELETE /api/v1/projects/{p}/views/{name}", s.handleDeleteView)
 	s.mux.HandleFunc("GET /api/v1/projects/{p}/views/{name}/render", s.handleRenderView)
-	s.mux.HandleFunc("GET /api/v1/jobs/{id}/view", s.handleJobView)
+	s.mux.HandleFunc("GET /api/v1/experiments/{id}/view", s.handleJobView)
 	s.mux.HandleFunc("POST /api/v1/views/{name}/section", s.handleMoveView)
 	s.registerTags()
 }
@@ -165,7 +165,7 @@ func (s *Server) handleJobView(w http.ResponseWriter, r *http.Request) {
 	if st == nil {
 		return
 	}
-	j, err := st.ResolveJobRef(r.Context(), r.PathValue("id"))
+	j, err := st.ResolveExperimentRef(r.Context(), r.PathValue("id"))
 	if err != nil {
 		var ambiguous *store.AmbiguousRefError
 		if !errors.As(err, &ambiguous) {
@@ -179,33 +179,14 @@ func (s *Server) handleJobView(w http.ResponseWriter, r *http.Request) {
 		viewError(w, err)
 		return
 	}
-	tasks, err := st.ListTasks(r.Context(), store.TaskFilter{JobID: j.ID, LiveOnly: true})
+	// The cells' params are the experiment-scope ones: infra and external
+	// params say how a cell ran, never what it is.
+	cells, err := st.ListCells(r.Context(), j.ID)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	rows := make([]job.Row, 0, len(tasks))
-	for _, t := range tasks {
-		var p job.TaskParams
-		_ = json.Unmarshal([]byte(t.ParamsJSON), &p)
-		rows = append(rows, job.Row{Params: p})
-	}
-	// Scheduler-only params say how a cell was queued, not what it is:
-	// they never tell cells apart in a view.
-	varying := job.VaryingKeys(rows)
-	if sp, ok := s.backend.(interface {
-		JobSchedulerParams(context.Context, string) (map[string]bool, error)
-	}); ok {
-		if sched, err := sp.JobSchedulerParams(r.Context(), j.ID); err == nil {
-			kept := varying[:0]
-			for _, k := range varying {
-				if !sched[k] {
-					kept = append(kept, k)
-				}
-			}
-			varying = kept
-		}
-	}
+	varying := varyingCellKeys(cells)
 	results, specs, err := views.JobViews(j.ProjectName, input, varying, time.Now().Unix())
 	if err != nil {
 		viewError(w, err)
@@ -282,4 +263,32 @@ func (s *Server) handleRenderView(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	fmt.Fprint(w, text)
+}
+
+// varyingCellKeys are the params whose value differs between cells (sorted).
+func varyingCellKeys(cells []store.Cell) []string {
+	first := map[string]any{}
+	seen := map[string]int{}
+	vary := map[string]bool{}
+	for _, c := range cells {
+		for k, v := range c.Params {
+			seen[k]++
+			if f, ok := first[k]; !ok {
+				first[k] = v
+			} else if !flow.SameValue(f, v) {
+				vary[k] = true
+			}
+		}
+	}
+	for k, n := range seen {
+		if n != len(cells) {
+			vary[k] = true
+		}
+	}
+	out := make([]string, 0, len(vary))
+	for k := range vary {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }

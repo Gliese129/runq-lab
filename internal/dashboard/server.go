@@ -19,7 +19,6 @@ import (
 
 	"github.com/gliese129/runq-lab/internal/backend"
 	"github.com/gliese129/runq-lab/internal/config"
-	"github.com/gliese129/runq-lab/internal/job"
 	"github.com/gliese129/runq-lab/internal/logfile"
 	"github.com/gliese129/runq-lab/internal/project"
 	"github.com/gliese129/runq-lab/internal/rfs"
@@ -212,25 +211,27 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/projects/{name}/sync", s.handleSyncProject)
 
 	// ── §5.4 Jobs（提交只走草稿：POST /drafts → POST /drafts/{id}/submit）──
-	s.mux.HandleFunc("GET /api/v1/jobs", s.handleListJobs) // ?project=&archived=&status=&target=&limit=&offset=
-	s.mux.HandleFunc("GET /api/v1/jobs/{id}", s.handleGetJob)
-	s.mux.HandleFunc("GET /api/v1/jobs/{id}/metrics", s.handleJobMetrics) // 双模式：无 key → {keys}，有 key → {rows}
-	s.mux.HandleFunc("GET /api/v1/jobs/{id}/activity", s.handleJobActivity)
-	s.mux.HandleFunc("GET /api/v1/jobs/{id}/results", s.handleJobResults)
-	s.mux.HandleFunc("GET /api/v1/jobs/{id}/log/search", s.handleJobLogSearch)
-	s.mux.HandleFunc("POST /api/v1/jobs/{id}/kill", s.handleKillJob)
-	s.mux.HandleFunc("POST /api/v1/jobs/{id}/archive", s.handleArchiveJob)
-	s.mux.HandleFunc("POST /api/v1/jobs/{id}/rename", s.handleRenameJob)
-	s.mux.HandleFunc("PUT /api/v1/jobs/{id}/cells/{cell}/pin", s.handlePinVersion)
-	s.mux.HandleFunc("POST /api/v1/jobs/{id}/section", s.handleMoveJob)
-	s.mux.HandleFunc("GET /api/v1/jobs/{id}/export", s.handleExportJob)
+	s.mux.HandleFunc("GET /api/v1/search", s.handleSearch)          // ?q=&limit=
+	s.mux.HandleFunc("GET /api/v1/flow-runs", s.handleListFlowRuns) // ?project=&archived=&status=&target=&limit=&offset=&steps=live|1
+	s.mux.HandleFunc("GET /api/v1/flow-runs/{id}", s.handleGetFlowRun)
+	s.mux.HandleFunc("GET /api/v1/flow-runs/{id}/activity", s.handleFlowRunActivity)
+	s.mux.HandleFunc("GET /api/v1/flow-runs/{id}/log/search", s.handleFlowRunLogSearch)
+	s.mux.HandleFunc("POST /api/v1/flow-runs/{id}/kill", s.handleKillFlowRun)
+	s.mux.HandleFunc("POST /api/v1/flow-runs/{id}/archive", s.handleArchiveFlowRun)
+	s.mux.HandleFunc("POST /api/v1/flow-runs/{id}/unarchive", s.handleUnarchiveFlowRun)
+	s.mux.HandleFunc("POST /api/v1/flow-runs/{id}/refresh", s.handleRefreshFlowRun)
+	s.mux.HandleFunc("POST /api/v1/flow-runs/{id}/rerun", s.handleRerunFlowRun)
+	s.mux.HandleFunc("GET /api/v1/experiments", s.handleListExperiments) // ?project=
+	s.mux.HandleFunc("GET /api/v1/experiments/{id}", s.handleGetExperiment)
+	s.mux.HandleFunc("GET /api/v1/experiments/{id}/runs", s.handleExperimentRuns)
+	s.mux.HandleFunc("PUT /api/v1/experiments/{id}/selected", s.handleSelectFlowRun)
+	s.mux.HandleFunc("GET /api/v1/experiments/{id}/metrics", s.handleExperimentMetrics) // no key → {keys}, key → {rows}
+	s.mux.HandleFunc("GET /api/v1/experiments/{id}/results", s.handleExperimentResults)
 	s.mux.HandleFunc("POST /api/v1/drafts", s.handleCreateDraft)
-	s.mux.HandleFunc("GET /api/v1/drafts", s.handleListDrafts)
 	s.mux.HandleFunc("GET /api/v1/drafts/{id}", s.handleGetDraft)
 	s.mux.HandleFunc("PUT /api/v1/drafts/{id}", s.handleEditDraft)
 	s.mux.HandleFunc("POST /api/v1/drafts/{id}/submit", s.handleSubmitDraft)
 	s.mux.HandleFunc("DELETE /api/v1/drafts/{id}", s.handleDiscardDraft)
-	s.mux.HandleFunc("PUT /api/v1/drafts/{id}/expiry", s.handleExpireDraft)
 	s.mux.HandleFunc("GET /api/v1/projects/{name}/sections", s.handleListSections)
 	s.mux.HandleFunc("POST /api/v1/projects/{name}/sections", s.handleCreateSection)
 	s.mux.HandleFunc("DELETE /api/v1/projects/{name}/sections/{section}", s.handleRemoveSection)
@@ -238,19 +239,19 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/projects/{name}/sections/order", s.handleOrderSections)
 	s.mux.HandleFunc("POST /api/v1/projects/{name}/section-rules", s.handleAddSectionRule)
 	s.mux.HandleFunc("DELETE /api/v1/projects/{name}/section-rules/{id}", s.handleRemoveSectionRule)
-	s.mux.HandleFunc("POST /api/v1/jobs/{id}/unarchive", s.handleUnarchiveJob)
-	s.mux.HandleFunc("POST /api/v1/jobs/{id}/refresh", s.handleRefreshJob)
+	s.mux.HandleFunc("POST /api/v1/projects/{name}/flows/move", s.handleMoveFlow)
 
 	// ── §5.5 Tasks ───────────────────────────────────────────────────
 	s.registerViews()
 	s.registerCurves()
-	s.mux.HandleFunc("GET /api/v1/tasks", s.handleListTasks) // ?job=&status=&target=&limit=&offset=
-	s.mux.HandleFunc("GET /api/v1/tasks/{id}", s.handleGetTask)
-	s.mux.HandleFunc("GET /api/v1/tasks/{id}/log", s.handleTaskLog)
-	s.mux.HandleFunc("GET /api/v1/tasks/{id}/log/stream", s.handleTaskLogStream)
-	s.mux.HandleFunc("GET /api/v1/tasks/{id}/log/grep", s.handleTaskLogGrep) // ?pattern=&tail=
-	s.mux.HandleFunc("GET /api/v1/tasks/{id}/metrics", s.handleTaskMetrics)
-	s.mux.HandleFunc("POST /api/v1/tasks/{id}/kill", s.handleKillTask)
+	s.mux.HandleFunc("GET /api/v1/runs", s.handleListTasks) // ?flow_run=&status=&target=&limit=&offset=
+	s.mux.HandleFunc("GET /api/v1/runs/{id}", s.handleGetTask)
+	s.mux.HandleFunc("GET /api/v1/runs/{id}/inputs", s.handleRunInputs)
+	s.mux.HandleFunc("GET /api/v1/runs/{id}/log", s.handleTaskLog)
+	s.mux.HandleFunc("GET /api/v1/runs/{id}/log/stream", s.handleTaskLogStream)
+	s.mux.HandleFunc("GET /api/v1/runs/{id}/log/grep", s.handleTaskLogGrep) // ?pattern=&tail=
+	s.mux.HandleFunc("GET /api/v1/runs/{id}/metrics", s.handleTaskMetrics)
+	s.mux.HandleFunc("POST /api/v1/runs/{id}/kill", s.handleKillTask)
 
 	// ── runq self-logs（RQ-74: 死因至少能在浏览器里读到）────────────────
 	s.mux.HandleFunc("GET /api/v1/daemon/logs", s.handleDaemonLogList)
@@ -340,7 +341,7 @@ func (s *Server) handleClean(w http.ResponseWriter, r *http.Request) {
 // the caller knows whether it actually refreshed. Per-job floor: a second
 // forced probe for the SAME job within the window gets an honest
 // {refreshed:false, reason:"min_interval"} receipt instead of a qstat.
-func (s *Server) handleRefreshJob(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleRefreshFlowRun(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 
 	s.jobRefreshMu.Lock()
@@ -359,7 +360,7 @@ func (s *Server) handleRefreshJob(w http.ResponseWriter, r *http.Request) {
 	s.jobRefreshAt[id] = time.Now()
 	s.jobRefreshMu.Unlock()
 
-	if err := s.backend.RefreshJob(r.Context(), id); err != nil {
+	if err := s.backend.RefreshFlowRun(r.Context(), id); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -418,7 +419,7 @@ func targetConfigurationState(cfg *config.GlobalConfig) string {
 func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	opts := backend.TaskListOptions{
-		JobID:  q.Get("job"),
+		JobID:  q.Get("flow_run"),
 		Status: q.Get("status"),
 		Target: q.Get("target"),
 		Limit:  200,
@@ -604,21 +605,18 @@ func (s *Server) handleSyncProject(w http.ResponseWriter, r *http.Request) {
 // targetScopedLister is MultiBackend's per-target list capability — the CLI's
 // --target / RUNQ_TARGET scoping arrives here as a query parameter.
 type targetScopedLister interface {
-	ListJobsForTarget(ctx context.Context, target, projectScope string) ([]backend.JobSummary, error)
-	ListArchivedJobsForTarget(ctx context.Context, target string) ([]backend.JobSummary, error)
+	ListFlowRunsForTarget(ctx context.Context, target, projectScope string) ([]backend.FlowRunSummary, error)
+	ListArchivedFlowRunsForTarget(ctx context.Context, target string) ([]backend.FlowRunSummary, error)
 }
 
-// handleListJobs — GET /jobs?project=&archived=&status=&target=&limit=&offset=
-// (spec §5.4, D3/D20). ?archived=true absorbs the retired /jobs/archived.
-// status/pagination are handler-level filters for now; they move into SQL
-// once the list queries grow LIMIT/OFFSET (D20 落地在 store 层时).
-func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
+// handleListFlowRuns — GET /flow-runs?project=&archived=&status=&target=&limit=&offset=.
+func (s *Server) handleListFlowRuns(w http.ResponseWriter, r *http.Request) {
 
 	q := r.URL.Query()
 	archived := q.Get("archived") == "true" || q.Get("archived") == "1"
 	target := q.Get("target")
 
-	var jobs []backend.JobSummary
+	var jobs []backend.FlowRunSummary
 	var err error
 	switch {
 	case target != "" && archived:
@@ -627,18 +625,18 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, backend.CodeBadRequest, "target scoping not supported by this backend")
 			return
 		}
-		jobs, err = tl.ListArchivedJobsForTarget(r.Context(), target)
+		jobs, err = tl.ListArchivedFlowRunsForTarget(r.Context(), target)
 	case target != "":
 		tl, ok := s.backend.(targetScopedLister)
 		if !ok {
 			writeErr(w, http.StatusBadRequest, backend.CodeBadRequest, "target scoping not supported by this backend")
 			return
 		}
-		jobs, err = tl.ListJobsForTarget(r.Context(), target, q.Get("project"))
+		jobs, err = tl.ListFlowRunsForTarget(r.Context(), target, q.Get("project"))
 	case archived:
-		jobs, err = s.backend.ListArchivedJobs(r.Context())
+		jobs, err = s.backend.ListArchivedFlowRuns(r.Context())
 	default:
-		jobs, err = s.backend.ListJobs(r.Context(), q.Get("project"))
+		jobs, err = s.backend.ListFlowRuns(r.Context(), q.Get("project"))
 	}
 	if err != nil {
 		writeError(w, err)
@@ -693,6 +691,19 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// ?steps= adds the folded graph: live → on live flow runs, 1 → also on
+	// each flow's latest one.
+	if want := q.Get("steps"); want != "" && want != "0" {
+		if sf, ok := s.backend.(interface {
+			StepsFor(context.Context, []backend.FlowRunSummary, bool) error
+		}); ok {
+			if err := sf.StepsFor(r.Context(), jobs, want == "live"); err != nil {
+				writeError(w, err)
+				return
+			}
+		}
+	}
+
 	env := envelope(jobs)
 	env.Total = &total
 	stampFreshness(r.Context(), s.backend, target, &env.RefreshedAt, &env.Stale)
@@ -738,8 +749,8 @@ func paginate[T any](items []T, limitStr, offsetStr string) []T {
 	return items
 }
 
-func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
-	detail, err := s.backend.GetJob(r.Context(), r.PathValue("id"))
+func (s *Server) handleGetFlowRun(w http.ResponseWriter, r *http.Request) {
+	detail, err := s.backend.GetFlowRun(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeError(w, err)
 		return
@@ -751,7 +762,7 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 // without ?key= → {keys: [...]} (key discovery); with ?key=&order=&limit=
 // → {rows: MetricRankRow[]}. Both shapes are objects so the frontend can
 // discriminate by field.
-func (s *Server) handleJobMetrics(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleExperimentMetrics(w http.ResponseWriter, r *http.Request) {
 	key := r.URL.Query().Get("key")
 	if key == "" {
 		keys, err := s.backend.MetricKeys(r.Context(), r.PathValue("id"))
@@ -805,60 +816,16 @@ func (s *Server) handleTargetGPUs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, env)
 }
 
-func (s *Server) handleRenameJob(w http.ResponseWriter, r *http.Request) {
-	renamer, ok := s.backend.(backend.JobRenamer)
-	if !ok {
-		writeErrorStatus(w, http.StatusNotImplemented, fmt.Errorf("job rename is not supported by this backend"))
-		return
-	}
-	var body struct {
-		NewName string `json:"new_name"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErrorStatus(w, http.StatusBadRequest, err)
-		return
-	}
-	id, err := renamer.RenameJob(r.Context(), r.PathValue("id"), body.NewName)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"id": id, "name": strings.TrimSpace(body.NewName)})
-}
-
-// handlePinVersion — PUT /jobs/{id}/cells/{cell}/pin {task_id}: the version
-// the cell shows; an empty task_id returns it to latest.
-func (s *Server) handlePinVersion(w http.ResponseWriter, r *http.Request) {
-	pinner, ok := s.backend.(backend.VersionPinner)
-	if !ok {
-		writeErrorStatus(w, http.StatusNotImplemented, fmt.Errorf("pinning versions is not supported by this backend"))
-		return
-	}
-	var body struct {
-		TaskID string `json:"task_id"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErrorStatus(w, http.StatusBadRequest, err)
-		return
-	}
-	status, err := pinner.PinVersion(r.Context(), r.PathValue("id"), r.PathValue("cell"), body.TaskID)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": status})
-}
-
-func (s *Server) handleArchiveJob(w http.ResponseWriter, r *http.Request) {
-	if err := s.backend.ArchiveJob(r.Context(), r.PathValue("id")); err != nil {
+func (s *Server) handleArchiveFlowRun(w http.ResponseWriter, r *http.Request) {
+	if err := s.backend.ArchiveFlowRun(r.Context(), r.PathValue("id")); err != nil {
 		writeError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"message": "archived"})
 }
 
-func (s *Server) handleUnarchiveJob(w http.ResponseWriter, r *http.Request) {
-	if err := s.backend.UnarchiveJob(r.Context(), r.PathValue("id")); err != nil {
+func (s *Server) handleUnarchiveFlowRun(w http.ResponseWriter, r *http.Request) {
+	if err := s.backend.UnarchiveFlowRun(r.Context(), r.PathValue("id")); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -1087,8 +1054,8 @@ func (s *Server) handleTaskMetrics(w http.ResponseWriter, r *http.Request) {
 // handleJobActivity returns every task's activity.tsv series, decimated
 // on the owning side (see backend.JobActivity — cumulative columns make
 // stride sampling lossless, so no index is involved).
-func (s *Server) handleJobActivity(w http.ResponseWriter, r *http.Request) {
-	act, err := s.backend.JobActivity(r.Context(), r.PathValue("id"))
+func (s *Server) handleFlowRunActivity(w http.ResponseWriter, r *http.Request) {
+	act, err := s.backend.FlowRunActivity(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeError(w, err)
 		return
@@ -1098,8 +1065,8 @@ func (s *Server) handleJobActivity(w http.ResponseWriter, r *http.Request) {
 
 // handleJobResults returns the job's runq.record data as the columnar
 // wire (see backend.JobResults — pure SQL over ingested result_records).
-func (s *Server) handleJobResults(w http.ResponseWriter, r *http.Request) {
-	res, err := s.backend.JobResults(r.Context(), r.PathValue("id"))
+func (s *Server) handleExperimentResults(w http.ResponseWriter, r *http.Request) {
+	res, err := s.backend.ExperimentResults(r.Context(), r.PathValue("id"))
 	if err != nil {
 		writeError(w, err)
 		return
@@ -1133,7 +1100,7 @@ func (s *Server) handleTaskLogGrep(w http.ResponseWriter, r *http.Request) {
 
 // handleJobLogSearch searches across all task logs in a job.
 // The actual search is deferred to the logfile package (Step 5).
-func (s *Server) handleJobLogSearch(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleFlowRunLogSearch(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
 	if q == "" {
 		writeErr(w, http.StatusBadRequest, backend.CodeBadRequest, "q parameter required")
@@ -1144,7 +1111,7 @@ func (s *Server) handleJobLogSearch(w http.ResponseWriter, r *http.Request) {
 	// greps up to its 500-match cap regardless, so paging here saves wire
 	// bytes only. Pushing offset into the grep would need per-batch
 	// cursors; not worth it while the cap bounds total work.
-	matches, err := s.backend.JobLogSearch(r.Context(), r.PathValue("id"), q)
+	matches, err := s.backend.FlowRunLogSearch(r.Context(), r.PathValue("id"), q)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -1195,14 +1162,26 @@ func (s *Server) handleKillTask(w http.ResponseWriter, r *http.Request) {
 
 // Old clients receive an explicit, side-effect-free retirement response.
 
-// handleKillJob — POST /jobs/{id}/kill[?target=…]: with target, only the
-// experiment's versions on that target are killed; an experiment with none
-// there is refused (409) rather than killed elsewhere.
-func (s *Server) handleKillJob(w http.ResponseWriter, r *http.Request) {
+// handleKillFlowRun — POST /flow-runs/{id}/kill[?shared=stop | ?target=…]:
+// runs other flow runs need go on unless shared=stop. With target, only the
+// runs on that target are killed; a flow run with none there is refused
+// (409) rather than killed elsewhere.
+func (s *Server) handleKillFlowRun(w http.ResponseWriter, r *http.Request) {
+	target, shared := r.URL.Query().Get("target"), r.URL.Query().Get("shared")
+	if shared != "" && (shared != "stop" || target != "") {
+		writeErrorStatus(w, http.StatusBadRequest, fmt.Errorf("shared takes only \"stop\", and not together with target"))
+		return
+	}
 	s.handleAction(w, r, func() error {
-		target := r.URL.Query().Get("target")
+		if shared == "stop" {
+			sk, ok := s.backend.(backend.SharedKiller)
+			if !ok {
+				return fmt.Errorf("stop shared runs: %w", backend.ErrNotSupported)
+			}
+			return sk.KillFlowRunAndShared(r.Context(), r.PathValue("id"))
+		}
 		if target == "" {
-			return s.backend.KillJob(r.Context(), r.PathValue("id"))
+			return s.backend.KillFlowRun(r.Context(), r.PathValue("id"))
 		}
 		tk, ok := s.backend.(backend.TargetKiller)
 		if !ok {
@@ -1342,7 +1321,7 @@ func writeError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, backend.ErrForbidden):
 		status, code = http.StatusForbidden, backend.CodeForbidden
-	case errors.Is(err, backend.ErrNoTargetConfigured), errors.Is(err, job.ErrNothingToAppend),
+	case errors.Is(err, backend.ErrNoTargetConfigured),
 		errors.Is(err, backend.ErrNotOnTarget):
 		status, code = http.StatusConflict, backend.CodeInvalidState
 	case errors.Is(err, backend.ErrNotSupported):

@@ -52,16 +52,16 @@ func viewProject(cmd *cobra.Command, p *api.Proxy, name string) (string, error) 
 	return "", fmt.Errorf("view %q exists in %v; use --project", name, matches)
 }
 
-var viewCmd = &cobra.Command{Use: "view <file.yaml | name> | view --experiment <ex…>", Short: "Render a saved research view (cached data); --experiment alone shows an experiment's recorded results", Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+var viewCmd = &cobra.Command{Use: "view <file.yaml | name> | view --experiment <ex-…>", Short: "Render a saved research view (cached data); --experiment alone shows a table's recorded results", Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 	if len(args) == 0 {
 		jobs, _ := cmd.Flags().GetStringArray("experiment")
 		if len(jobs) != 1 {
-			return fmt.Errorf("give a view (file or name), or exactly one --experiment <ex…> for that experiment's recorded results")
+			return fmt.Errorf("give a view (file or name), or exactly one --experiment <ex-…> for that table's recorded results")
 		}
-		return runJobView(cmd, jobs[0])
+		return runTableView(cmd, jobs[0])
 	}
 	if spec, _ := cmd.Flags().GetBool("spec"); spec {
-		return fmt.Errorf("--spec prints an experiment's default views: runq view --experiment <ex…> --spec (a saved view's YAML is the file you saved)")
+		return fmt.Errorf("--spec prints a table's default views: runq view --experiment <ex-…> --spec (a saved view's YAML is the file you saved)")
 	}
 	return withBackend(cmd, func(be backend.Backend) error {
 		p := be.(*api.Proxy)
@@ -137,11 +137,11 @@ var viewCmd = &cobra.Command{Use: "view <file.yaml | name> | view --experiment <
 		}
 		jobs, _ := cmd.Flags().GetStringArray("experiment")
 		for i, ref := range jobs { // short ids, as everywhere else
-			id, err := resolveJobRef(cmd.Context(), be, ref)
+			t, err := resolveTable(cmd.Context(), be, ref)
 			if err != nil {
 				return err
 			}
-			jobs[i] = id
+			jobs[i] = t.ID
 		}
 		refresh, _ := cmd.Flags().GetBool("refresh")
 		r, err := p.RenderView(cmd.Context(), project, name, jobs, refresh)
@@ -181,29 +181,28 @@ var viewCmd = &cobra.Command{Use: "view <file.yaml | name> | view --experiment <
 	})
 }}
 
-// runJobView is `runq view --job jb…` with no view named: the job through
-// the view engine (views.JobViews), one table per producer and section, in
-// the same formats as a saved view.
-func runJobView(cmd *cobra.Command, ref string) error {
+// runTableView is `runq view --experiment ex-…` with no view named: the
+// table's results through the view engine (views.JobViews), one view per
+// producer and section, in the same formats as a saved view.
+func runTableView(cmd *cobra.Command, ref string) error {
 	if refresh, _ := cmd.Flags().GetBool("refresh"); refresh {
-		return fmt.Errorf("--refresh re-runs a saved view's script sources; an experiment's own view has none (use --fresh to re-pull its status)")
+		return fmt.Errorf("--refresh re-runs a saved view's script sources; a table's own view has none")
 	}
 	return withBackend(cmd, func(be backend.Backend) error {
 		p := be.(*api.Proxy)
-		d, err := be.GetJob(cmd.Context(), ref)
+		t, err := resolveTable(cmd.Context(), be, ref)
 		if err != nil {
 			return err
 		}
-		applyFresh(cmd, be, d.Job.ID)
 		if openView, _ := cmd.Flags().GetBool("open"); openView {
-			address := dashboard.JobURL(dashboardBase(cmd.Context(), p), d.Job.Project, d.Job.ID)
+			address := dashboard.ExperimentURL(dashboardBase(cmd.Context(), p), t.Project, t.ID)
 			if address == "" {
 				return fmt.Errorf("the runq service is not serving the dashboard UI (check `runq serve status`, or reinstall with the dashboard)")
 			}
 			fmt.Fprintln(cmd.OutOrStdout(), address)
 			return openBrowser(cmd.Context(), cmd.ErrOrStderr(), address)
 		}
-		res, err := p.RenderJobView(cmd.Context(), d.Job.ID)
+		res, err := p.RenderJobView(cmd.Context(), t.ID)
 		if err != nil {
 			return err
 		}
@@ -235,14 +234,14 @@ func runJobView(cmd *cobra.Command, ref string) error {
 	})
 }
 
-// printSpecs prints an experiment's default views as view YAML, one
+// printSpecs prints a table's default views as view YAML, one
 // document per view: save one as a file, edit it, and `runq view file.yaml`.
 func printSpecs(cmd *cobra.Command, specs []views.Spec) error {
 	if len(specs) == 0 {
 		return fmt.Errorf("no recorded results, so no default view to print")
 	}
 	out := cmd.OutOrStdout()
-	fmt.Fprintln(out, "# runq's default views for this experiment. Save one document as a .yaml")
+	fmt.Fprintln(out, "# runq's default views for this table. Save one document as a .yaml")
 	fmt.Fprintln(out, "# file, edit it, then `runq view <file>` saves and renders it.")
 	for i, s := range specs {
 		if i > 0 {
@@ -259,9 +258,7 @@ func printSpecs(cmd *cobra.Command, specs []views.Spec) error {
 
 func init() {
 	viewCmd.Flags().String("project", "", "Project containing the view")
-	viewCmd.Flags().StringArray("experiment", nil, "Use this experiment for this render only (repeatable)")
-	viewCmd.Flags().StringArray("job", nil, "")
-	retireFlag(viewCmd, "job", "use --experiment <ex…> (a job is now an experiment)")
+	viewCmd.Flags().StringArray("experiment", nil, "Use this table (ex-…) for this render only (repeatable)")
 	addJSONFlags(viewCmd, "Output JSON (compact: rows, values, sources; same as --format json)")
 	viewCmd.Flags().Bool("wide", false, "Include source IDs and timestamps")
 	viewCmd.Flags().String("format", "text", "text, json, latex, markdown or csv")
@@ -269,12 +266,22 @@ func init() {
 	viewCmd.Flags().Bool("open", false, "Open this view in the dashboard")
 	viewCmd.Flags().Bool("refresh", false, "Refresh on-demand script sources")
 	viewCmd.Flags().Bool("spec", false, "With --experiment alone: print its default views as editable view YAML")
-	ls := &cobra.Command{Use: "ls", Short: "List saved views", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+	ls := &cobra.Command{Use: "ls [project]", Short: "List saved views: a project's, or those of ./project.yaml's project, or all", Args: cobra.MaximumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		return withBackend(cmd, func(be backend.Backend) error {
 			p := be.(*api.Proxy)
 			project, err := viewProject(cmd, p, "")
 			if err != nil {
 				return err
+			}
+			if len(args) == 1 { // a name or id, as in section ls and tag ls
+				cfg, err := be.GetProject(cmd.Context(), args[0])
+				if err != nil {
+					return err
+				}
+				if flag, _ := cmd.Flags().GetString("project"); flag != "" && flag != cfg.ProjectName && flag != cfg.ID {
+					return fmt.Errorf("%s and --project %s name different projects", args[0], flag)
+				}
+				project = cfg.ProjectName
 			}
 			list, err := p.ListViews(cmd.Context(), project)
 			if err != nil {
@@ -285,10 +292,15 @@ func init() {
 				printJSONOr(cmd, list, func() any { return compactViewList(list) })
 				return nil
 			}
-			for _, v := range list {
-				fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\t%s\n", v.Project, v.Name, v.Title, strings.Join(v.Tags, " "))
+			if len(list) == 0 {
+				fmt.Fprintln(cmd.OutOrStdout(), "no saved views")
+				return nil
 			}
-			return nil
+			rows := [][]string{{"PROJECT", "VIEW", "TITLE", "SECTION", "TAGS"}}
+			for _, v := range list {
+				rows = append(rows, []string{v.Project, v.Name, v.Title, v.InSection, strings.Join(v.Tags, " ")})
+			}
+			return printRows(cmd.OutOrStdout(), "", rows)
 		})
 	}}
 	addJSONFlags(ls, "Output JSON")
@@ -306,6 +318,6 @@ func init() {
 		c.Flags().String("project", "", "Project containing the view")
 		viewCmd.AddCommand(c)
 	}
-	viewCmd.GroupID = groupCore
+	viewCmd.GroupID = groupAdvanced
 	rootCmd.AddCommand(viewCmd)
 }

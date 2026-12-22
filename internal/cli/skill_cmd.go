@@ -72,6 +72,6 @@ var skillShowCmd = &cobra.Command{
 func init() {
 	skillInstallCmd.Flags().String("dir", "", "install into <dir>/runq instead of the Codex and Claude Code roots")
 	skillCmd.AddCommand(skillInstallCmd, skillShowCmd)
-	skillCmd.GroupID = groupManagement
+	skillCmd.GroupID = groupSetup
 	rootCmd.AddCommand(skillCmd)
 }

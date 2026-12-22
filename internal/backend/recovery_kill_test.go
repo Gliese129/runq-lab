@@ -4,12 +4,15 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/gliese129/runq-lab/internal/config"
+	"github.com/gliese129/runq-lab/internal/logfile"
 	"github.com/gliese129/runq-lab/internal/rfs"
 	"github.com/gliese129/runq-lab/internal/scheduler"
 	"github.com/gliese129/runq-lab/internal/store"
@@ -34,28 +37,28 @@ func TestSSHRestoreNeverResubmitsDurableSubmittingAttempt(t *testing.T) {
 		t.Fatalf("new SSH backend: %v", err)
 	}
 	t.Cleanup(func() { _ = be.Close() })
-	if err := st.InsertJob(ctx, &store.JobRow{
-		ID: "job-submitting", ProjectName: "p", ConfigJSON: "{}",
-		Status: "running", TotalTasks: 3, Target: "hpc", CreatedAt: time.Now(),
-	}); err != nil {
+	if err := st.ImportFlowRun(ctx, store.FlowRun{
+		ID: "job-submitting", ProjectName: "p",
+		Status: "running", TotalRuns: 3, Target: "hpc", CreatedAt: time.Now(),
+	}, nil); err != nil {
 		t.Fatalf("insert job: %v", err)
 	}
-	if err := st.InsertTask(ctx, &store.TaskRow{
-		ID: "task-submitting", JobID: "job-submitting", ProjectName: "p",
+	if err := st.InsertRun(ctx, &store.Run{
+		ID: "task-submitting", FlowRunID: "job-submitting", ProjectName: "p",
 		Command: "true", ParamsJSON: "{}", Status: "submitting",
 		Target: "hpc", TargetGeneration: be.Generation(), EnqueuedAt: time.Now(),
 	}); err != nil {
 		t.Fatalf("insert task: %v", err)
 	}
-	for _, row := range []store.TaskRow{
+	for _, row := range []store.Run{
 		{ID: "reserved-submitting", Status: "submitting"},
 		{ID: "reserved-queued", Status: "pending", ExternalID: "scheduler-42"},
 	} {
-		row.JobID, row.ProjectName, row.Command, row.ParamsJSON = "job-submitting", "p", "true", "{}"
+		row.FlowRunID, row.ProjectName, row.Command, row.ParamsJSON = "job-submitting", "p", "true", "{}"
 		row.Target, row.TargetGeneration = "hpc", be.Generation()
 		row.MaxInflightExempt = true
 		row.EnqueuedAt = time.Now()
-		if err := st.InsertTask(ctx, &row); err != nil {
+		if err := st.InsertRun(ctx, &row); err != nil {
 			t.Fatalf("insert reserved task: %v", err)
 		}
 	}
@@ -64,7 +67,7 @@ func TestSSHRestoreNeverResubmitsDurableSubmittingAttempt(t *testing.T) {
 		t.Fatalf("restore lane: %v", err)
 	}
 
-	row, err := st.GetTask(ctx, "task-submitting")
+	row, err := st.GetRun(ctx, "task-submitting")
 	if err != nil {
 		t.Fatalf("get task: %v", err)
 	}
@@ -134,10 +137,10 @@ func TestSSHRestoreReinstatesPausedDispatchGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = be.Close() })
-	if err := st.InsertJob(ctx, &store.JobRow{ID: "job-paused", ProjectName: "p", ConfigJSON: "{}", Status: "paused", TotalTasks: 1, Target: "hpc", CreatedAt: time.Now()}); err != nil {
+	if err := st.ImportFlowRun(ctx, store.FlowRun{ID: "job-paused", ProjectName: "p", Status: "paused", TotalRuns: 1, Target: "hpc", CreatedAt: time.Now()}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.InsertTask(ctx, &store.TaskRow{ID: "task-paused", JobID: "job-paused", ProjectName: "p", Command: "true", ParamsJSON: "{}", Status: "pending", Target: "hpc", TargetGeneration: be.Generation(), EnqueuedAt: time.Now()}); err != nil {
+	if err := st.InsertRun(ctx, &store.Run{ID: "task-paused", FlowRunID: "job-paused", ProjectName: "p", Command: "true", ParamsJSON: "{}", Status: "pending", Target: "hpc", TargetGeneration: be.Generation(), EnqueuedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	if err := be.restoreLane(ctx); err != nil {
@@ -164,26 +167,26 @@ func TestSSHRestorePreservesPendingExternalKillForReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = be.Close() })
-	if err := st.InsertJob(ctx, &store.JobRow{
-		ID: "job-external-kill", ProjectName: "p", ConfigJSON: "{}",
-		Status: "running", TotalTasks: 1, Target: "hpc", CreatedAt: time.Now(),
-	}); err != nil {
+	if err := st.ImportFlowRun(ctx, store.FlowRun{
+		ID: "job-external-kill", ProjectName: "p",
+		Status: "running", TotalRuns: 1, Target: "hpc", CreatedAt: time.Now(),
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
-	row := &store.TaskRow{
-		ID: "task-external-kill", JobID: "job-external-kill", ProjectName: "p",
+	row := &store.Run{
+		ID: "task-external-kill", FlowRunID: "job-external-kill", ProjectName: "p",
 		Command: "true", ParamsJSON: "{}", Status: "pending",
 		ExternalID: "scheduler-42", KillRequested: true,
 		Target: "hpc", TargetGeneration: be.Generation(), EnqueuedAt: time.Now(),
 	}
-	if err := st.InsertTask(ctx, row); err != nil {
+	if err := st.InsertRun(ctx, row); err != nil {
 		t.Fatal(err)
 	}
 
 	if err := be.restoreLane(ctx); err != nil {
 		t.Fatalf("restore lane: %v", err)
 	}
-	restored, err := st.GetTask(ctx, row.ID)
+	restored, err := st.GetRun(ctx, row.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +202,7 @@ func TestSSHRestorePreservesPendingExternalKillForReplay(t *testing.T) {
 
 	// The restored in-memory kill flag must still win at the next verdict.
 	be.sched.FinishTask(be.queue.Get(row.ID), scheduler.StatusFailed, map[string]any{"status_source": "probe"})
-	settled, err := st.GetTask(ctx, row.ID)
+	settled, err := st.GetRun(ctx, row.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,23 +227,23 @@ func TestSSHKillJobClearsPausedDispatchGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = be.Close() })
-	if err := st.InsertJob(ctx, &store.JobRow{ID: "job-paused-kill", ProjectName: "p", ConfigJSON: "{}", Status: "paused", TotalTasks: 1, Target: "hpc", CreatedAt: time.Now()}); err != nil {
+	if err := st.ImportFlowRun(ctx, store.FlowRun{ID: "job-paused-kill", ProjectName: "p", Status: "paused", TotalRuns: 1, Target: "hpc", CreatedAt: time.Now()}, nil); err != nil {
 		t.Fatal(err)
 	}
-	row := &store.TaskRow{ID: "task-paused-kill", JobID: "job-paused-kill", ProjectName: "p", Command: "true", ParamsJSON: "{}", Status: "pending", TaskDir: t.TempDir(), Target: "hpc", TargetGeneration: be.Generation(), EnqueuedAt: time.Now()}
-	if err := st.InsertTask(ctx, row); err != nil {
+	row := &store.Run{ID: "task-paused-kill", FlowRunID: "job-paused-kill", ProjectName: "p", Command: "true", ParamsJSON: "{}", Status: "pending", TaskDir: t.TempDir(), Target: "hpc", TargetGeneration: be.Generation(), EnqueuedAt: time.Now()}
+	if err := st.InsertRun(ctx, row); err != nil {
 		t.Fatal(err)
 	}
 	be.queue.Push(TaskRowToSchedulerTask(row))
-	be.sched.PauseJob(row.JobID)
+	be.sched.PauseJob(row.FlowRunID)
 
-	if err := be.KillJob(ctx, row.JobID); err != nil {
+	if err := be.KillFlowRun(ctx, row.FlowRunID); err != nil {
 		t.Fatalf("kill paused job: %v", err)
 	}
-	if be.sched.IsJobPaused(row.JobID) {
+	if be.sched.IsJobPaused(row.FlowRunID) {
 		t.Fatal("whole-job kill retained the paused dispatch gate")
 	}
-	job, err := st.GetJob(ctx, row.JobID)
+	job, err := st.GetFlowRun(ctx, row.FlowRunID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,19 +271,19 @@ func TestSSHKillJobSettlesUnknownAttemptWithoutExternalID(t *testing.T) {
 		t.Fatalf("new SSH backend: %v", err)
 	}
 	t.Cleanup(func() { _ = be.Close() })
-	if err := st.InsertJob(ctx, &store.JobRow{
-		ID: "job-unknown", ProjectName: "p", ConfigJSON: "{}",
-		Status: "running", TotalTasks: 1, Target: "hpc", CreatedAt: time.Now(),
-	}); err != nil {
+	if err := st.ImportFlowRun(ctx, store.FlowRun{
+		ID: "job-unknown", ProjectName: "p",
+		Status: "running", TotalRuns: 1, Target: "hpc", CreatedAt: time.Now(),
+	}, nil); err != nil {
 		t.Fatalf("insert job: %v", err)
 	}
-	row := &store.TaskRow{
-		ID: "task-unknown", JobID: "job-unknown", ProjectName: "p",
+	row := &store.Run{
+		ID: "task-unknown", FlowRunID: "job-unknown", ProjectName: "p",
 		Command: "true", ParamsJSON: "{}", Status: "unknown",
 		StatusSource: "submit", TaskDir: t.TempDir(), Target: "hpc",
 		TargetGeneration: be.Generation(), EnqueuedAt: time.Now(),
 	}
-	if err := st.InsertTask(ctx, row); err != nil {
+	if err := st.InsertRun(ctx, row); err != nil {
 		t.Fatalf("insert task: %v", err)
 	}
 	queued := TaskRowToSchedulerTask(row)
@@ -288,11 +291,11 @@ func TestSSHKillJobSettlesUnknownAttemptWithoutExternalID(t *testing.T) {
 	be.queue.Restore(queued)
 	be.pool.Reserve(row.ID)
 
-	if err := be.KillJob(ctx, row.JobID); err != nil {
+	if err := be.KillFlowRun(ctx, row.FlowRunID); err != nil {
 		t.Fatalf("kill job: %v", err)
 	}
 	be.replayKillIntents(ctx)
-	got, err := st.GetTask(ctx, row.ID)
+	got, err := st.GetRun(ctx, row.ID)
 	if err != nil {
 		t.Fatalf("get task: %v", err)
 	}
@@ -328,12 +331,12 @@ func TestSSHKillJobAcknowledgesBeforeSchedulerAndDrainsBatch(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = be.Close() })
 	jobID := "job-bulk-kill"
-	if err := st.InsertJob(ctx, &store.JobRow{ID: jobID, ProjectName: "p", ConfigJSON: "{}", Status: "running", TotalTasks: count, Target: "hpc", CreatedAt: time.Now()}); err != nil {
+	if err := st.ImportFlowRun(ctx, store.FlowRun{ID: jobID, ProjectName: "p", Status: "running", TotalRuns: count, Target: "hpc", CreatedAt: time.Now()}, nil); err != nil {
 		t.Fatal(err)
 	}
 	for i := range count {
-		if err := st.InsertTask(ctx, &store.TaskRow{
-			ID: fmt.Sprintf("task-%d", i), JobID: jobID, ProjectName: "p", Command: "true",
+		if err := st.InsertRun(ctx, &store.Run{
+			ID: fmt.Sprintf("task-%d", i), FlowRunID: jobID, ProjectName: "p", Command: "true",
 			ParamsJSON: "{}", Status: "pending", ExternalID: fmt.Sprint(i + 1),
 			Target: "hpc", TargetGeneration: be.Generation(), EnqueuedAt: time.Now().Add(time.Duration(i) * time.Second),
 		}); err != nil {
@@ -345,7 +348,7 @@ func TestSSHKillJobAcknowledgesBeforeSchedulerAndDrainsBatch(t *testing.T) {
 	}
 	request, cancelRequest := context.WithTimeout(ctx, 2*time.Second)
 	defer cancelRequest()
-	if err := be.KillJob(request, jobID); err != nil {
+	if err := be.KillFlowRun(request, jobID); err != nil {
 		t.Fatalf("request kill: %v", err)
 	}
 	cancelRequest()
@@ -354,19 +357,21 @@ func TestSSHKillJobAcknowledgesBeforeSchedulerAndDrainsBatch(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("fresh cancellation did not wake the worker")
 	}
-	pending, err := st.CountTasks(ctx, store.TaskFilter{JobID: jobID, KillRequested: true, Status: "pending"})
+	pending, err := st.CountRuns(ctx, store.RunFilter{FlowRunID: jobID, KillRequested: true, Status: "pending"})
 	if err != nil || pending != count {
 		t.Fatalf("pending cancellations %d, err %v, want %d", pending, err, count)
 	}
 	close(fsys.release)
-	deadline := time.Now().Add(4 * time.Second)
+	// Room for a slow machine, and still under killRetryInterval: the first
+	// pass must get past the interrupted one by itself.
+	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
-		killed, err := st.CountTasks(ctx, store.TaskFilter{JobID: jobID, Status: "killed"})
+		killed, err := st.CountRuns(ctx, store.RunFilter{FlowRunID: jobID, Status: "killed"})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if killed == count-1 {
-			row, err := st.GetTask(ctx, "task-0")
+			row, err := st.GetRun(ctx, "task-0")
 			if err != nil || row == nil || !row.KillRequested || row.Status != "pending" {
 				t.Fatalf("unconfirmed cancellation: %+v, %v", row, err)
 			}
@@ -401,6 +406,106 @@ func (f *blockedKillFS) Exec(ctx context.Context, command string, args ...string
 	return nil, nil, 0, nil
 }
 
+func TestSSHOwnershipAfterAddressChange(t *testing.T) {
+	t.Run("fallback address with a host key alias", func(t *testing.T) {
+		testSSHOwnershipAfterAddressChange(t, "hostname 64:ff9b::c000:207\nhostkeyalias login.example.org", nil)
+	})
+	t.Run("direct connection with a configured fallback", func(t *testing.T) {
+		cfg := &config.GlobalConfig{SSHFilesystemAliases: map[string][]string{
+			"login.example.org": {"64:ff9b::c000:207"},
+		}}
+		testSSHOwnershipAfterAddressChange(t, "hostname login.example.org", cfg)
+	})
+}
+
+func testSSHOwnershipAfterAddressChange(t *testing.T, sshHostConfig string, cfg *config.GlobalConfig) {
+	t.Helper()
+	t.Setenv("RUNQ_DATA_DIR", t.TempDir())
+	t.Setenv("RUNQ_TEST_SSH_HOST_CONFIG", sshHostConfig)
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "ssh"), []byte(`#!/bin/sh
+test "$1" = -G || exit 1
+printf '%s\n' 'user me' 'port 22' "$RUNQ_TEST_SSH_HOST_CONFIG"
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	be, err := NewSSHBackend(SSHBackendConfig{
+		Target: config.TargetConfig{
+			Name: "hpc", SSH: &config.SSHTargetConfig{Host: "hpc-login"},
+			SubmitTemplate: "submit {{run_sh}}", KillTemplate: "test {{ext_id}} -lt 43",
+		},
+		Store:     st,
+		FS:        rfs.NewLocalFS(),
+		GlobalCfg: cfg,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = be.Close() })
+	m, err := NewMultiBackend(map[string]Backend{"hpc": be}, st, "hpc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const jobID = "job-address-change"
+	if err := st.ImportFlowRun(ctx, store.FlowRun{ID: jobID, ProjectName: "p", Status: "pending", TotalRuns: 4, Target: "hpc", CreatedAt: time.Now()}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []store.Run{
+		{ID: "before-address-change", Location: "ssh:me@login.example.org:22", ExternalID: "41"},
+		{ID: "old-address-stamp", Location: "ssh:me@64:ff9b::c000:207:22", ExternalID: "42"},
+		{ID: "other-host", Location: "ssh:me@other.example.org:22", ExternalID: "43"},
+		{ID: "other-port", Location: "ssh:me@64:ff9b::c000:207:2222", ExternalID: "44"},
+	} {
+		row.FlowRunID, row.ProjectName, row.Command, row.ParamsJSON = jobID, "p", "true", "{}"
+		row.Target, row.TargetGeneration = "hpc", be.Generation()
+		row.Status, row.EnqueuedAt, row.TaskDir = "pending", time.Now(), t.TempDir()
+		row.LogPath = filepath.Join(row.TaskDir, "stdout.log")
+		if err := st.InsertRun(ctx, &row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := be.restoreLane(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"other-host", "other-port"} {
+		if err := m.KillTask(ctx, id); err == nil {
+			t.Fatalf("kill accepted %s", id)
+		}
+		if _, err := m.TaskLogPage(ctx, id, logfile.PageRequest{Tail: true}); err == nil {
+			t.Fatalf("log read accepted %s", id)
+		}
+	}
+	for _, id := range []string{"before-address-change", "old-address-stamp"} {
+		if page, err := m.TaskLogPage(ctx, id, logfile.PageRequest{Tail: true}); err != nil || page == nil || len(page.Lines) != 0 {
+			t.Fatalf("log for pending task %s = %+v, %v", id, page, err)
+		}
+		if points, err := m.TaskMetrics(ctx, id, 0); err != nil || len(points) != 0 {
+			t.Fatalf("metrics for pending task %s = %+v, %v", id, points, err)
+		}
+		if err := m.KillTask(ctx, id); err != nil {
+			t.Fatalf("request kill for %s: %v", id, err)
+		}
+	}
+	be.replayKillIntents(ctx)
+	for id, status := range map[string]string{
+		"before-address-change": "killed", "old-address-stamp": "killed",
+		"other-host": "pending", "other-port": "pending",
+	} {
+		row, err := st.GetRun(ctx, id)
+		if err != nil || row == nil || row.Status != status || row.KillRequested {
+			t.Fatalf("%s after kill replay = %+v, %v; want %s without a kill intent", id, row, err, status)
+		}
+	}
+}
+
 func TestSSHKillTaskReportsPersistenceFailure(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(":memory:")
@@ -417,17 +522,17 @@ func TestSSHKillTaskReportsPersistenceFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = be.Close() })
-	if err := st.InsertJob(ctx, &store.JobRow{ID: "job-kill-fail", ProjectName: "p", ConfigJSON: "{}", Status: "pending", TotalTasks: 1, Target: "hpc", CreatedAt: time.Now()}); err != nil {
+	if err := st.ImportFlowRun(ctx, store.FlowRun{ID: "job-kill-fail", ProjectName: "p", Status: "pending", TotalRuns: 1, Target: "hpc", CreatedAt: time.Now()}, nil); err != nil {
 		t.Fatal(err)
 	}
-	row := &store.TaskRow{ID: "task-kill-fail", JobID: "job-kill-fail", ProjectName: "p", Command: "true", ParamsJSON: "{}", Status: "pending", TaskDir: t.TempDir(), Target: "hpc", TargetGeneration: be.Generation(), EnqueuedAt: time.Now()}
-	if err := st.InsertTask(ctx, row); err != nil {
+	row := &store.Run{ID: "task-kill-fail", FlowRunID: "job-kill-fail", ProjectName: "p", Command: "true", ParamsJSON: "{}", Status: "pending", TaskDir: t.TempDir(), Target: "hpc", TargetGeneration: be.Generation(), EnqueuedAt: time.Now()}
+	if err := st.InsertRun(ctx, row); err != nil {
 		t.Fatal(err)
 	}
 	be.queue.Push(TaskRowToSchedulerTask(row))
 	if _, err := st.DB().Exec(`
 		CREATE TRIGGER reject_killed_update
-		BEFORE UPDATE OF status ON tasks
+		BEFORE UPDATE OF status ON runs
 		WHEN NEW.status = 'killed'
 		BEGIN SELECT RAISE(ABORT, 'injected killed persistence failure'); END`); err != nil {
 		t.Fatal(err)
@@ -436,7 +541,7 @@ func TestSSHKillTaskReportsPersistenceFailure(t *testing.T) {
 	if err := be.KillTask(ctx, row.ID); err == nil {
 		t.Fatal("kill acknowledged despite rejected durable transition")
 	}
-	got, err := st.GetTask(ctx, row.ID)
+	got, err := st.GetRun(ctx, row.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -464,11 +569,11 @@ func TestSSHRestoreReplaysDurableKillIntentIntoLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = be.Close() })
-	if err := st.InsertJob(ctx, &store.JobRow{ID: "job-kill-recover", ProjectName: "p", ConfigJSON: "{}", Status: "running", TotalTasks: 1, Target: "hpc", CreatedAt: time.Now()}); err != nil {
+	if err := st.ImportFlowRun(ctx, store.FlowRun{ID: "job-kill-recover", ProjectName: "p", Status: "running", TotalRuns: 1, Target: "hpc", CreatedAt: time.Now()}, nil); err != nil {
 		t.Fatal(err)
 	}
-	row := &store.TaskRow{ID: "task-kill-recover", JobID: "job-kill-recover", ProjectName: "p", Command: "true", ParamsJSON: "{}", Status: "running", KillRequested: true, ExternalID: "external-1", TaskDir: t.TempDir(), Target: "hpc", TargetGeneration: be.Generation(), EnqueuedAt: time.Now()}
-	if err := st.InsertTask(ctx, row); err != nil {
+	row := &store.Run{ID: "task-kill-recover", FlowRunID: "job-kill-recover", ProjectName: "p", Command: "true", ParamsJSON: "{}", Status: "running", KillRequested: true, ExternalID: "external-1", TaskDir: t.TempDir(), Target: "hpc", TargetGeneration: be.Generation(), EnqueuedAt: time.Now()}
+	if err := st.InsertRun(ctx, row); err != nil {
 		t.Fatal(err)
 	}
 	if err := be.restoreLane(ctx); err != nil {
@@ -479,11 +584,53 @@ func TestSSHRestoreReplaysDurableKillIntentIntoLifecycle(t *testing.T) {
 		t.Fatalf("restored queue entry = %+v", queued)
 	}
 	be.sched.FinishTask(queued, scheduler.StatusFailed, map[string]any{"status_source": "probe"})
-	got, err := st.GetTask(ctx, row.ID)
+	got, err := st.GetRun(ctx, row.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.Status != "killed" || got.KillRequested {
 		t.Fatalf("restored kill intent settled as status=%q kill_requested=%v", got.Status, got.KillRequested)
+	}
+}
+
+// A lane leaves the runs a cancel keeps for another flow run.
+func TestKillFlowRunLeavesKeptRuns(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	be, err := NewSSHBackend(SSHBackendConfig{
+		Target: config.TargetConfig{Name: "hpc", SubmitTemplate: "submit {{run_sh}}", KillTemplate: "true {{ext_id}}"},
+		Store:  st, FS: rfs.NewLocalFS(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = be.Close() })
+	for id, fr := range map[string]string{"tk-train": "fr-a", "tk-eval": "fr-b"} {
+		if err := st.ImportFlowRun(ctx, store.FlowRun{ID: fr, ProjectName: "p", Status: "running", Target: "hpc", CreatedAt: time.Now()}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.InsertRun(ctx, &store.Run{ID: id, FlowRunID: fr, ProjectName: "p", Command: "true", ParamsJSON: "{}", Status: "running",
+			ExternalID: "7", Target: "hpc", TargetGeneration: be.Generation(), EnqueuedAt: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.DB().Exec(`INSERT INTO flow_run_members (flow_run_id, run_id, step, role) VALUES ('fr-b', 'tk-train', '', 'reused')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.KeepShared(ctx, "fr-b", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := be.KillFlowRun(ctx, "fr-b"); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]bool{"tk-train": false, "tk-eval": true} {
+		row, err := st.GetRun(ctx, id)
+		if err != nil || row.KillRequested != want {
+			t.Errorf("%s kill requested = %+v (%v), want %v", id, row, err, want)
+		}
 	}
 }

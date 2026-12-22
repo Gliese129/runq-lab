@@ -22,7 +22,7 @@ func TestTaskLogGrepReturnsLastMatchesWithLineNumbers(t *testing.T) {
 	if err := os.WriteFile(log, []byte(b.String()), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	row := store.TaskRow{ID: "tk1", LogPath: log}
+	row := store.Run{ID: "tk1", LogPath: log}
 
 	got, err := taskLogGrepViaExec(context.Background(), rfs.NewLocalFS(), row, "loss|^DONE", 3)
 	if err != nil {
@@ -42,7 +42,7 @@ func TestTaskLogGrepReturnsLastMatchesWithLineNumbers(t *testing.T) {
 
 func TestTaskLogGrepMissingLogAndInvalidRegex(t *testing.T) {
 	ctx := context.Background()
-	missing := store.TaskRow{ID: "tk1", LogPath: filepath.Join(t.TempDir(), "absent.log")}
+	missing := store.Run{ID: "tk1", LogPath: filepath.Join(t.TempDir(), "absent.log")}
 	got, err := taskLogGrepViaExec(ctx, rfs.NewLocalFS(), missing, "x", 5)
 	if err != nil || len(got) != 0 {
 		t.Fatalf("missing log (pending task) should be empty, got %+v, %v", got, err)
@@ -52,11 +52,11 @@ func TestTaskLogGrepMissingLogAndInvalidRegex(t *testing.T) {
 	if err := os.WriteFile(log, []byte("a\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := taskLogGrepViaExec(ctx, rfs.NewLocalFS(), store.TaskRow{ID: "tk2", LogPath: log}, "(", 5); err == nil {
+	if _, err := taskLogGrepViaExec(ctx, rfs.NewLocalFS(), store.Run{ID: "tk2", LogPath: log}, "(", 5); err == nil {
 		t.Fatal("invalid regex should surface grep's error, not an empty result")
 	}
 	// Shell metacharacters are data, not shell.
-	if _, err := taskLogGrepViaExec(ctx, rfs.NewLocalFS(), store.TaskRow{ID: "tk2", LogPath: log}, "a'; touch /tmp/runq-pwn; '", 5); err != nil {
+	if _, err := taskLogGrepViaExec(ctx, rfs.NewLocalFS(), store.Run{ID: "tk2", LogPath: log}, "a'; touch /tmp/runq-pwn; '", 5); err != nil {
 		t.Fatalf("quoted pattern errored: %v", err)
 	}
 	if _, err := os.Stat("/tmp/runq-pwn"); err == nil {

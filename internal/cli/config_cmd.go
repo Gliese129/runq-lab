@@ -67,6 +67,7 @@ func runConfigAdd(cmd *cobra.Command, args []string) error {
 		if preset, err := config.HPCPreset(template); err == nil {
 			tc.SubmitTemplate = preset.SubmitTemplate
 			tc.SubmitIDRegex = preset.SubmitIDRegex
+			tc.DepsSeparator = preset.DepsSeparator
 			tc.StatusTemplate = preset.StatusTemplate
 			tc.StatusParser = preset.StatusParser
 			tc.StatusListTemplate = preset.StatusListTemplate
