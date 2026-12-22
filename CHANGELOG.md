@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.8.0 — 2026-12-22
 
 ### Breaking: flow files and the two-layer model
 
