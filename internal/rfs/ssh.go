@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -131,10 +132,14 @@ func sftpChannelLost(err error) bool {
 }
 
 // sftpHandleLost is sftpChannelLost for reads on an open file, where io.EOF is
-// just the end of the file.
+// just the end of the file. An OpenSSH channel is a process behind pipes: once
+// it is gone, a request fails writing to one (EPIPE), before the reader
+// notices the end.
 func sftpHandleLost(err error) bool {
-	return errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, sftp.ErrSSHFxConnectionLost)
+	return errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, sftp.ErrSSHFxConnectionLost) ||
+		errors.Is(err, os.ErrClosed) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET)
 }
+
 func (s *SSHFS) Stat(path string) (fs.FileInfo, error) {
 	return sftpOp(s, func(sc *sftp.Client) (fs.FileInfo, error) { return sc.Stat(path) })
 }

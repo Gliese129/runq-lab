@@ -60,6 +60,10 @@
 
 ### Fixed
 
+- A lost ssh connection that shows as a broken pipe is taken as lost: runq reconnects
+  instead of failing on the same dead connection.
+- The remote `runq` on a login node no longer loses an answer now and then: the end of it
+  could be cut off when the service closed the connection right after writing.
 - The best values of a view's table are bold, as its `highlight` asks; the mark was computed
   but never shown.
 - A run that began shows as running within about two minutes, without asking the

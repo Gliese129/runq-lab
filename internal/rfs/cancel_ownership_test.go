@@ -3,6 +3,9 @@ package rfs
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"os"
 	"testing"
 	"time"
 
@@ -179,6 +182,30 @@ func TestLostChannelOnDeadTransportReconnects(t *testing.T) {
 			t.Fatal("dead transport stayed published")
 		}
 	})
+}
+
+// Losing an OpenSSH channel can surface as a failed write to its process.
+// Unrecognized, the dead channel would stay in use and fail every request.
+func TestWritingToAGoneChannelProcessIsALoss(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close()
+	_, werr := w.Write([]byte("x"))
+	if werr == nil {
+		t.Fatal("writing to a pipe nobody reads succeeded")
+	}
+	_ = w.Close()
+	_, closed := w.Write([]byte("x"))
+	for _, err := range []error{werr, closed} {
+		if !sftpChannelLost(fmt.Errorf("failed to send packet: %w", err)) || !sftpHandleLost(err) {
+			t.Errorf("%v is not taken as a lost channel", err)
+		}
+	}
+	if sftpHandleLost(os.ErrNotExist) || sftpHandleLost(io.EOF) {
+		t.Error("an answer about a file is taken as a lost channel")
+	}
 }
 
 func TestChannelCloseEndsRequestsLeftBehind(t *testing.T) {

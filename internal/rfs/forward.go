@@ -626,11 +626,8 @@ else:
 }
 
 func forwardResponds(remote net.Conn) bool {
-	front, pump := net.Pipe()
-	conn := &deadlineConn{Conn: front, remote: remote, pump: pump}
+	conn := newDeadlineConn(remote)
 	defer conn.Close()
-	go func() { _, _ = io.Copy(pump, remote); _ = conn.Close() }()
-	go func() { _, _ = io.Copy(remote, pump); _ = conn.Close() }()
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	if _, err := io.WriteString(conn, "GET /api/v1/health HTTP/1.0\r\nHost: runq\r\n\r\n"); err != nil {
 		return false
