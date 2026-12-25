@@ -8,8 +8,9 @@ import (
 )
 
 type Store struct {
-	db        *sql.DB
-	taskLocks [taskLockShards]sync.Mutex
+	db              *sql.DB
+	taskLocks       [taskLockShards]sync.Mutex
+	checkpointClean sync.Map // run IDs reserved by WithCheckpointClean
 }
 
 // Open creates or opens the SQLite database at dbPath, configures it for

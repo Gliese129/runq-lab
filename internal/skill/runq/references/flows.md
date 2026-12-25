@@ -116,7 +116,8 @@ So:
   param to that row's `sweep:` entry rather than to `params:`.
 - After a code fix, name the runs whose results it changes:
   `runq draft --from fr-… --run tk-… --run tk-…` (failed ones are included anyway;
-  `--all` starts everything).
+  `--all` starts everything). The ids are those of that flow run, also when its cells have
+  run again since.
   To change the file as well, follow with `runq draft edit dr-… -f flow.yaml`; the
   named runs still run again.
 - `runq section move` moves a flow; set `section:` in the file to match.
@@ -128,9 +129,14 @@ cells and reasons, one sample command per step, jobs, checks — and tell the us
 arithmetic (`kl(2) × seed(3) = 6 train, × bench(2) = 12 eval; 10 reused`).
 `runq show dr-… --preview` prints the submit line and run.sh of the first run. Hand the
 researcher the `review` link when they should look before it runs; they can change the
-grouping there and submit. `runq submit dr-… --rev N` refuses if the draft changed
-since you read rev N. A draft lasts an hour without activity; drafting the file again
+grouping there and submit. A draft lasts an hour without activity; drafting the file again
 makes a new one.
+
+Submit with the revision you read, `runq submit dr-… --rev N`. A submit plans once more: more
+reuse than you saw is fine, but when it would start more runs, read other upstream runs, or
+use changed project or target settings (an upstream failed meanwhile, say), it submits nothing,
+updates the draft and gives it a new rev. Read it with `runq show dr-…`; submit the new rev when
+the change is what you want, and tell the researcher when it costs clearly more.
 
 The checks (preflight) run on every draft and submit and only warn about
 deterministic problems: a missing entry script or interpreter, an environment that does
@@ -178,9 +184,11 @@ steps:
 the same with 1 shard or 16. Let `votes.py` fall back to shard 0 of 1 when the variables
 are not set, and let `score.py` check that it got as many items as it expects.
 
+A cell whose shards all succeeded (or are on their way) is reused, whatever `--shard` says now.
 When some shards fail, `runq draft --from fr-…` (or drafting the file again with the same
 `--shard`) runs only those; the others stand, and `{{@votes}}` names the new ones and the
-ones that stand. With another number of shards the slices differ, so all of them run. The
+ones that stand. With another number of shards, or without the flag, the slices differ, so
+that cell runs again as a whole ("the shard count changed"). The
 same holds after a code fix: the shards that stand came from the old code, so when the fix
 changes their output, start them again with `--all` or name them with `--run`.
 

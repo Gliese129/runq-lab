@@ -3,7 +3,7 @@
     <div>{{ t('drafts.expired') }}</div>
     <code>runq draft {{ sourcePath || t('drafts.a_file') }}</code>
   </div>
-  <div v-else-if="res" class="draft-page">
+  <div v-else-if="res && !needsReload" class="draft-page">
     <header class="page-head">
       <div class="lead">
         <h1>{{ d.flow }}</h1>
@@ -19,6 +19,12 @@
         </button>
       </div>
     </header>
+
+    <div v-if="previous" class="revision" role="alert">
+      {{ t('drafts.conflict', { rev: d.rev }) }}
+      <span v-if="d.new !== previous.new">{{ t('drafts.changed_runs', { before: previous.new, after: d.new }) }}</span>
+      <span v-if="d.target !== previous.target">{{ t('drafts.changed_target', { from: previous.target, to: d.target }) }}</span>
+    </div>
 
     <!-- What needs a look before submitting; the passed checks as a count -->
     <div v-if="warnings.length || passed.length" class="checks">
@@ -108,7 +114,7 @@ import { useSnackbar } from '@/composables/useSnackbar'
 import AblationTable from '@/components/AblationTable.vue'
 import { NOTE_KEYS, keptShards, planBlocks, previewWarnings, schedulerJobs, type PlanBlock, type PlanLine } from '@/utils/draftPlan'
 import { tableNames } from '@/utils/flows'
-import type { DraftResult } from '@/types/api'
+import type { DraftResult, DraftView } from '@/types/api'
 
 /** A draft's page, reached only by its URL: read the plan, set how it is
  *  grouped into scheduler jobs, submit. The flow file is changed from the
@@ -127,6 +133,13 @@ const d = computed(() => res.value!.draft)
 const isGone = (e: unknown) => e instanceof ApiError && e.status === 404
 const goneNow = ref(false)
 const gone = computed(() => goneNow.value || isGone(query.error.value))
+const previous = ref<DraftView>()
+// An unsuccessful reload must not leave the rejected revision actionable.
+const needsReload = computed(() => previous.value && previous.value.rev === res.value?.draft.rev)
+watch(() => props.draftId, () => {
+  previous.value = undefined
+  goneNow.value = false
+})
 const sourcePath = computed(() => res.value?.draft.source_path ?? '')
 // Ask once more when its hour is over: the CLI may have touched it since.
 let timer = 0
@@ -177,20 +190,26 @@ function offline(): boolean {
   snack.error(t('status.offline_action'))
   return true
 }
-function failed(e: unknown) {
-  const err = e as ApiError
-  if (isGone(err)) { goneNow.value = true; return }
-  snack.error(err?.status === 409 ? t('drafts.conflict') : err?.message || t('common.error'))
-  if (err?.status === 409) void query.refetch()
+function failed(e: unknown, reviewed?: DraftView) {
+  if (reviewed && reviewed.id !== props.draftId) return
+  if (isGone(e)) { goneNow.value = true; return }
+  if (reviewed && e instanceof ApiError && e.code === 'changed') {
+    previous.value = reviewed
+    void query.refetch()
+    return
+  }
+  snack.error(e instanceof Error ? e.message : t('common.error'))
 }
 
 type Grouping = { shards?: Record<string, number>; pack?: Record<string, number> }
 async function putGroups(edit: Grouping) {
+  const reviewed = d.value
   working.value = true
   try {
-    qc.setQueryData(qk.draft(props.draftId), await draftsApi.regroup(props.draftId, d.value.rev, edit))
+    qc.setQueryData(qk.draft(reviewed.id), await draftsApi.regroup(reviewed.id, reviewed.rev, edit))
+    previous.value = undefined
     return true
-  } catch (e) { failed(e); return false } finally { working.value = false }
+  } catch (e) { failed(e, reviewed); return false } finally { working.value = false }
 }
 async function regroup(kind: 'shards' | 'pack', step: string, e: Event) {
   const input = e.target as HTMLInputElement
@@ -208,7 +227,8 @@ async function regroup(kind: 'shards' | 'pack', step: string, e: Event) {
 // needs a second look — warnings, or cells that already succeeded.
 async function submit() {
   if (busy.value || offline()) return
-  const label = t('drafts.submit_to', { n: d.value.new, target: d.value.target })
+  const reviewed = d.value
+  const label = t('drafts.submit_to', { n: reviewed.new, target: reviewed.target })
   const repeats = lines.value.filter((l) => l.repeats)
   if (warnings.value.length || repeats.length) {
     const names = blocks.value.flatMap((b) => {
@@ -220,17 +240,22 @@ async function submit() {
       body: [...warnings.value.map((w) => `? ${w.detail}`), ...(repeats.length ? [t('drafts.rerun_succeeded', { n: repeats.length }), ...names] : [])].join('\n'),
       confirmText: t('drafts.submit_anyway'),
     })
-    if (!ok) return
+    if (!ok || reviewed.id !== props.draftId || gone.value) return
+    // A reconnect can refresh this page while the confirmation is open.
+    if (reviewed.rev !== res.value?.draft.rev) {
+      previous.value = reviewed
+      return
+    }
   }
   submitting.value = true
   try {
-    const { project, rev, id } = d.value
+    const { project, rev, id } = reviewed
     const out = await draftsApi.submit(id, rev)
     void qc.invalidateQueries({ queryKey: qk.flowRuns })
     void qc.invalidateQueries({ queryKey: ['tables'] })
     void qc.invalidateQueries({ queryKey: ['table'] })
     await router.replace({ name: 'flow-run', params: { project, flowRunId: out.flow_run_id } })
-  } catch (e) { failed(e) } finally { submitting.value = false }
+  } catch (e) { failed(e, reviewed) } finally { submitting.value = false }
 }
 
 // Nothing is lost that the file can't rebuild: no confirm, and the command
@@ -251,6 +276,7 @@ async function discard() {
 .draft-page { display: flex; flex-direction: column; gap: 16px; }
 .mono { font-family: var(--font-mono); font-size: var(--fs-micro); line-height: 21px; }
 .faint { color: rgb(var(--v-theme-on-surface-variant)); font-weight: 400; }
+.revision { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 8px 12px; border-left: 3px solid rgb(var(--v-theme-warning)); background: rgb(var(--v-theme-warning), 0.1); }
 .checks { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; }
 .chip { font-size: var(--fs-meta); border-radius: var(--radius); background: rgb(var(--v-theme-on-surface), 0.05); }
 .chip.warn { background: rgb(var(--v-theme-warning), 0.14); }

@@ -24,6 +24,8 @@ step, then act or report; one retry is usually enough to tell a blip from a faul
 | `{{@ready}}: a join step has no directory` | a join is only for waiting | `after: ["@ready"]`, and name the step you read |
 | `no such run in project …` | `{{@tk-…}}` is in another project, or cleaned | pass a path as a param |
 | `section "x" does not exist …` | sections are created, not implied | `runq section create <project> x`, or fix `section:` |
+| `draft changed since you read it: …` on submit | the plan is not the one you read: more runs, other inputs or changed settings; nothing was submitted | `runq show dr-…`, then `runq submit dr-… --rev N` with the new rev if it is what you want |
+| `kept tk-… (fr-…): still in use by …` on a clean | unfinished work reads or reuses that run | leave it; clean again when that work is over |
 | `that draft is gone` | submitted, discarded, an hour idle, or the service restarted | `runq draft flow.yaml` again |
 | `kill stops a whole flow run, not one run` | kill takes `fr-…` | see whether the rest of the flow run can go too |
 | `N shared with fr-… keep going` after a kill | another flow run needs those runs, so they were left | usually right as it is; `--shared` stops them too, after asking the researcher |

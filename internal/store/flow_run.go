@@ -128,6 +128,46 @@ func (s *Store) ListFlowRuns(ctx context.Context, opt FlowRunListOptions) ([]Flo
 	return s.queryFlowRuns(ctx, strings.Join(where, " AND "), args...)
 }
 
+// MemberCount groups members by raw status and whether they were born in
+// this flow run. The backend decides how those statuses appear in a summary.
+type MemberCount struct {
+	Status string
+	New    bool
+	Count  int
+}
+
+// FlowRunMemberCounts reads only the columns a list needs. Count a reused
+// run in each flow run it belongs to, even across batches.
+func (s *Store) FlowRunMemberCounts(ctx context.Context, ids []string) (map[string][]MemberCount, error) {
+	out := make(map[string][]MemberCount, len(ids))
+	for batch := range slices.Chunk(ids, 500) {
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			args[i] = id
+		}
+		rows, err := s.db.QueryContext(ctx, `SELECT m.flow_run_id, r.status, r.flow_run_id = m.flow_run_id, COUNT(*)
+			FROM flow_run_members m JOIN runs r ON r.id = m.run_id
+			WHERE m.flow_run_id IN (?`+strings.Repeat(",?", len(batch)-1)+`)
+			GROUP BY 1, 2, 3`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id string
+			var c MemberCount
+			if err := rows.Scan(&id, &c.Status, &c.New, &c.Count); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[id] = append(out[id], c)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // TouchFlowRunRefreshedAt records that a reconcile pass completed for it.
 func (s *Store) TouchFlowRunRefreshedAt(ctx context.Context, id string, at time.Time) error {
 	_, err := s.db.ExecContext(ctx, "UPDATE flow_runs SET refreshed_at = ? WHERE id = ?", at.Unix(), id)
@@ -186,19 +226,28 @@ func (s *Store) RefreshFlowRun(ctx context.Context, id string, keepStatus bool) 
 			return "", nil, err
 		}
 	}
+	if err := writeFlowRunStatus(ctx, s.db, id, len(runs), status); err != nil {
+		return "", nil, err
+	}
+	return status, runs, nil
+}
+
+type flowRunStatusWriter interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func writeFlowRunStatus(ctx context.Context, db flowRunStatusWriter, id string, total int, status string) error {
 	var finished any
 	if IsTerminalFlowRunStatus(status) {
 		finished = time.Now().Unix()
 	}
 	// Live again (a provisional terminal revived): no longer finished and
 	// no longer archived — a hidden flow run must never hold live work.
-	if _, err := s.db.ExecContext(ctx, `UPDATE flow_runs SET total_runs = ?, status = ?,
+	_, err := db.ExecContext(ctx, `UPDATE flow_runs SET total_runs = ?, status = ?,
 		finished_at = CASE WHEN ? IS NULL THEN NULL ELSE COALESCE(finished_at, ?) END,
 		archived_at = CASE WHEN ? IS NULL THEN NULL ELSE archived_at END WHERE id = ?`,
-		len(runs), status, finished, finished, finished, id); err != nil {
-		return "", nil, err
-	}
-	return status, runs, nil
+		total, status, finished, finished, finished, id)
+	return err
 }
 
 // RefreshFlowRunsOfRun refreshes every flow run a run belongs to (its

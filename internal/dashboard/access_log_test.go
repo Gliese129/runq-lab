@@ -2,7 +2,10 @@ package dashboard
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -45,6 +48,31 @@ func TestAccessLogRecordsRoutePatternAndClient(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(lines[1]), &e); err != nil || e.Client != "cli" {
 		t.Fatalf("cli entry = %+v, %v", e, err)
+	}
+}
+
+func TestAccessLogInterruptions(t *testing.T) {
+	for _, tc := range []struct {
+		err   error
+		cause string
+	}{
+		{fmt.Errorf("read: %w", context.Canceled), "canceled"},
+		{context.DeadlineExceeded, "timeout"},
+		{errors.New("unrelated error mentioning context canceled"), ""},
+	} {
+		var buf bytes.Buffer
+		h := accessLogMiddleware(&buf, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeError(w, tc.err)
+		}))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/runs/private-id", nil))
+		var e accessEntry
+		if err := json.Unmarshal(buf.Bytes(), &e); err != nil {
+			t.Fatal(err)
+		}
+		if e.Cause != tc.cause || e.Status != w.Code || e.Status != http.StatusInternalServerError || strings.Contains(buf.String(), "private-id") {
+			t.Errorf("error %v logged as %+v", tc.err, e)
+		}
 	}
 }
 

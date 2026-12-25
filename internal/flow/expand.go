@@ -719,9 +719,11 @@ func (r *PlannedRun) Starts(shards int) int {
 func (p *Plan) Counts() (fresh, reused int) {
 	for _, r := range p.Runs {
 		if r.Decision == DecisionReuse {
-			reused++
+			reused += len(r.Reused)
 		} else {
-			fresh += r.Starts(r.Shards)
+			n := r.Starts(r.Shards)
+			fresh += n
+			reused += max(r.Shards, 1) - n // individual shards that stand
 		}
 	}
 	return fresh, reused

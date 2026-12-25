@@ -213,6 +213,8 @@ type TaskView struct {
 	// Capabilities.StateModel == "poll" before rendering.
 	ExternalID   string `json:"external_id,omitempty"`
 	StatusSource string `json:"status_source,omitempty"`
+	// Provisional marks a terminal result that later evidence can correct.
+	Provisional bool `json:"provisional"`
 	// SchedName is its scheduler job name: what qstat / squeue print.
 	SchedName string `json:"sched_name,omitempty"`
 	// RQ-74: verbatim failure evidence for pre-run failures (submit
@@ -404,9 +406,8 @@ type CleanResult struct {
 	// these files may still be on disk.
 	Failures []string `json:"failures,omitempty"`
 
-	// Skipped are selected tasks left alone because, when the clean came
-	// to act on them, they were no longer inactive (reconciliation moved
-	// them back to running, a retry requeued them) or had changed owner.
+	// Skipped are selected tasks kept at preview or deletion because
+	// they are still in use, unsettled, or have changed since selection.
 	Skipped []CleanSkip `json:"skipped,omitempty"`
 }
 

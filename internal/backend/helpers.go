@@ -49,28 +49,49 @@ func readTooOld(live bool, refreshedAt *int64) bool {
 func countRuns(runs []store.Run) TaskCountGroup {
 	counts := TaskCountGroup{}
 	for _, r := range runs {
-		counts.Total++
-		switch r.Status {
-		case "pending", "paused":
-			counts.Pending++
-		case "running", "submitting":
-			counts.Running++
-		case "unknown":
-			counts.Unknown++
-		case "success":
-			counts.Completed++
-		case "failed":
-			counts.Failed++
-		case "killed":
-			counts.Failed++
-			counts.Killed++
-		}
+		counts.add(r.Status, 1)
 	}
 	return counts
 }
 
+func (counts *TaskCountGroup) add(status string, n int) {
+	counts.Total += n
+	switch status {
+	case "pending", "paused":
+		counts.Pending += n
+	case "running", "submitting":
+		counts.Running += n
+	case "unknown":
+		counts.Unknown += n
+	case "success":
+		counts.Completed += n
+	case "failed":
+		counts.Failed += n
+	case "killed":
+		counts.Failed += n
+		counts.Killed += n
+	}
+}
+
 // BuildFlowRunSummary renders a flow run with its member runs.
 func BuildFlowRunSummary(fr store.FlowRun, runs []store.Run) FlowRunSummary {
+	out := flowRunHeader(fr)
+	for _, r := range runs {
+		out.addMembers(r.Status, r.FlowRunID == fr.ID, 1)
+	}
+	return out
+}
+
+func (s *FlowRunSummary) addMembers(status string, bornHere bool, n int) {
+	s.Tasks.add(status, n)
+	if bornHere {
+		s.New += n
+	} else {
+		s.Reused += n
+	}
+}
+
+func flowRunHeader(fr store.FlowRun) FlowRunSummary {
 	var refreshedAt, finishedAt *int64
 	if fr.RefreshedAt != nil {
 		ts := fr.RefreshedAt.Unix()
@@ -86,22 +107,14 @@ func BuildFlowRunSummary(fr store.FlowRun, runs []store.Run) FlowRunSummary {
 	if refreshedAt != nil {
 		lastRead = *refreshedAt
 	}
-	out := FlowRunSummary{
+	return FlowRunSummary{
 		Stale: readTooOld(!store.IsTerminalFlowRunStatus(fr.Status), &lastRead),
 		ID:    fr.ID, Project: fr.ProjectName, Flow: fr.Flow, Seq: fr.Seq,
 		Section: sectionOrUnsorted(fr.Section), Status: fr.Status, Target: fr.Target,
 		Note: fr.Note, ParentFR: fr.ParentFR, Archived: fr.ArchivedAt != nil,
-		CreatedAt: fr.CreatedAt.Unix(), Tasks: countRuns(runs),
+		CreatedAt:   fr.CreatedAt.Unix(),
 		RefreshedAt: refreshedAt, FinishedAt: finishedAt,
 	}
-	for _, r := range runs {
-		if r.FlowRunID == fr.ID {
-			out.New++
-		} else {
-			out.Reused++
-		}
-	}
-	return out
 }
 
 // flowRunSummaries renders flow runs with their members.
@@ -110,13 +123,16 @@ func flowRunSummaries(ctx context.Context, st *store.Store, frs []store.FlowRun)
 	for i, fr := range frs {
 		ids[i] = fr.ID
 	}
-	out := make([]FlowRunSummary, 0, len(frs))
-	for _, fr := range frs {
-		runs, err := st.FlowRunRuns(ctx, fr.ID)
-		if err != nil {
-			return nil, err
+	counts, err := st.FlowRunMemberCounts(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]FlowRunSummary, len(frs))
+	for i, fr := range frs {
+		out[i] = flowRunHeader(fr)
+		for _, c := range counts[fr.ID] {
+			out[i].addMembers(c.Status, c.New, c.Count)
 		}
-		out = append(out, BuildFlowRunSummary(fr, runs))
 	}
 	return out, nil
 }
@@ -535,6 +551,7 @@ func buildTaskView(task store.Run, files bool) TaskView {
 	if files {
 		artifacts = readTaskArtifacts(task.TaskDir)
 	}
+	settled := task.Settled(time.Now())
 	view := TaskView{
 		ID:            task.ID,
 		FlowRunID:     task.FlowRunID,
@@ -548,7 +565,8 @@ func buildTaskView(task store.Run, files bool) TaskView {
 		Project:       task.ProjectName,
 		Target:        task.Target,
 		Status:        task.Status,
-		KillRequested: task.KillRequested && !task.Settled(time.Now()),
+		KillRequested: task.KillRequested && !settled,
+		Provisional:   store.IsTerminalTaskStatus(task.Status) && !settled,
 		Params:        params,
 		Metrics:       artifacts.Metrics,
 		CurrentStep:   artifacts.CurrentStep,

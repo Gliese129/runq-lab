@@ -150,6 +150,21 @@ func TestSubmitTUIReplansAnExpiredDraft(t *testing.T) {
 	}
 }
 
+func TestSubmitTUIRequiresAnotherKeyAfterRevisionChange(t *testing.T) {
+	s := newTestService(t)
+	x := newTUI(t, s, testFlow, "sq")
+	key := x.ui.key
+	x.ui.key = func() (byte, error) {
+		if len(x.keys) == 2 {
+			s.ok("draft", "edit", x.ui.draft.Draft.ID, "--shard", "prep=2")
+		}
+		return key()
+	}
+	out := x.run(t)
+	mustContain(t, out, "rev 1", "review the updated plan", "rev 2", "10 to run", "nothing submitted")
+	mustContain(t, s.ok("ps"), "no flow runs")
+}
+
 // An edit of the file's project: counts, unless -p or [p] chose one.
 func TestSubmitTUIProjectComesFromTheFile(t *testing.T) {
 	s := newTestService(t)

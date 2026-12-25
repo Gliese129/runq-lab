@@ -81,6 +81,130 @@ func TestExecDeadlineSparesOtherSessions(t *testing.T) {
 	})
 }
 
+// A lost Start acknowledgement is still an unknown outcome. User cancellation
+// must not turn that outcome into a connection failure.
+func TestCancellationDuringStartIsNotFailedContact(t *testing.T) {
+	f := newFaultSSH(t)
+	f.mode.Store(faultExecAck)
+	fs := NewSSHFS(f.cfg)
+	defer fs.Close()
+	var log contactLog
+	fs.SetContactObserver(log.observe)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { _, _, _, err := fs.Exec(ctx, "submit-once"); result <- err }()
+	waitForCommand(t, f)
+	cancel()
+	if err := <-result; !errors.Is(err, ErrExecInterrupted) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected unknown outcome and cancellation: %v", err)
+	}
+	if got := log.all(); len(got) != 0 || f.execRequests.Load() != 1 {
+		t.Fatalf("cancelled start changed contact or replayed: log=%v executions=%d", got, f.execRequests.Load())
+	}
+}
+
+func waitForCommand(t *testing.T, f *faultSSH) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for f.execRequests.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("command never arrived")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// Cancelling or closing a stream must release its session even if the reader
+// stopped partway through a line. A blocked local pipe says nothing about SSH.
+func TestCancelledStreamReleasesUnreadOutput(t *testing.T) {
+	run := func(t *testing.T, fs *SSHFS, closeReader bool) {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		var log contactLog
+		fs.SetContactObserver(log.observe)
+		stream, err := fs.ExecStream(ctx, testStreamCommand)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Close()
+		old := currentTransport(fs)
+		var first [1]byte
+		if _, err := io.ReadFull(stream, first[:]); err != nil {
+			t.Fatal(err)
+		}
+		if closeReader {
+			_ = stream.Close()
+		} else {
+			cancel()
+		}
+		deadline := time.Now().Add(time.Second)
+		for len(fs.conn.sessionSem) != 0 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if len(fs.conn.sessionSem) != 0 || currentTransport(fs) != old {
+			t.Fatal("unread output held a session slot or replaced its transport")
+		}
+		if got := log.all(); len(got) != 0 {
+			t.Fatalf("ending the stream changed reachability: %v", got)
+		}
+	}
+	bothTransports(t, func(t *testing.T, _ *faultSSH, fs *SSHFS) {
+		t.Run("cancel", func(t *testing.T) { run(t, fs, false) })
+		t.Run("close", func(t *testing.T) { run(t, fs, true) })
+	})
+}
+
+func TestStreamCloseAfterEOFPreservesContact(t *testing.T) {
+	bothTransports(t, func(t *testing.T, _ *faultSSH, fs *SSHFS) {
+		contact := make(chan error, 1)
+		fs.SetContactObserver(func(_ uint64, err error) { contact <- err })
+		stream, err := fs.ExecStream(t.Context(), "true")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = io.Copy(io.Discard, stream)
+		_ = stream.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-contact:
+			if err != nil {
+				t.Fatalf("completed stream reported failed contact: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("closing a completed stream lost the remote verdict")
+		}
+	})
+}
+
+// Force cancellation in the narrow interval after Start and before Wait.
+// The remote command was accepted but never returned an exit status.
+func TestCancellationBetweenStartAndWaitHasUnknownOutcome(t *testing.T) {
+	bothTransports(t, func(t *testing.T, f *faultSSH, fs *SSHFS) {
+		sess, client, release, err := fs.conn.newSession(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		defer sess.Close()
+		if err := sess.Start(testHangCommand); err != nil {
+			t.Fatal(err)
+		}
+		waitForCommand(t, f)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		code, err := fs.conn.waitCommand(ctx, client, sess)
+		if code != -1 || !errors.Is(err, ErrExecInterrupted) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("command lost its verdict: code=%d err=%v", code, err)
+		}
+		if currentTransport(fs) != client || f.execRequests.Load() != 1 {
+			t.Fatal("interruption replaced the transport or changed the number of submissions")
+		}
+	})
+}
+
 func TestSFTPDeadlineSparesOtherRequests(t *testing.T) {
 	bothTransports(t, func(t *testing.T, _ *faultSSH, fs *SSHFS) {
 		if _, err := fs.Home(); err != nil {

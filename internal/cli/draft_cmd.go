@@ -156,7 +156,7 @@ func showDraftResult(cmd *cobra.Command, d backend.Drafter, res *backend.DraftRe
 	if url != "" {
 		fmt.Printf("%s %s\n", padRight("review", 9), url)
 	}
-	fmt.Printf("%s runq submit %s\n", padRight("next", 9), res.Draft.ID)
+	fmt.Printf("%s runq submit %s --rev %d\n", padRight("next", 9), res.Draft.ID, res.Draft.Rev)
 	return nil
 }
 
@@ -173,11 +173,8 @@ func withDrafter(cmd *cobra.Command, fn func(backend.Drafter) error) error {
 }
 
 func draftError(err error) error {
-	switch {
-	case errors.Is(err, backend.ErrDraftGone):
+	if errors.Is(err, backend.ErrDraftGone) {
 		return errGone{err}
-	case errors.Is(err, backend.ErrDraftConflict):
-		return fmt.Errorf("%w; look at it again with runq show dr-…", err)
 	}
 	return err
 }

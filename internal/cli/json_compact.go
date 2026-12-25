@@ -90,6 +90,8 @@ type runJSON struct {
 	ShardCount    int                `json:"shard_count,omitempty"`
 	Role          string             `json:"role,omitempty"`
 	Status        string             `json:"status"`
+	StatusSource  string             `json:"status_source,omitempty"`
+	Provisional   bool               `json:"provisional,omitempty"`
 	KillRequested bool               `json:"kill_requested,omitempty"`
 	CurrentStep   *int               `json:"current_step,omitempty"`
 	Metrics       map[string]float64 `json:"metrics,omitempty"`
@@ -109,6 +111,7 @@ type runJSON struct {
 func compactRun(t backend.TaskView) runJSON {
 	r := runJSON{ID: t.ID, Step: t.Step, ExperimentID: t.ExperimentID, Table: t.Table, Cell: t.Cell, Version: t.Version,
 		Role: t.Role, Status: t.Status, KillRequested: t.KillRequested,
+		StatusSource: t.StatusSource, Provisional: t.Provisional,
 		CurrentStep: t.CurrentStep, Metrics: t.Metrics, StartedAt: t.StartedAt, FinishedAt: t.FinishedAt,
 		QueueSec: t.QueueSec, SchedulerSec: t.SchedulerSec, ElapsedSec: t.ElapsedSec, ExitCode: t.ExitCode,
 		RefreshedAt: t.RefreshedAt, Stale: t.Stale, URL: t.URL}

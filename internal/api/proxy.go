@@ -171,7 +171,7 @@ func (p *Proxy) ListFlowRuns(ctx context.Context, projectScope string) ([]backen
 	return p.listFlowRuns(ctx, projectScope, 0)
 }
 
-// ListAllFlowRuns is ListFlowRuns without its limit (the newest 200).
+// ListAllFlowRuns includes the older, inactive history too.
 func (p *Proxy) ListAllFlowRuns(ctx context.Context, projectScope string) ([]backend.FlowRunSummary, error) {
 	return p.listFlowRuns(ctx, projectScope, 1_000_000)
 }
@@ -180,6 +180,8 @@ func (p *Proxy) listFlowRuns(ctx context.Context, projectScope string, limit int
 	q := url.Values{"steps": {"live"}} // the folded steps say how many runs wait for an upstream
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))
+	} else {
+		q.Set("include_active", "1")
 	}
 	if projectScope != "" {
 		q.Set("project", projectScope)

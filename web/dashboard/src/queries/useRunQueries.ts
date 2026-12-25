@@ -25,6 +25,7 @@ export function useRunQuery(id: MaybeRefOrGetter<string>, flowRunId?: MaybeRefOr
     },
     refetchInterval: (q) => {
       const r = q.state.data
+      if (r?.provisional) return 30_000
       if (!isActiveRun(r)) return false
       return (r!.capabilities ?? config.capabilitiesFor(r!.target)).state_model === 'poll' ? 30_000 : 3_000
     },

@@ -264,7 +264,9 @@
   "sections.new_placeholder": "分区名",
   "sections.moved": "已移到 {section}",
   "drafts.discard": "丢弃",
-  "drafts.conflict": "草稿在别处改过 · 已重新读取",
+  "drafts.conflict": "计划已变更，请核对第 {rev} 版后再提交。",
+  "drafts.changed_runs": "新跑任务 {before} → {after}",
+  "drafts.changed_target": "目标 {from} → {to}",
   "views.default_views": "按结果表",
   "views.metric": "指标",
   "views.better_higher": "越大越好",
@@ -450,6 +452,8 @@
   "run.tab_params": "参数 & 命令",
   "run.job_n": "作业 {n}",
   "run.sched_job": "调度器作业",
+  "run.inferred": "推断结果",
+  "run.provisional": "待确认",
   "run.sched_name": "作业名",
   "run.sched_state": "调度器状态",
   "run.shard": "分片",
@@ -488,5 +492,6 @@
   "run.metrics_all": "全部指标",
   "run.metrics_hint": "最新值 · 点一下画曲线",
   "drafts.note_shard_gone": "有分片被删了",
+  "drafts.note_shard_changed": "分片数变了",
   "drafts.shards_again": "{all} 片里补跑 {n} 片"
 }

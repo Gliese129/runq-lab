@@ -170,13 +170,21 @@ type waitResult struct {
 	Counts      map[string]int `json:"counts"`         // watched runs by status
 	max         time.Duration
 	all         []waitRunJSON
+	unmet       bool // finished without reaching --until
 }
 
 type waitRunJSON struct {
-	ID          string `json:"id"`
-	Step        string `json:"step,omitempty"` // the flow step it belongs to
-	Status      string `json:"status"`
-	CurrentStep *int   `json:"current_step,omitempty"` // the training step it reported
+	ID           string `json:"id"`
+	Step         string `json:"step,omitempty"` // the flow step it belongs to
+	Status       string `json:"status"`
+	StatusSource string `json:"status_source,omitempty"`
+	Provisional  bool   `json:"provisional,omitempty"`
+	CurrentStep  *int   `json:"current_step,omitempty"` // the training step it reported
+}
+
+func waitRun(t backend.TaskView) waitRunJSON {
+	return waitRunJSON{ID: t.ID, Step: t.Step, Status: t.Status, CurrentStep: t.CurrentStep,
+		StatusSource: t.StatusSource, Provisional: t.Provisional}
 }
 
 // waiter polls fetch until an outcome or the budget runs out. now/after
@@ -334,13 +342,20 @@ func (w waiter) checkStillWatched(cur []backend.TaskView) error {
 func (w waiter) result(outcome string, start time.Time, cur, hit []backend.TaskView, matched []string) *waitResult {
 	at := w.now()
 	res := &waitResult{Outcome: outcome, Matched: matched, max: w.max, Counts: map[string]int{},
+		unmet:     outcome == "finished" && len(w.conds) != 0,
 		WaitedSec: int64(at.Sub(start).Round(time.Second) / time.Second), LastRefresh: refreshOf(cur)}
 	for _, t := range cur {
 		res.Counts[t.Status]++
-		res.all = append(res.all, waitRunJSON{ID: t.ID, Step: t.Step, Status: t.Status, CurrentStep: t.CurrentStep})
+		row := waitRun(t)
+		res.all = append(res.all, row)
+		// Already finished at the first read: no transition to report, but
+		// a guessed outcome still needs to be visible next to the counts.
+		if outcome == "finished" && len(hit) == 0 && (t.Provisional || t.StatusSource == "inferred") {
+			res.Runs = append(res.Runs, row)
+		}
 	}
 	for _, t := range hit {
-		res.Runs = append(res.Runs, waitRunJSON{ID: t.ID, Step: t.Step, Status: t.Status, CurrentStep: t.CurrentStep})
+		res.Runs = append(res.Runs, waitRun(t))
 	}
 	return res
 }
@@ -571,7 +586,7 @@ func (r *waitResult) print(w io.Writer) {
 		if t.Step != "" {
 			line += " " + t.Step
 		}
-		line += " " + utils.StatusColor(t.Status)
+		line += " " + runStatus(t.Status, t.StatusSource, t.Provisional)
 		if t.CurrentStep != nil {
 			line += fmt.Sprintf(" step %d", *t.CurrentStep)
 		}
@@ -601,7 +616,7 @@ func (r *waitResult) line() string {
 		}
 	case "finished":
 		head = fmt.Sprintf("finished after %s", waited)
-		if len(r.Runs) > 0 {
+		if r.unmet {
 			head = fmt.Sprintf("finished without reaching the condition after %s", waited)
 		}
 	case "changed":

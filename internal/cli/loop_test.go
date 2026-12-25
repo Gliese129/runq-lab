@@ -239,6 +239,26 @@ func mustLack(t *testing.T, out string, unwanted ...string) {
 	}
 }
 
+func TestSubmitChangedPlanRequiresReviewedRevision(t *testing.T) {
+	s := newTestService(t)
+	file := s.write(filepath.Join(t.TempDir(), "lang.yaml"), testFlow)
+	first := find(t, s.ok("draft", file), `dr-[0-9a-f]+`)
+	s.ok("submit", first)
+	s.setStatus("success", "1=1")
+	s.write(file, testFlow+"  probe: {command: echo}\n")
+	out := s.ok("draft", file)
+	mustContain(t, out, "1 to run, 9 reused")
+	id := find(t, out, `dr-[0-9a-f]+`)
+	s.setStatus("failed", "step='prep'")
+	s.fails("runq show "+id, "submit", id)
+	s.fails("--rev 2", "submit", id, "--rev", "1")
+	s.fails("--rev 2", "submit", id)
+	mustContain(t, s.ok("show", id), "10 to run, 0 reused", "runq submit "+id+" --rev 2")
+	receipt := s.ok("submit", id, "--rev", "2")
+	mustContain(t, receipt, "10 runs started")
+	mustContain(t, s.ok("submit", id, "--rev", "2"), "already submitted "+find(t, receipt, `fr-[0-9a-f]+`))
+}
+
 // draft → submit → ps → show → draft --from → kill, as docs teach it.
 func TestTheLoop(t *testing.T) {
 	s := newTestService(t)

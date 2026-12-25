@@ -42,24 +42,34 @@ type PriorShard struct {
 	Count  int
 }
 
+// split uses the recorded count even if clean removed some shards.
+// Older histories may only record the execution's run IDs.
+func (e *PriorExec) split() int {
+	if len(e.Shards) > 0 && e.Shards[0].Count > 0 {
+		return e.Shards[0].Count
+	}
+	return len(e.RunIDs)
+}
+
 // whole reports whether every shard is still there (runq clean may have
 // taken some).
 func (e *PriorExec) whole() bool {
-	return len(e.Shards) == 0 || len(e.Shards) >= e.Shards[0].Count
+	n := e.split()
+	return len(e.RunIDs) == n && (len(e.Shards) == 0 || len(e.Shards) == n)
 }
 
 // keep lists, by index, the shards that can stand while the others run
 // again ("" = runs again); nil when the split is another one or none can.
-func (e *PriorExec) keep(shards int, fresh map[string]bool) []string {
-	if shards < 2 {
+func (e *PriorExec) keep(shards int, fresh []bool) []string {
+	if shards < 2 || (len(fresh) > 0 && len(fresh) != shards) {
 		return nil
 	}
 	out, any := make([]string, shards), false
 	for _, s := range e.Shards {
-		if s.Count != shards || s.Index >= shards {
+		if s.Count != shards || s.Index < 0 || s.Index >= shards {
 			return nil
 		}
-		if Reusable(s.Status) && !fresh[s.RunID] {
+		if Reusable(s.Status) && (len(fresh) == 0 || !fresh[s.Index]) {
 			out[s.Index], any = s.RunID, true
 		}
 	}
@@ -77,9 +87,11 @@ type History interface {
 
 // DecideOptions steer reuse.
 type DecideOptions struct {
-	// Fresh names earlier runs that must run again (rerun tk-…): an
-	// execution holding one is never reused.
-	Fresh map[string]bool
+	// All bypasses history, including partially reusable shards.
+	All bool
+	// Fresh selects logical runs to repeat, by identity and shard index
+	// in the source flow run. Later executions have different run IDs.
+	Fresh map[Identity][]bool
 	// Shards is how many runs each step's run is split into. An execution
 	// split the same way runs only its missing shards again.
 	Shards map[string]int
@@ -94,6 +106,7 @@ const (
 	NoteUpstreamNew     = "上游新跑"
 	NoteRerun           = "重跑"
 	NoteShardGone       = "有分片被删了"
+	NoteShardChanged    = "分片数变了"
 )
 
 // Reusable reports whether an execution in this status can stand for a
@@ -109,20 +122,30 @@ func Reusable(status string) bool {
 // Decide marks each run of the plan new or reused, in dependency order. A
 // run is reused when an earlier execution has its identity, the same
 // command template and the same upstream runs, and succeeded or still
-// runs; infra and external params do not take part. A run whose upstream
-// runs anew, be it one shard of it, runs anew.
+// runs; infra and external params do not take part. How it was split does
+// not matter while the whole of it stands: the split is not in the flow
+// file, so leaving the flag out must not repeat finished work. When some of
+// it has to run again under another split, all of it does: the slices
+// differ. A run whose upstream runs anew, be it one shard of it, runs anew.
 func Decide(p *Plan, h History, opt DecideOptions) error {
 	for _, r := range p.Runs {
 		r.Decision, r.Reused, r.Kept, r.ReusedStatus, r.Note = DecisionNew, nil, nil, "", ""
+		r.Shards = max(1, opt.Shards[r.Step])
 		ups, ok := resolvedUpstreams(p, r)
 		if !ok {
 			r.Note = NoteUpstreamNew
 			continue
 		}
+		if opt.All {
+			r.Note = NoteRerun
+			continue
+		}
 		if h == nil {
 			continue
 		}
-		execs, err := h.Executions(IdentityOf(r))
+		identity := IdentityOf(r)
+		fresh := opt.Fresh[identity]
+		execs, err := h.Executions(identity)
 		if err != nil {
 			return err
 		}
@@ -142,12 +165,15 @@ func Decide(p *Plan, h History, opt DecideOptions) error {
 				r.Note = NoteUpstreamChanged
 			}
 		case match == nil:
-		case anyIn(match.RunIDs, opt.Fresh):
+		case len(fresh) > 0:
 			r.Note = NoteRerun
 		case Reusable(match.Status) && match.whole():
 			r.Decision = DecisionReuse
 			r.Reused = append([]string(nil), match.RunIDs...)
 			r.ReusedStatus = match.Status
+			r.Shards = len(r.Reused)
+		case match.split() != r.Shards:
+			r.Note = NoteShardChanged
 		case match.Status == "killed":
 			r.Note = NoteKilled
 		case match.Status == "failed":
@@ -156,7 +182,7 @@ func Decide(p *Plan, h History, opt DecideOptions) error {
 			r.Note = NoteShardGone
 		}
 		if match != nil && r.Decision == DecisionNew {
-			r.Kept = match.keep(opt.Shards[r.Step], opt.Fresh)
+			r.Kept = match.keep(r.Shards, fresh)
 		}
 	}
 	return nil
@@ -195,13 +221,4 @@ func uniqueSorted(in []string) []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-func anyIn(ids []string, set map[string]bool) bool {
-	for _, id := range ids {
-		if set[id] {
-			return true
-		}
-	}
-	return false
 }

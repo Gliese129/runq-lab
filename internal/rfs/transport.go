@@ -2,10 +2,11 @@ package rfs
 
 import (
 	"context"
-	"golang.org/x/crypto/ssh"
 	"io"
 	"net"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 )
 
 // dialSSH bounds TCP and the entire SSH handshake, not just TCP connect.
@@ -79,6 +80,18 @@ func sshCall[T any](ctx context.Context, client *sshTransport, fn func() (T, err
 		var zero T
 		return zero, ctx.Err()
 	}
+}
+
+// probe is owned by the transport manager. Even a negative reply to an
+// unsupported keepalive proves contact. Only a transport error means loss.
+func (c *sshTransport) probe(parent context.Context) error {
+	ctx, cancel := context.WithTimeout(parent, livenessTimeout)
+	defer cancel()
+	_, err := sshCall(ctx, c, func() (bool, error) {
+		ok, _, err := c.SendRequest("keepalive@runq", true, nil)
+		return ok, err
+	})
+	return err
 }
 
 // Some VPN/user-space TCP bridges reject large Write calls instead of

@@ -320,7 +320,7 @@ func TestDecideReusesSameParamsSameUpstream(t *testing.T) {
 	}
 
 	// Rerunning tk-a1 explicitly makes train#1 new, and eval#1 behind it.
-	p2 := decided(t, reuseFlow, h, DecideOptions{Fresh: map[string]bool{"tk-a1": true}})
+	p2 := decided(t, reuseFlow, h, DecideOptions{Fresh: map[Identity][]bool{idOf(p0, "train#1"): {true}}})
 	if r := p2.Run("train#1"); r.Decision != DecisionNew || r.Note != NoteRerun {
 		t.Errorf("train#1 = %s %q", r.Decision, r.Note)
 	}
@@ -427,14 +427,14 @@ func TestDecideKeepsTheShardsThatStand(t *testing.T) {
 		"nothing stands":    {history("failed", "failed", "killed"), DecideOptions{Shards: split}, ""},
 		"another split":     {history("success", "failed", "success"), DecideOptions{Shards: map[string]int{"train": 4}}, ""},
 		"no split":          {history("success", "failed", "success"), DecideOptions{}, ""},
-		"everything again":  {history("success", "failed", "success"), DecideOptions{Shards: split, Fresh: map[string]bool{"tk-a0": true, "tk-a1": true, "tk-a2": true}}, ""},
-		"one shard by name": {history("success", "success", "success"), DecideOptions{Shards: split, Fresh: map[string]bool{"tk-a2": true}}, "tk-a0,tk-a1,"},
+		"everything again":  {history("success", "failed", "success"), DecideOptions{Shards: split, All: true}, ""},
+		"one shard by name": {history("success", "success", "success"), DecideOptions{Shards: split, Fresh: map[Identity][]bool{idOf(p0, "train#1"): {false, false, true}}}, "tk-a0,tk-a1,"},
 	} {
 		p := decided(t, reuseFlow, c.h, c.opt)
 		if r := p.Run("train#1"); r.Decision != DecisionNew || strings.Join(r.Kept, ",") != c.kept {
 			t.Errorf("%s: %s kept %q", name, r.Decision, r.Kept)
 		}
-		if e := p.Run("eval#1"); e.Note != NoteUpstreamNew {
+		if e := p.Run("eval#1"); e.Decision != DecisionNew || e.Note != NoteUpstreamNew {
 			t.Errorf("%s: eval#1 reads a new shard, note %q", name, e.Note)
 		}
 	}
@@ -444,5 +444,29 @@ func TestDecideKeepsTheShardsThatStand(t *testing.T) {
 	e.Status, e.Shards = "success", e.Shards[:2]
 	if r := decided(t, reuseFlow, h, DecideOptions{Shards: split}).Run("train#1"); r.Note != NoteShardGone || r.Starts(3) != 1 {
 		t.Errorf("a deleted shard: %+v", r)
+	}
+}
+
+func TestDecideAnotherSplit(t *testing.T) {
+	p := mustExpand(t, reuseFlow)
+	for _, ids := range [][]string{{"tk-0"}, {"tk-0", "tk-1"}} {
+		h := fakeHistory{
+			idOf(p, "prep#1"): {{RunIDs: ids, Status: "success", Template: "prep"}},
+		}
+		// Older histories may record the run ids alone.
+		split := map[string]int{"prep": len(ids)}
+		same := decided(t, reuseFlow, h, DecideOptions{Shards: split}).Run("prep#1")
+		if same.Decision != DecisionReuse || len(same.Reused) != len(ids) {
+			t.Fatalf("same split of %d = %+v", len(ids), same)
+		}
+		split["prep"]++
+		if whole := decided(t, reuseFlow, h, DecideOptions{Shards: split}).Run("prep#1"); whole.Decision != DecisionReuse || whole.Shards != len(ids) {
+			t.Fatalf("a finished split of %d was not reused: %+v", len(ids), whole)
+		}
+		h[idOf(p, "prep#1")][0].Status = "failed"
+		more := decided(t, reuseFlow, h, DecideOptions{Shards: split}).Run("prep#1")
+		if more.Decision != DecisionNew || more.Note != NoteShardChanged || more.Starts(more.Shards) != len(ids)+1 {
+			t.Fatalf("changed split of %d = %+v", len(ids), more)
+		}
 	}
 }

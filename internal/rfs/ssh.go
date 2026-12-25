@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 
 	"github.com/pkg/sftp"
 )
@@ -270,6 +269,21 @@ func (s *SSHFS) DialUnix(ctx context.Context, path string) (net.Conn, error) {
 
 // ── Command ─────────────────────────────────────────────────────────────────
 
+// A deadline can win the race with a successful Start. In that case ownCall
+// has stopped the session, but we still own Wait and its output writers.
+func (c *sshConn) startCommand(ctx context.Context, client *sshTransport, sess *sshSession, command string, abort func()) error {
+	setup, stop := context.WithTimeout(ctx, c.timeout())
+	defer stop()
+	started, err := ownCall(setup, c, client, abort, func() (bool, error) {
+		err := sess.Start(command)
+		return err == nil, err
+	})
+	if started && err != nil {
+		_, _ = settleCall(setup, c, client, nil, func() (bool, error) { return true, sess.Wait() })
+	}
+	return err
+}
+
 // Exec runs a remote command via an SSH session and returns stdout, stderr,
 // and the exit code. A non-zero exit is NOT a Go error; transport failures
 // are. ctx ending closes this session only (the remote command gets EOF/HUP);
@@ -298,36 +312,39 @@ func (s *SSHFS) Exec(parent context.Context, cmd string, args ...string) (stdout
 	sess.Stdout = &sob
 	sess.Stderr = &seb
 
-	closeSession := func() { _ = sess.Close() }
-
-	// Losing Start acknowledgement can also hide an accepted command. A Wait failure that is not an ExitError means the command DID
-	// start but its verdict was lost (connection dropped mid-flight, session
-	// closed by ctx): callers that submit work must NOT retry on that — the
-	// remote side effect may exist. ErrExecInterrupted marks this class.
-	setup, stop := context.WithTimeout(ctx, s.conn.timeout())
-	_, serr := ownCall(setup, s.conn, client, closeSession, func() (bool, error) { return true, sess.Start(buildCmdLine(cmd, args)) })
-	stop()
-	if serr != nil {
-		return sob.Bytes(), seb.Bytes(), -1, fmt.Errorf("%w: start acknowledgement lost: %v", ErrExecInterrupted, serr)
+	// Losing the Start acknowledgement can hide an accepted submission.
+	if err := s.conn.startCommand(ctx, client, sess, buildCmdLine(cmd, args), func() { _ = sess.Close() }); err != nil {
+		// Preserve cancellation for contact accounting, but never expose a
+		// local executable's path error as a remote filesystem verdict.
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return sob.Bytes(), seb.Bytes(), -1, fmt.Errorf("%w: start acknowledgement lost: %w", ErrExecInterrupted, err)
+		}
+		return sob.Bytes(), seb.Bytes(), -1, fmt.Errorf("%w: start acknowledgement lost: %v", ErrExecInterrupted, err)
 	}
-	type verdict struct{ err error }
-	v, ctxErr := ownCall(ctx, s.conn, client, closeSession, func() (verdict, error) { return verdict{sess.Wait()}, nil })
+	exitCode, err = s.conn.waitCommand(ctx, client, sess)
+	return sob.Bytes(), seb.Bytes(), exitCode, err
+}
 
-	so, se := sob.Bytes(), seb.Bytes()
+// A remote verdict is authoritative even if cancellation raced with it. A
+// command without a verdict must never be mistaken for success or retried.
+func (c *sshConn) waitCommand(ctx context.Context, client *sshTransport, sess *sshSession) (int, error) {
+	type verdict struct{ err error }
+	v, ctxErr := settleCall(ctx, c, client, func() { _ = sess.Close() }, func() (verdict, error) { return verdict{sess.Wait()}, nil })
+
 	if v.err != nil {
 		var ee interface {
 			error
 			ExitStatus() int
 		}
 		if errors.As(v.err, &ee) {
-			return so, se, ee.ExitStatus(), nil
+			return ee.ExitStatus(), nil
 		}
 		if ctxErr != nil {
-			return so, se, -1, fmt.Errorf("%w: %w: %v", ErrExecInterrupted, ctxErr, v.err)
+			return -1, fmt.Errorf("%w: %w: %v", ErrExecInterrupted, ctxErr, v.err)
 		}
-		return so, se, -1, fmt.Errorf("%w: %v", ErrExecInterrupted, v.err)
+		return -1, fmt.Errorf("%w: %v", ErrExecInterrupted, v.err)
 	}
-	return so, se, 0, nil
+	return 0, nil
 }
 
 // ExecStream runs a remote command and returns a streaming reader of its
@@ -348,10 +365,17 @@ func (s *SSHFS) ExecStream(ctx context.Context, cmd string, args ...string) (io.
 	sess.Stdout = pw
 	sess.Stderr = pw
 
-	setup, stop := context.WithTimeout(ctx, s.conn.timeout())
-	_, startErr := ownCall(setup, s.conn, client, func() { _ = sess.Close() }, func() (bool, error) { return true, sess.Start(buildCmdLine(cmd, args)) })
-	stop()
-	if err := startErr; err != nil {
+	// Closing the reader is the caller stopping this command, just like
+	// cancelling its context. Both use the same abort and grace period.
+	ctx, cancel := context.WithCancel(ctx)
+	// Wait joins output copying too. Release a writer blocked on a reader
+	// that stopped consuming the stream before judging SSH unresponsive.
+	abort := func() {
+		_ = pw.CloseWithError(ctx.Err())
+		_ = sess.Close()
+	}
+	if err := s.conn.startCommand(ctx, client, sess, buildCmdLine(cmd, args), abort); err != nil {
+		cancel()
 		pr.Close()
 		pw.Close()
 		sess.Close()
@@ -360,30 +384,17 @@ func (s *SSHFS) ExecStream(ctx context.Context, cmd string, args ...string) (io.
 		return nil, err
 	}
 
-	// ctx ending closes this session only. A session that still has not ended
-	// after abortGrace shows the transport is not responding.
-	finished := make(chan struct{})
 	go func() {
-		select {
-		case <-ctx.Done():
-			_ = sess.Close()
-		case <-finished:
-			return
+		defer cancel()
+		_, waitErr := settleCall(ctx, s.conn, client, abort, func() (bool, error) { return true, sess.Wait() })
+		// Snapshot before publishing EOF: Close after a completed read
+		// must not erase the remote verdict.
+		if ctx.Err() != nil {
+			waitErr = ctx.Err()
 		}
-		grace := time.NewTimer(s.conn.abortGrace())
-		defer grace.Stop()
-		select {
-		case <-grace.C:
-			s.conn.invalidate(client)
-		case <-finished:
-		}
-	}()
-	go func() {
-		waitErr := sess.Wait()
 		pw.CloseWithError(waitErr)
 		sess.Close()
 		release()
-		close(finished)
 		var exit interface {
 			error
 			ExitStatus() int
@@ -391,17 +402,9 @@ func (s *SSHFS) ExecStream(ctx context.Context, cmd string, args ...string) (io.
 		if errors.As(waitErr, &exit) {
 			waitErr = nil // a command's exit status proves the transport worked
 		}
-		if ctx.Err() != nil {
-			waitErr = ctx.Err()
-		}
 		s.conn.endOpErr(op, waitErr)
 	}()
-	return &sshStream{ReadCloser: pr, closeSession: func() error {
-		closeCtx, cancel := context.WithTimeout(context.Background(), s.conn.timeout())
-		defer cancel()
-		_, err := ownCall(closeCtx, s.conn, client, nil, func() (bool, error) { return true, sess.Close() })
-		return err
-	}}, nil
+	return &sshStream{ReadCloser: pr, cancel: cancel}, nil
 }
 
 // ── Transfer ────────────────────────────────────────────────────────────────
@@ -512,14 +515,12 @@ var _ FS = (*SSHFS)(nil)
 
 type sshStream struct {
 	io.ReadCloser
-	closeSession func() error
-	once         sync.Once
-	err          error
+	cancel context.CancelFunc
 }
 
 func (s *sshStream) Close() error {
-	s.once.Do(func() { _ = s.ReadCloser.Close(); s.err = s.closeSession() })
-	return s.err
+	s.cancel()
+	return s.ReadCloser.Close()
 }
 
 // RemoveContext allows bounded cleanup with a context independent of a failed

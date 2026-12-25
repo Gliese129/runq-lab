@@ -28,59 +28,52 @@ func PerformClean(ctx context.Context, st *store.Store, fsFor func(store.Run) (r
 		return nil, fmt.Errorf("query tasks: %w", err)
 	}
 
-	// Deduplicate (selectors may overlap).
-	seen := make(map[string]bool)
+	// Select settled versions only. Live work stays out silently, as
+	// always. Report provisional outcomes and runs still used by others.
 	type tagged struct {
 		task   store.Run
 		reason string
 	}
 	var unique []tagged
+	var held []CleanSkip
+	var ids []string
+	seen := make(map[string]bool)
 	for i, t := range tasks {
-		if !seen[t.ID] {
-			seen[t.ID] = true
-			unique = append(unique, tagged{t, reason[i]})
+		if seen[t.ID] {
+			continue // overlapping selectors
 		}
+		seen[t.ID] = true
+		if opts.OlderThan != nil && (t.FinishedAt == nil || !t.FinishedAt.Before(*opts.OlderThan)) {
+			continue
+		}
+		if why := cleanBlocker(t, &t); why != "" {
+			if store.IsTerminalTaskStatus(t.Status) {
+				held = append(held, CleanSkip{TaskID: t.ID, JobID: t.FlowRunID, Status: t.Status, Reason: why})
+			}
+			continue
+		}
+		unique = append(unique, tagged{t, reason[i]})
+		ids = append(ids, t.ID)
 	}
 
-	// Clean settled versions only — never live work, nor a guessed outcome
-	// that may still revive. The same rule is applied again when each task
-	// is acted on (cleanBlocker).
-	// Live work is left out silently, as always; a terminal whose outcome
-	// is not settled yet is reported, so the researcher knows why it stayed.
-	var held []CleanSkip
-	{
-		var safe []tagged
+	users, err := store.CleanUsers(ctx, st.DB(), ids)
+	if err != nil {
+		return nil, err
+	}
+	if len(users) > 0 {
+		safe := unique[:0]
+		ids = ids[:0]
 		for _, u := range unique {
-			if why := cleanBlocker(u.task, &u.task); why != "" {
-				if store.IsTerminalTaskStatus(u.task.Status) {
-					held = append(held, CleanSkip{TaskID: u.task.ID, JobID: u.task.FlowRunID, Status: u.task.Status, Reason: why})
-				}
+			if len(users[u.task.ID]) > 0 {
+				held = append(held, inUseSkip(u.task, users[u.task.ID]))
 				continue
 			}
 			safe = append(safe, u)
+			ids = append(ids, u.task.ID)
 		}
 		unique = safe
 	}
-
-	// Apply --older-than as an additional filter when combined with selectors.
-	if opts.OlderThan != nil {
-		cutoff := *opts.OlderThan
-		var filtered []tagged
-		for _, u := range unique {
-			if u.task.FinishedAt != nil && u.task.FinishedAt.Before(cutoff) {
-				filtered = append(filtered, u)
-			}
-			// Tasks without finished_at have unknown age and are excluded.
-		}
-		unique = filtered
-	}
-
-	// Build preview. Size stats come from the LEDGER (checkpoints table +
-	// ingest marks) — zero filesystem/SSH touches at selection time.
-	ids := make([]string, 0, len(unique))
-	for _, u := range unique {
-		ids = append(ids, u.task.ID)
-	}
+	// Build preview from ledger stats, without SSH.
 	stats, serr := st.TaskCleanStats(ctx, ids)
 	if serr != nil {
 		stats = map[string]store.TaskCleanStat{} // preview degrades, never blocks
@@ -128,7 +121,7 @@ func PerformClean(ctx context.Context, st *store.Store, fsFor func(store.Run) (r
 		return res, nil
 	}
 
-	if opts.DryRun {
+	if opts.DryRun || len(unique) == 0 {
 		return &CleanResult{Preview: preview, Skipped: held}, nil
 	}
 
@@ -142,6 +135,13 @@ func PerformClean(ctx context.Context, st *store.Store, fsFor func(store.Run) (r
 	}
 	defer tx.Rollback()
 
+	// A new submission may have appeared since preview. Recheck inside
+	// the delete transaction, paired with InsertFlowRun's input check.
+	users, err = store.CleanUsers(ctx, tx, ids)
+	if err != nil {
+		return nil, err
+	}
+
 	// Track which tasks had their DB row deleted so we can clean files
 	// in phase 2.
 	type dbDeleted struct {
@@ -151,6 +151,10 @@ func PerformClean(ctx context.Context, st *store.Store, fsFor func(store.Run) (r
 	var deleted []dbDeleted
 
 	for i, u := range unique {
+		if len(users[u.task.ID]) > 0 {
+			held = append(held, inUseSkip(u.task, users[u.task.ID]))
+			continue
+		}
 		// All-or-nothing by design: the DB record dies here, files die in
 		// phase 2. The DELETE itself requires the row settled: settled is
 		// absorbing (store.SettledSQL), so the files removed after commit
@@ -168,6 +172,9 @@ func PerformClean(ctx context.Context, st *store.Store, fsFor func(store.Run) (r
 			continue
 		}
 		deleted = append(deleted, dbDeleted{u.task, preview[i].Action})
+	}
+	if len(deleted) == 0 {
+		return &CleanResult{Skipped: held}, nil
 	}
 
 	// Every flow run that held a deleted run loses it (and what it read);
@@ -279,10 +286,13 @@ func PerformClean(ctx context.Context, st *store.Store, fsFor func(store.Run) (r
 	}, nil
 }
 
-// cleanBlocker is THE rule of every clean, applied when tasks are selected
-// and again at the moment each one is acted on: only a settled version
-// (store.IsSettled) is cleaned — not live work, and not a guessed outcome
-// (inferred, a submit failure) that reconciliation may still revive.
+func inUseSkip(t store.Run, users []string) CleanSkip {
+	return CleanSkip{TaskID: t.ID, JobID: t.FlowRunID, Status: t.Status, Reason: "still in use by " + strings.Join(users, ", ")}
+}
+
+// cleanBlocker checks the selected version itself. In addition to having
+// no remaining users (store.CleanUsers), it must be settled (store.IsSettled).
+// Reconciliation may still revive an inferred outcome or submit failure.
 // selected is the row as selected, current the row read again at act time
 // (nil: gone). It returns why the task must be left alone, or "" when
 // cleaning it is safe.
@@ -397,8 +407,6 @@ func collectCleanTargets(ctx context.Context, st *store.Store, opts CleanOptions
 			tasks = append(tasks, r)
 			reasons = append(reasons, "older-than")
 		}
-		// Clear OlderThan so the caller doesn't double-filter.
-		opts.OlderThan = nil
 	}
 
 	// Filter by target when specified — only keep tasks belonging to the

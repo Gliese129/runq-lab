@@ -104,14 +104,30 @@ func (ch *sftpChannel) drainedLocked() bool {
 // also be slow to close.
 func (ch *sftpChannel) close() { go func() { _ = ch.client.Close() }() }
 
-// sftpOpening is one replacement channel being opened; done closes when err is
-// set and sshConn.sftp is published.
-type sftpOpening struct {
+// ── Connection manager ──────────────────────────────────────────────────────
+
+// setupAttempt publishes one shared setup result when done closes. A nil
+// error tells waiters to re-check the current transport/channel under mu.
+type setupAttempt struct {
 	done chan struct{}
 	err  error
 }
 
-// ── Connection manager ──────────────────────────────────────────────────────
+func newSetupAttempt() *setupAttempt { return &setupAttempt{done: make(chan struct{})} }
+
+func (c *sshConn) awaitSetup(ctx context.Context, attempt *setupAttempt) error {
+	select {
+	case <-attempt.done:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return attempt.err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.done:
+		return errClosed
+	}
+}
 
 // sshConn is a lazy, reconnecting SSH connection manager.
 //
@@ -133,11 +149,11 @@ type sftpOpening struct {
 //     (logs -f, large SFTP copies) hold active > 0 and are never cut.
 type sshConn struct {
 	mu              sync.Mutex
-	connecting      chan struct{}
+	connecting      *setupAttempt // one dial or idle probe, shared by all waiters
 	dialCancel      context.CancelFunc
 	client          *sshTransport
-	sftp            *sftpChannel // accepts new work; nil until (re)opened
-	sftpOpening     *sftpOpening // non-nil while a replacement channel opens
+	sftp            *sftpChannel  // accepts new work; nil until (re)opened
+	sftpOpening     *setupAttempt // non-nil while a replacement channel opens
 	lastUsed        time.Time
 	active          int    // in-flight operations; idle teardown requires active == 0
 	generation      uint64 // of the newest published transport; survives its loss
@@ -257,43 +273,31 @@ func (c *sshConn) getConnContext(parent context.Context) (*sshTransport, error) 
 			return nil, errClosed
 		default:
 		}
-		if c.client != nil {
-			client, quiet := c.client, time.Since(c.lastUsed) > livenessCheckAfter
-			c.mu.Unlock()
-			if quiet {
-				// The probe is the manager's own check: the caller leaving early
-				// says nothing about the transport, so it must not end the probe.
-				probe, stop := context.WithTimeout(context.WithoutCancel(ctx), livenessTimeout)
-				_, err := sshCall(probe, client, func() (bool, error) { _, _, e := client.SendRequest("keepalive@runq", true, nil); return true, e })
-				stop()
-				if err != nil {
-					c.invalidate(client)
-					if ctx.Err() != nil {
-						return nil, ctx.Err()
-					}
-					continue
-				}
-				c.mu.Lock()
-				if c.client == client {
-					c.lastUsed = time.Now()
-				}
+		if client := c.client; client != nil && c.connecting == nil {
+			if client.masterExited() {
 				c.mu.Unlock()
-			}
-			return client, nil
-		}
-		if wait := c.connecting; wait != nil {
-			c.mu.Unlock()
-			select {
-			case <-wait:
+				c.invalidate(client)
 				continue
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-c.done:
-				return nil, errClosed
 			}
+			// The monotonic clock can pause during sleep. Check wall time too,
+			// so the first operation after a long sleep verifies the old route.
+			now := time.Now()
+			if now.Sub(c.lastUsed) <= livenessCheckAfter && now.Round(0).Sub(c.lastUsed) <= livenessCheckAfter {
+				c.mu.Unlock()
+				return client, nil
+			}
+			c.connecting = newSetupAttempt()
+			go c.verifyIdle(client)
 		}
-		wait := make(chan struct{})
-		c.connecting = wait
+		if attempt := c.connecting; attempt != nil {
+			c.mu.Unlock()
+			if err := c.awaitSetup(ctx, attempt); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		attempt := newSetupAttempt()
+		c.connecting = attempt
 		dialCtx, stop := context.WithCancel(ctx)
 		c.dialCancel = stop
 		c.mu.Unlock()
@@ -316,18 +320,38 @@ func (c *sshConn) getConnContext(parent context.Context) (*sshTransport, error) 
 			client.generation = c.generation
 			c.client = client
 			c.sftp = &sftpChannel{client: sc}
+			c.sftpOpening = nil // any pending open belongs to the old transport
 			c.lastUsed = time.Now()
 			c.startIdleWatcher()
+		} else if ctx.Err() == nil {
+			// Share a failed handshake, never the dialer's own cancellation.
+			// Later calls can still dial as soon as this attempt is over.
+			attempt.err = err
 		}
 		c.dialCancel = nil
 		c.connecting = nil
-		close(wait)
+		close(attempt.done)
 		c.mu.Unlock()
 		if err != nil && client != nil {
 			_ = client.Close()
 		}
 		return client, err
 	}
+}
+
+// verifyIdle belongs to the manager. Each caller can leave the wait without
+// ending the probe. On failure the next live waiter dials before doing work.
+func (c *sshConn) verifyIdle(client *sshTransport) {
+	if err := client.probe(context.Background()); err != nil {
+		c.invalidate(client)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.client == client {
+		c.lastUsed = time.Now()
+	}
+	close(c.connecting.done)
+	c.connecting = nil
 }
 
 func (c *sshConn) invalidate(client *sshTransport) {
@@ -365,18 +389,13 @@ func (c *sshConn) getSFTPContext(ctx context.Context) (*sshTransport, *sftpChann
 			opening = c.openSFTPLocked(client)
 		}
 		c.mu.Unlock()
-		select {
-		case <-opening.done:
-		case <-ctx.Done():
-			return client, nil, ctx.Err()
-		case <-c.done:
-			return client, nil, errClosed
-		}
-		c.mu.Lock()
-		same := c.client == client
-		c.mu.Unlock()
-		if opening.err != nil && same {
-			return client, nil, opening.err
+		if err := c.awaitSetup(ctx, opening); err != nil {
+			c.mu.Lock()
+			same := c.client == client
+			c.mu.Unlock()
+			if same || ctx.Err() != nil {
+				return client, nil, err
+			}
 		}
 	}
 }
@@ -384,8 +403,8 @@ func (c *sshConn) getSFTPContext(ctx context.Context) (*sshTransport, *sftpChann
 // openSFTPLocked opens a replacement channel. It belongs to the manager rather
 // than to whichever caller arrived first, so that caller's deadline cannot
 // fail the open for the others.
-func (c *sshConn) openSFTPLocked(client *sshTransport) *sftpOpening {
-	o := &sftpOpening{done: make(chan struct{})}
+func (c *sshConn) openSFTPLocked(client *sshTransport) *setupAttempt {
+	o := newSetupAttempt()
 	c.sftpOpening = o
 	go func() {
 		setup, stop := context.WithTimeout(context.Background(), c.timeout())
@@ -394,10 +413,7 @@ func (c *sshConn) openSFTPLocked(client *sshTransport) *sftpOpening {
 		if err != nil {
 			// A subsystem that will not open may mean the transport is gone.
 			// Ask before deciding: a live transport keeps its other sessions.
-			probe, stopProbe := context.WithTimeout(context.Background(), livenessTimeout)
-			_, perr := sshCall(probe, client, func() (bool, error) { _, _, e := client.SendRequest("keepalive@runq", true, nil); return true, e })
-			stopProbe()
-			if perr != nil || setup.Err() != nil {
+			if setup.Err() != nil || client.probe(context.Background()) != nil {
 				c.invalidate(client)
 			}
 		}
@@ -462,6 +478,12 @@ func ownCall[T any](ctx context.Context, c *sshConn, client *sshTransport, abort
 		var zero T
 		return zero, err
 	}
+	return settleCall(ctx, c, client, abort, fn)
+}
+
+// settleCall always runs fn. In particular, a command that already started
+// needs Wait even if cancellation arrived between Start and Wait.
+func settleCall[T any](ctx context.Context, c *sshConn, client *sshTransport, abort func(), fn func() (T, error)) (T, error) {
 	type result struct {
 		value T
 		err   error

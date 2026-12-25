@@ -6,13 +6,13 @@ import type {
 const one = (id: string) => `/flow-runs/${encodeURIComponent(id)}`
 
 export const flowRunsApi = {
-  /** Every visible flow run; the live ones carry their folded graph. */
-  list: (opts?: RequestOptions) => api.getList<FlowRunSummary>('/flow-runs?steps=live&limit=1000', opts),
+  /** Recent history plus every live flow run, with the live graphs. */
+  list: (opts?: RequestOptions) => api.getList<FlowRunSummary>('/flow-runs?steps=live&limit=1000&include_active=1', opts),
 
   /** A project's flow runs; live ones and each flow's latest carry the
    *  graph. Unlike the global list it also answers for an archived project. */
   listByProject: (project: string, opts?: RequestOptions) =>
-    api.getList<FlowRunSummary>(`/flow-runs?steps=1&limit=1000&project=${encodeURIComponent(project)}`, opts),
+    api.getList<FlowRunSummary>(`/flow-runs?steps=1&limit=1000&include_active=1&project=${encodeURIComponent(project)}`, opts),
 
   listArchived: (project: string, page = 1) =>
     api.getEnvelope<FlowRunSummary>(`/flow-runs?archived=true&project=${encodeURIComponent(project)}&limit=25&offset=${(page - 1) * 25}`),

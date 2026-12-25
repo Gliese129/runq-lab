@@ -9,13 +9,13 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import i18n from '@/plugins/i18n'
-import type { ExperimentView, FlowRunDetail, FlowRunSummary, RunView } from '@/types/api'
+import type { DraftResult, ExperimentView, FlowRunDetail, FlowRunSummary, RunView } from '@/types/api'
 
 const run = (id: string, step: string, status: string, extra: Partial<RunView> = {}): RunView =>
   ({ id, step, status, params: { model: id }, target: 'tsubame', flow_run_id: 'fr-1', project: 'p', shard_count: 1, role: 'new', ...extra })
 const runs = [
   run('tk-1', 'votes', 'success', { elapsed_seconds: 15120 }),
-  run('tk-2', 'train', 'failed', { cell: 1, experiment_id: 'ex-1', external_id: '9762133', sched_name: 'rq-tk-2' }),
+  run('tk-2', 'train', 'failed', { cell: 1, experiment_id: 'ex-1', external_id: '9762133', sched_name: 'rq-tk-2', status_source: 'inferred', provisional: true }),
   run('tk-3', 'train', 'running', { cell: 2, experiment_id: 'ex-1', started_at: 1 }),
 ]
 const counts = (completed: number, failed: number, running: number) => ({ total: completed + failed + running, completed, failed, running, pending: 0 })
@@ -39,7 +39,7 @@ const table: ExperimentView = {
   })),
   flow_runs: [summary, { ...summary, id: 'fr-0', seq: 1, status: 'done' }],
 }
-const draft = {
+const draft: DraftResult = {
   draft: { id: 'dr-1', rev: 1, project: 'p', flow: 'AR 10350', section: 'main', target: 'tsubame', source_path: 'flows/a.yaml', new: 1, reused: 1, created_at: 1, expires_at: Date.now() / 1000 + 3600 },
   plan: { flow: 'AR 10350', steps: [{ name: 'train', kind: 'run', into: '训练', baseline: 'train#1', upstream: ['votes'] }], runs: [
     { key: 'train#1', step: 'train', into: '训练', params: {}, cell_params: { model: 'original' }, command: 'train original', shards: 1, decision: 'reuse', reused: ['tk-2'] },
@@ -79,14 +79,15 @@ async function open(path: string) {
   const router = createRouter({ history: createMemoryHistory(), routes: (await import('@/plugins/router')).default.options.routes[0].children!.map((r) => ({ ...r, path: '/' + r.path })) })
   await router.push(path)
   const errors: unknown[] = []
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   const wrapper = mount({ template: '<v-app><router-view /></v-app>' }, {
     global: {
-      plugins: [router, i18n, createPinia(), createVuetify({ components }), [VueQueryPlugin, { queryClient: new QueryClient({ defaultOptions: { queries: { retry: false } } }) }]],
+      plugins: [router, i18n, createPinia(), createVuetify({ components }), [VueQueryPlugin, { queryClient }]],
       config: { errorHandler: (e: unknown) => { errors.push(e) } },
     },
   })
   for (let i = 0; i < 6; i++) { await flushPromises(); await new Promise((r) => setTimeout(r, 5)) }
-  return { wrapper, router, errors }
+  return { wrapper, router, errors, queryClient }
 }
 
 describe('pages', () => {
@@ -120,6 +121,8 @@ describe('pages', () => {
     expect(wrapper.find('.graph').exists()).toBe(true)
     expect(wrapper.find('.step-runs .place.on').attributes('aria-label')).toContain('#1')
     const panel = wrapper.find('.run-panel')
+    expect(panel.text()).toContain(i18n.global.t('run.inferred'))
+    expect(panel.text()).toContain(i18n.global.t('run.provisional'))
     expect(panel.findAll('button').map((b) => b.text())).toContain(i18n.global.t('run.rerun'))
     expect(panel.text()).not.toContain(i18n.global.t('graph.kill_all'))
     wrapper.unmount()
@@ -191,6 +194,35 @@ describe('pages', () => {
     const { wrapper, router } = await open('/projects/p/ex-1?run=fr-0')
     expect(tablesApi.select).toHaveBeenCalledWith('ex-1', 'fr-0')
     expect(router.currentRoute.value.query.run).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it.each(['conflict', 'reconnect'])('requires review of a changed draft after %s', async (mode) => {
+    const { draftsApi } = await import('@/apis/drafts')
+    const { ApiError } = await import('@/apis/client')
+    const { useConfirm } = await import('@/composables/useConfirm')
+    const { qk } = await import('@/queries/keys')
+    const { wrapper, queryClient } = await open('/drafts/dr-1')
+    const revised = { ...draft, draft: { ...draft.draft, rev: 2, new: 2, reused: 0 } }
+    const submit = vi.mocked(draftsApi.submit).mockReset()
+    await wrapper.get('.ghost-btn.main').trigger('click')
+    expect(useConfirm().visible.value).toBe(true)
+    if (mode === 'conflict') {
+      submit.mockRejectedValueOnce(new ApiError('review', 409, '/drafts/dr-1/submit', 'changed'))
+      vi.mocked(draftsApi.get).mockResolvedValueOnce(revised)
+    } else {
+      queryClient.setQueryData(qk.draft('dr-1'), revised)
+    }
+    useConfirm().settle(true)
+    await flushPromises()
+    expect(submit).toHaveBeenCalledTimes(mode === 'conflict' ? 1 : 0)
+    expect(wrapper.get('[role=alert]').text()).toContain('1 → 2')
+    expect(wrapper.get('[role=alert]').text()).not.toContain('tsubame → tsubame')
+    await wrapper.get('.ghost-btn.main').trigger('click')
+    submit.mockResolvedValueOnce({ flow_run_id: 'fr-1', new_runs: 2, reused: 0, draft_id: 'dr-1' })
+    useConfirm().settle(true)
+    await flushPromises()
+    expect(submit).toHaveBeenLastCalledWith('dr-1', 2)
     wrapper.unmount()
   })
 

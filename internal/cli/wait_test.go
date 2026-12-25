@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gliese129/runq-lab/internal/backend"
+	"github.com/gliese129/runq-lab/internal/store"
 )
 
 // fakeClock drives a waiter without real sleeps: every after() advances
@@ -167,6 +168,36 @@ func TestWaitReturnsAtOnceWhenAlreadyFinished(t *testing.T) {
 	}
 	if res.Counts["success"] != 1 || res.Counts["failed"] != 1 || res.Counts["killed"] != 1 {
 		t.Fatalf("counts = %v", res.Counts)
+	}
+}
+
+func TestInferredRunSurvivesCompactAndWaitOutput(t *testing.T) {
+	now := time.Now()
+	c := &fakeClock{t: now}
+	r := store.Run{ID: "tk-a", Status: "failed", StatusSource: "inferred", EnqueuedAt: now}
+	cur := []backend.TaskView{backend.BuildTaskView(r)}
+	mustContain(t, marshal(t, compactRuns(cur)), `"status_source":"inferred"`, `"provisional":true`)
+	for _, initial := range []string{"running", "failed"} {
+		w := c.waiter(time.Minute)
+		outcome, hit, matched := w.judge(map[string]string{r.ID: initial}, cur)
+		res := w.result(outcome, now, cur, hit, matched)
+		mustContain(t, marshal(t, res), `"status_source":"inferred"`, `"provisional":true`)
+		var b strings.Builder
+		res.print(&b)
+		mustContain(t, b.String(), "inferred", "provisional")
+		mustLack(t, b.String(), "without reaching")
+	}
+	r.EnqueuedAt = now.Add(-store.SettleGrace - time.Minute)
+	if v := compactRun(backend.BuildTaskView(r)); v.Provisional || v.StatusSource != "inferred" {
+		t.Errorf("settled guess lost provenance or remained provisional: %+v", v)
+	}
+	r.EnqueuedAt, r.StatusSource = now, "wrapper"
+	if backend.BuildTaskView(r).Provisional {
+		t.Error("wrapper result is final")
+	}
+	r.Status, r.StatusSource = "running", ""
+	if backend.BuildTaskView(r).Provisional {
+		t.Error("a live run has no provisional result")
 	}
 }
 

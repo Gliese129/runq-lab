@@ -26,7 +26,7 @@ const DraftTTL = time.Hour
 // ErrDraftGone: the draft expired, was discarded or never existed.
 var ErrDraftGone = errors.New("草稿已过期 · 重新 runq draft <文件>")
 
-// ErrDraftConflict: the rev given is not the draft's current one.
+// ErrDraftConflict: the draft needs review at its current revision.
 var ErrDraftConflict = errors.New("draft changed since you read it")
 
 // Drafter is the draft service; the CLI reaches it through the proxy.
@@ -80,7 +80,8 @@ type RerunRequest struct {
 	Pack   map[string]int `json:"pack,omitempty"`
 }
 
-// DraftSubmitOptions: Rev > 0 must match the draft's rev.
+// DraftSubmitOptions: Rev > 0 must match the draft's rev. A revision is
+// required after submit detected a material change in the plan.
 type DraftSubmitOptions struct {
 	Rev  int    `json:"rev,omitempty"`
 	Note string `json:"note,omitempty"`
@@ -97,7 +98,7 @@ type DraftView struct {
 	SourcePath string         `json:"source_path,omitempty"`
 	ParentFR   string         `json:"parent_flow_run,omitempty"`
 	New        int            `json:"new"`    // runs to start (shards counted)
-	Reused     int            `json:"reused"` // planned runs an earlier run stands for
+	Reused     int            `json:"reused"` // existing runs (shards counted)
 	Shards     map[string]int `json:"shards,omitempty"`
 	Pack       map[string]int `json:"pack,omitempty"`
 	CreatedAt  int64          `json:"created_at"`
@@ -130,26 +131,28 @@ type DraftSubmitResult struct {
 
 // draft is one draft in memory.
 type draft struct {
-	mu         sync.Mutex
-	id         string
-	rev        int
-	req        DraftRequest
-	parentFR   string
-	fresh      map[string]bool
-	shards     map[string]int
-	pack       map[string]int
-	planned    *plannedFlow
-	created    time.Time
-	touched    time.Time
-	submitting bool
+	mu          sync.Mutex
+	id          string
+	rev         int
+	req         DraftRequest
+	parentFR    string
+	decide      flow.DecideOptions
+	pack        map[string]int
+	planned     *plannedFlow
+	created     time.Time
+	touched     time.Time
+	needsReview bool
 }
 
 type submittedDraft struct {
-	res *DraftSubmitResult
-	at  time.Time
+	res    DraftSubmitResult
+	target string
+	at     time.Time
 }
 
-// draftBook holds the drafts of one service.
+// draftBook.mu protects membership and receipts. A draft's own mutex
+// protects all its mutable fields, including touched. Never wait for a
+// draft under the book lock: previews and submissions can involve SSH.
 type draftBook struct {
 	mu        sync.Mutex
 	drafts    map[string]*draft
@@ -165,9 +168,13 @@ func newDraftBook() *draftBook {
 func (b *draftBook) purge() {
 	cut := b.now().Add(-DraftTTL)
 	for id, d := range b.drafts {
-		if d.touched.Before(cut) && !d.submitting {
+		if !d.mu.TryLock() {
+			continue
+		}
+		if d.touched.Before(cut) {
 			delete(b.drafts, id)
 		}
+		d.mu.Unlock()
 	}
 	for id, s := range b.submitted {
 		if s.at.Before(cut) {
@@ -183,38 +190,42 @@ func (b *draftBook) put(d *draft) {
 	b.drafts[d.id] = d
 }
 
-// get returns a live draft and marks it active.
-func (b *draftBook) get(id string) (*draft, error) {
+// lock returns a live draft with its mutex held. A request queued behind
+// submit or discard must not act on the now detached draft.
+func (b *draftBook) lock(id string) (*draft, error) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.purge()
-	d, ok := b.drafts[id]
-	if !ok {
-		return nil, fmt.Errorf("%s: %w", id, ErrDraftGone)
+	d := b.drafts[id]
+	b.mu.Unlock()
+	if d != nil {
+		d.mu.Lock()
+		b.mu.Lock()
+		live := b.drafts[id] == d
+		b.mu.Unlock()
+		if live {
+			d.touched = b.now()
+			return d, nil
+		}
+		d.mu.Unlock()
 	}
-	d.touched = b.now()
-	return d, nil
+	return nil, fmt.Errorf("%s: %w", id, ErrDraftGone)
 }
 
-func (b *draftBook) drop(id string) {
+// finish atomically retires a locked draft, keeping a receipt on submit.
+func (b *draftBook) finish(d *draft, res *DraftSubmitResult) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	delete(b.drafts, id)
+	delete(b.drafts, d.id)
+	if res != nil {
+		b.submitted[d.id] = submittedDraft{res: *res, target: d.planned.target, at: b.now()}
+	}
 }
 
-func (b *draftBook) receipt(id string) (*DraftSubmitResult, bool) {
+func (b *draftBook) receipt(id string) (submittedDraft, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.purge()
 	s, ok := b.submitted[id]
-	return s.res, ok
-}
-
-func (b *draftBook) submittedNow(id string, res *DraftSubmitResult) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	delete(b.drafts, id)
-	b.submitted[id] = submittedDraft{res: res, at: b.now()}
+	return s, ok
 }
 
 func (m *MultiBackend) drafts() *draftBook {
@@ -228,51 +239,52 @@ func (m *MultiBackend) drafts() *draftBook {
 
 // CreateDraft parses and expands a flow file into a draft.
 func (m *MultiBackend) CreateDraft(ctx context.Context, req DraftRequest) (*DraftResult, error) {
+	return m.createDraft(ctx, &draft{req: req, decide: flow.DecideOptions{Shards: cleanGrouping(req.Shards)}, pack: cleanGrouping(req.Pack)})
+}
+
+func (m *MultiBackend) createDraft(ctx context.Context, d *draft) (*DraftResult, error) {
 	now := m.drafts().now()
-	d := &draft{id: utils.GenerateDraftID(), rev: 1, req: req, created: now, touched: now,
-		shards: cleanGrouping(req.Shards), pack: cleanGrouping(req.Pack)}
+	d.id, d.rev, d.created, d.touched = utils.GenerateDraftID(), 1, now, now
 	if err := m.planDraft(ctx, d); err != nil {
 		return nil, err
 	}
 	if err := d.checkGrouping(); err != nil {
 		return nil, err
 	}
-	m.drafts().put(d)
-	return m.draftResult(ctx, d, true)
+	res, err := m.draftResult(ctx, d)
+	if err == nil {
+		m.drafts().put(d)
+	}
+	return res, err
 }
 
 // GetDraft returns a draft with its plan and preview.
 func (m *MultiBackend) GetDraft(ctx context.Context, id string) (*DraftResult, error) {
-	d, err := m.drafts().get(id)
+	d, err := m.drafts().lock(id)
 	if err != nil {
 		return nil, err
 	}
-	d.mu.Lock()
 	defer d.mu.Unlock()
-	return m.draftResult(ctx, d, true)
+	return m.draftResult(ctx, d)
 }
 
 // EditDraft replaces a draft's flow file or grouping (rev-checked) and
 // re-expands it.
 func (m *MultiBackend) EditDraft(ctx context.Context, id string, edit DraftEdit) (*DraftResult, error) {
-	d, err := m.drafts().get(id)
+	d, err := m.drafts().lock(id)
 	if err != nil {
 		return nil, err
 	}
-	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.submitting {
-		return nil, fmt.Errorf("%s is being submitted", id)
-	}
 	if edit.Rev != d.rev {
-		return nil, fmt.Errorf("%s is at rev %d, not %d: %w", id, d.rev, edit.Rev, ErrDraftConflict)
+		return nil, d.staleRevision(edit.Rev)
 	}
-	next := &draft{req: d.req, parentFR: d.parentFR, fresh: d.fresh, shards: d.shards, pack: d.pack}
+	next := &draft{req: d.req, parentFR: d.parentFR, decide: d.decide, pack: d.pack}
 	if edit.Source != nil {
 		next.req.Source = *edit.Source
 	}
 	if edit.Shards != nil {
-		next.shards = cleanGrouping(edit.Shards)
+		next.decide.Shards = cleanGrouping(edit.Shards)
 	}
 	if edit.Pack != nil {
 		next.pack = cleanGrouping(edit.Pack)
@@ -283,9 +295,9 @@ func (m *MultiBackend) EditDraft(ctx context.Context, id string, edit DraftEdit)
 	if err := next.checkGrouping(); err != nil {
 		return nil, err
 	}
-	d.req, d.shards, d.pack, d.planned = next.req, next.shards, next.pack, next.planned
+	d.req, d.decide, d.pack, d.planned = next.req, next.decide, next.pack, next.planned
 	d.rev++
-	return m.draftResult(ctx, d, true)
+	return m.draftResult(ctx, d)
 }
 
 // checkGrouping refuses a grouping of a step the flow does not run.
@@ -293,7 +305,7 @@ func (d *draft) checkGrouping() error {
 	for _, g := range []struct {
 		name  string
 		steps map[string]int
-	}{{"shards", d.shards}, {"pack", d.pack}} {
+	}{{"shards", d.decide.Shards}, {"pack", d.pack}} {
 		for step := range g.steps {
 			st := d.planned.plan.Step(step)
 			if st == nil {
@@ -340,49 +352,63 @@ func cleanGrouping(in map[string]int) map[string]int {
 
 // DiscardDraft drops a draft.
 func (m *MultiBackend) DiscardDraft(ctx context.Context, id string) error {
-	d, err := m.drafts().get(id)
+	d, err := m.drafts().lock(id)
 	if err != nil {
 		return err
 	}
-	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.submitting {
-		return fmt.Errorf("%s is being submitted", id)
-	}
-	m.drafts().drop(id)
+	m.drafts().finish(d, nil)
 	return nil
 }
 
 // SubmitDraft turns a draft into one flow run. It is idempotent: the same
 // draft submitted again (within DraftTTL) returns the same flow run.
 func (m *MultiBackend) SubmitDraft(ctx context.Context, id string, opts DraftSubmitOptions) (*DraftSubmitResult, error) {
-	if res, ok := m.drafts().receipt(id); ok {
-		again := *res
-		again.AlreadySubmitted = true
-		return &again, nil
-	}
-	d, err := m.drafts().get(id)
+	b := m.drafts()
+	d, err := b.lock(id)
 	if err != nil {
+		if receipt, ok := b.receipt(id); ok {
+			receipt.res.AlreadySubmitted = true
+			return &receipt.res, nil
+		}
 		return nil, err
 	}
-	d.mu.Lock()
 	defer d.mu.Unlock()
 	if opts.Rev > 0 && opts.Rev != d.rev {
-		return nil, fmt.Errorf("%s is at rev %d, not %d: %w", id, d.rev, opts.Rev, ErrDraftConflict)
+		return nil, d.staleRevision(opts.Rev)
 	}
-	// Re-decide against what ran since the draft was made.
+	if d.needsReview && opts.Rev != d.rev {
+		return nil, d.reviewError("the updated plan needs confirmation")
+	}
+	// Keep the same target generation from recheck through dispatch.
+	m.routingMu.RLock()
+	defer m.routingMu.RUnlock()
+	reviewed := d.planned
 	if err := m.planDraft(ctx, d); err != nil {
 		return nil, err
 	}
-	d.submitting = true
-	defer func() { d.submitting = false }()
+	if change := reviewed.changeSincePreview(d.planned); change != "" {
+		d.rev++
+		d.needsReview = true
+		return nil, d.reviewError(change)
+	}
 	res, err := m.submitPlanned(ctx, d, opts.Note)
 	if err != nil {
+		d.planned = reviewed
 		return nil, err
 	}
 	res.DraftID = id
-	m.drafts().submittedNow(id, res)
+	b.finish(d, res)
 	return res, nil
+}
+
+func (d *draft) staleRevision(rev int) error {
+	return fmt.Errorf("%w: %s is at rev %d, not %d. Review with runq show %s before retrying with --rev %d",
+		ErrDraftConflict, d.id, d.rev, rev, d.id, d.rev)
+}
+
+func (d *draft) reviewError(change string) error {
+	return fmt.Errorf("%w: %s. Review with runq show %s, then confirm with runq submit %s --rev %d", ErrDraftConflict, change, d.id, d.id, d.rev)
 }
 
 // RerunDraft makes a draft from a flow run's submitted flow file.
@@ -398,62 +424,40 @@ func (m *MultiBackend) RerunDraft(ctx context.Context, req RerunRequest) (*Draft
 	if err != nil {
 		return nil, err
 	}
-	fresh := map[string]bool{}
-	if req.All {
-		runs, err := m.store.FlowRunRuns(ctx, fr.ID)
-		if err != nil {
-			return nil, err
-		}
-		for _, r := range runs {
-			fresh[r.ID] = true
-		}
-	}
+	selected := map[string]bool{}
 	for _, ref := range req.Runs {
 		id, err := m.store.ResolveRunRef(ctx, ref)
 		if err != nil {
 			return nil, err
 		}
-		fresh[id] = true
+		selected[id] = true
 	}
-	now := m.drafts().now()
-	d := &draft{id: utils.GenerateDraftID(), rev: 1, created: now, touched: now, parentFR: fr.ID, fresh: fresh,
-		shards: regroup(spec.Shards, req.Shards), pack: regroup(spec.Pack, req.Pack),
+	fresh, err := spec.rerunShards(selected)
+	if err != nil {
+		return nil, fmt.Errorf("flow run %s: %w", fr.ID, err)
+	}
+	return m.createDraft(ctx, &draft{parentFR: fr.ID,
+		decide: flow.DecideOptions{All: req.All, Fresh: fresh, Shards: regroup(spec.Shards, req.Shards)},
+		pack:   regroup(spec.Pack, req.Pack),
 		// The section is the flow's own, not what the file or the rules say
 		// now: a flow is its section + name, and another section would be
 		// another flow with no history to reuse.
 		req: DraftRequest{Source: spec.Source, SourcePath: spec.SourcePath, Project: fr.ProjectName,
-			Section: sectionOrUnsorted(fr.Section), Target: fr.Target}}
-	if err := m.planDraft(ctx, d); err != nil {
-		return nil, err
-	}
-	if err := d.checkGrouping(); err != nil {
-		return nil, err
-	}
-	m.drafts().put(d)
-	return m.draftResult(ctx, d, true)
+			Section: sectionOrUnsorted(fr.Section), Target: fr.Target}})
 }
 
-func (m *MultiBackend) draftResult(ctx context.Context, d *draft, withPreview bool) (*DraftResult, error) {
+func (m *MultiBackend) draftResult(ctx context.Context, d *draft) (*DraftResult, error) {
 	pf := d.planned
-	fresh, reused := 0, 0
-	for _, r := range pf.plan.Runs {
-		if r.Decision == flow.DecisionReuse {
-			reused++
-		} else {
-			n := r.Starts(d.shards[r.Step])
-			fresh += n
-			reused += max(d.shards[r.Step], 1) - n // the shards it keeps
-		}
-	}
+	fresh, reused := pf.plan.Counts()
 	v := DraftView{ID: d.id, Rev: d.rev, Project: pf.project.ProjectName, Flow: pf.plan.Flow, Section: sectionOrUnsorted(pf.section),
 		Target: pf.target, SourcePath: d.req.SourcePath, ParentFR: d.parentFR, New: fresh, Reused: reused,
-		Shards: d.shards, Pack: d.pack, CreatedAt: d.created.Unix(), ExpiresAt: d.touched.Add(DraftTTL).Unix()}
+		Shards: d.decide.Shards, Pack: d.pack, CreatedAt: d.created.Unix(), ExpiresAt: d.touched.Add(DraftTTL).Unix()}
 	cells, err := m.plannedCells(ctx, pf)
 	if err != nil {
 		return nil, err
 	}
 	res := &DraftResult{Draft: v, Plan: pf.plan, Source: d.req.Source, Cells: cells, Warnings: append(pf.plan.HandShards(), pf.warnings...)}
-	if withPreview && fresh > 0 {
+	if fresh > 0 {
 		prev, err := m.previewPlanned(ctx, d)
 		if err != nil {
 			res.Warnings = append(res.Warnings, "preview: "+err.Error())
@@ -469,11 +473,15 @@ func (m *MultiBackend) draftResult(ctx context.Context, d *draft, withPreview bo
 // DraftTarget is the target a draft will submit to (the remote-CLI forward
 // lets a target's CLI reach only its own drafts).
 func (m *MultiBackend) DraftTarget(ctx context.Context, id string) (string, error) {
-	d, err := m.drafts().get(id)
+	b := m.drafts()
+	d, err := b.lock(id)
 	if err != nil {
+		// A retry through the remote CLI guard still needs the owner.
+		if receipt, ok := b.receipt(id); ok {
+			return receipt.target, nil
+		}
 		return "", err
 	}
-	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.planned.target, nil
 }

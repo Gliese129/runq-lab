@@ -175,6 +175,7 @@ export interface RunView {
   /** scheduler job name: what qstat / squeue print */
   sched_name?: string
   status_source?: string
+  provisional?: boolean
   /** RQ-74: verbatim pre-run failure evidence (submit rejection stderr + exit code + rendered command). */
   failure_detail?: string
   /** Raw scheduler state token before signal mapping (e.g. "COMPLETING", "R"). */

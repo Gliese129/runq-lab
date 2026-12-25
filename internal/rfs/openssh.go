@@ -36,12 +36,24 @@ type sshTransport struct {
 	generation uint64
 }
 
+// masterExited is local evidence that even a recently used transport is dead.
+// Native SSH has no master process and relies on the usual liveness check.
+func (c *sshTransport) masterExited() bool {
+	if c.system == nil {
+		return false
+	}
+	select {
+	case <-c.system.done:
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *sshTransport) NewSession() (*sshSession, error) {
 	if c.system != nil {
-		select {
-		case <-c.system.done:
+		if c.masterExited() {
 			return nil, fmt.Errorf("OpenSSH master ended: %v: %s", c.system.waitErr, c.system.stderr.String())
-		default:
 		}
 		return &sshSession{system: c.system}, nil
 	}

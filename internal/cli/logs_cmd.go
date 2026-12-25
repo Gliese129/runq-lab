@@ -88,7 +88,7 @@ tail and exits. --timeout <dur> follows for at most that long, terminal or not.`
 
 			fmt.Printf("%s  %s  %s\n",
 				utils.IDColor(view.ID),
-				utils.StatusColor(view.Status),
+				runStatus(view.Status, view.StatusSource, view.Provisional),
 				utils.Dimf("%s", view.LogPath))
 
 			if pattern != "" {

@@ -33,8 +33,8 @@ func printDraft(w io.Writer, res *backend.DraftResult, maxWidth int) {
 	if v.ParentFR != "" {
 		from = " · again from " + v.ParentFR
 	}
-	fmt.Fprintf(w, "%s  %s/%s · project %s → %s · %d to run, %d reused%s\n",
-		utils.IDColor(v.ID), v.Section, v.Flow, v.Project, v.Target, v.New, v.Reused, from)
+	fmt.Fprintf(w, "%s rev %d  %s/%s · project %s → %s · %d to run, %d reused%s\n",
+		utils.IDColor(v.ID), v.Rev, v.Section, v.Flow, v.Project, v.Target, v.New, v.Reused, from)
 	if res.Plan != nil {
 		fmt.Fprintln(w)
 		for _, l := range drawGraph(planGraph(res.Plan), maxWidth-2) {
@@ -213,6 +213,7 @@ var reasons = map[string]string{
 	flow.NoteUpstreamNew:     "an upstream runs anew",
 	flow.NoteRerun:           "asked to run again",
 	flow.NoteShardGone:       "a shard of its last run was deleted",
+	flow.NoteShardChanged:    "the shard count changed",
 }
 
 // decisionReason says why a cell runs, or the state of the earlier run that

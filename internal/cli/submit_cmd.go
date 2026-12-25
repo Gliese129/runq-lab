@@ -19,8 +19,10 @@ var submitCmd = &cobra.Command{
 	Short: "Submit a draft as one flow run; at a terminal, review a flow file and submit it",
 	Long: `Submit a draft made by 'runq draft': it becomes one flow run (fr-…), made of
 the runs it starts and the earlier runs it reuses. Submitting the same draft
-again within the hour returns the same flow run. --rev N refuses if the draft
-was edited since you read rev N.
+again within the hour returns the same flow run while the service stays up.
+--rev N submits only the revision you reviewed. If the plan grows or its
+inputs or execution settings change, runq stops and updates the draft.
+Review it with 'runq show dr-…' and submit with the new --rev.
 
 At a terminal, 'runq submit flow.yaml' shows the draft and waits for a key:
 

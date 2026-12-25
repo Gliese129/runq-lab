@@ -95,6 +95,7 @@ func (s *Server) canonicalRefMiddleware(next http.Handler) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, _, hit, err := resolvePathRef(r, owner); hit && err != nil && !backend.IsNotFound(err) {
+			_, r.Pattern = s.mux.Handler(r) // resolution failed before ServeMux could set the log pattern
 			writeError(w, err)
 			return
 		}

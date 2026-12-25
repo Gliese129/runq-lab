@@ -95,6 +95,9 @@ func (s *Store) InsertFlowRun(ctx context.Context, sub *FlowRunSubmission) error
 		return fmt.Errorf("begin tx: %w", err)
 	}
 	defer tx.Rollback()
+	if err := s.checkSubmissionInputs(ctx, tx, sub); err != nil {
+		return err
+	}
 	now := sub.FlowRun.CreatedAt
 	if now.IsZero() {
 		now = time.Now()
@@ -188,12 +191,88 @@ func (s *Store) InsertFlowRun(ctx context.Context, sub *FlowRunSubmission) error
 			return err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	// Reused runs may already be running or done. Project their status
+	// before commit: a client disconnect afterwards must not turn a saved
+	// submission into a failed request that can be submitted a second time.
+	if err := initialFlowRunStatusTx(ctx, tx, fr); err != nil {
 		return err
 	}
-	// Reused runs may already be running or done: the status starts there.
-	_, _, err = s.RefreshFlowRun(ctx, fr.ID, false)
-	return err
+	return tx.Commit()
+}
+
+func initialFlowRunStatusTx(ctx context.Context, tx *sql.Tx, fr *FlowRun) error {
+	rows, err := tx.QueryContext(ctx, `SELECT r.id, r.status FROM flow_run_members m
+		JOIN runs r ON r.id = m.run_id WHERE m.flow_run_id = ?`, fr.ID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	runs := make([]Run, 0, fr.TotalRuns)
+	for rows.Next() {
+		var r Run
+		if err := rows.Scan(&r.ID, &r.Status); err != nil {
+			return err
+		}
+		runs = append(runs, r)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	fr.Status, err = ProjectFlowRunStatus(runs, false)
+	if err != nil {
+		return err
+	}
+	fr.TotalRuns = len(runs)
+	return writeFlowRunStatus(ctx, tx, fr.ID, fr.TotalRuns, fr.Status)
+}
+
+// A full clean can win after planning but before this transaction. Do
+// not publish dangling edges or memberships. New runs are inserted in
+// this same transaction, and detected paths need not be ledger runs.
+func (s *Store) checkSubmissionInputs(ctx context.Context, tx *sql.Tx, sub *FlowRunSubmission) error {
+	if len(sub.Reused) == 0 && len(sub.Inputs) == 0 {
+		return nil
+	}
+	required := map[string]bool{}
+	for _, m := range sub.Reused {
+		required[m.RunID] = true
+	}
+	for _, in := range sub.Inputs {
+		if in.Kind == InputPath {
+			id := detectedInputID(in.Path)
+			if _, cleaning := s.checkpointClean.Load(id); cleaning {
+				return fmt.Errorf("run %s is having its checkpoints cleaned", id)
+			}
+			continue
+		}
+		required[in.UpstreamRunID] = true
+	}
+	for _, nr := range sub.New {
+		delete(required, nr.Run.ID)
+	}
+	if len(required) == 0 {
+		return nil
+	}
+	for id := range required {
+		if _, cleaning := s.checkpointClean.Load(id); cleaning {
+			return fmt.Errorf("run %s is having its checkpoints cleaned", id)
+		}
+	}
+	ids, err := json.Marshal(required)
+	if err != nil {
+		return err
+	}
+	var missing string
+	err = tx.QueryRowContext(ctx, `SELECT key FROM json_each(?) WHERE NOT EXISTS
+		(SELECT 1 FROM runs WHERE id = key) LIMIT 1`, string(ids)).Scan(&missing)
+	switch err {
+	case sql.ErrNoRows:
+		return nil
+	case nil:
+		return fmt.Errorf("upstream or reused run %s no longer exists", missing)
+	default:
+		return fmt.Errorf("check submission inputs: %w", err)
+	}
 }
 
 // insertSchedJobsTx makes one sched_jobs row per pack: run id → its job.

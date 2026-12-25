@@ -1,8 +1,11 @@
 package dashboard
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -23,6 +26,7 @@ type accessEntry struct {
 	Method string `json:"method"`
 	Route  string `json:"route"`
 	Status int    `json:"status"`
+	Cause  string `json:"cause,omitempty"` // typed cancellation or timeout, never a raw error
 	MS     int64  `json:"ms"`
 	Bytes  int64  `json:"bytes"`
 }
@@ -113,7 +117,7 @@ func accessLogMiddleware(w io.Writer, next http.Handler) http.Handler {
 
 		route := r.Pattern // set in place by ServeMux; keeps ids out of the log
 		if route == "" {
-			route = r.Method + " " + r.URL.Path
+			route = r.Method + " /api/<unmatched>"
 		}
 		client := "web"
 		if r.Header.Get("X-Runq-Version") != "" {
@@ -125,6 +129,7 @@ func accessLogMiddleware(w io.Writer, next http.Handler) http.Handler {
 			Method: r.Method,
 			Route:  route,
 			Status: rec.status,
+			Cause:  rec.cause,
 			MS:     time.Since(start).Milliseconds(),
 			Bytes:  rec.bytes,
 		})
@@ -142,8 +147,25 @@ func accessLogMiddleware(w io.Writer, next http.Handler) http.Handler {
 type statusRecorder struct {
 	http.ResponseWriter
 	status      int
+	cause       string
 	bytes       int64
 	wroteHeader bool
+}
+
+// Preserve the HTTP response and distinguish interrupted work in the log.
+// Use the returned error: a client can also disconnect after a genuine 500.
+func recordErrorCause(w http.ResponseWriter, err error) {
+	rec, ok := w.(*statusRecorder)
+	if !ok {
+		return
+	}
+	var networkErr net.Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		rec.cause = "canceled"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &networkErr) && networkErr.Timeout():
+		rec.cause = "timeout"
+	}
 }
 
 func (r *statusRecorder) WriteHeader(code int) {

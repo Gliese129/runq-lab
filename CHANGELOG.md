@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Fixed
+
+- `runq clean` keeps the runs, and their checkpoints, that unfinished work still reads, waits for or
+  reuses, in any flow or project, and names what uses them. It could delete an input of a queued run.
+- Submitting a draft plans it once more and stops when that would start more runs than you saw, read
+  other runs or use changed project or target settings: the draft gets a new rev to confirm with
+  `--rev N`. An upstream that failed meanwhile could turn one new run into eight.
+- Submitting one draft several times at once gives one flow run.
+- `runq draft --from fr-… --all` and `--run tk-…` work on an older flow run whose cells have run again
+  since; they could start nothing. A run named with `--run` must belong to that flow run.
+- The dashboard no longer keeps reloading everything after a lost connection, and does not count
+  requests it cancelled itself as failures.
+- `runq ps` and the dashboard list every live flow run, also one older than the newest 200 or 1,000.
+- A run whose end runq inferred says so in `ps`, `show`, `logs`, `wait`, `--json` (`status_source`,
+  `provisional`) and the dashboard, which goes on checking it while it can still change.
+- ssh: callers share one reconnect, a connection whose master exited is replaced before use, a
+  cancelled command is never taken for a finished one, and closing a log stream frees its session.
+- The access log tells cancelled requests and timeouts apart from errors.
+
+### Changed
+
+- A draft and `next runq submit …` show the rev; counts of reused runs count each shard.
+
 ### Documentation
 
 - The runq skill is shorter and says what 0.8.0 does: how late `ps` and `wait` can be (about two

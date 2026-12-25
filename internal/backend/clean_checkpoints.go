@@ -143,10 +143,9 @@ func cleanCheckpoints(ctx context.Context, st *store.Store, resolveFS func(store
 
 // deleteCheckpointsGuarded is the act step of a checkpoints clean. Selection
 // and the du pass can be long past (an SSH round trip, a confirmation
-// prompt), so each batch takes its tasks' locks, re-reads every task and
-// applies cleanBlocker (the rule the full clean applies in its DELETE), and
-// only then empties the checkpoints of the tasks still inactive and still
-// the attempt that was selected. The rest come back as skipped.
+// prompt), so each batch reserves its tasks and rechecks their readers.
+// Only empty checkpoints if the selected attempt is still settled and
+// unused. The rest come back as skipped.
 // Returns the dirs emptied, the dirs handed to rm, the number of jobs among
 // them, the skipped tasks and the failures.
 func deleteCheckpointsGuarded(ctx context.Context, st *store.Store, fsys rfs.FS, tasks []store.Run) (int, []string, int, []CleanSkip, []string) {
@@ -164,9 +163,13 @@ func deleteCheckpointsGuarded(ctx context.Context, st *store.Store, fsys rfs.FS,
 		for i, t := range chunk {
 			ids[i] = t.ID
 		}
-		_ = st.WithTaskLocks(ids, func() error {
+		err := st.WithCheckpointClean(ctx, ids, func(users map[string][]string) {
 			var dirs []string
 			for _, t := range chunk {
+				if len(users[t.ID]) > 0 {
+					skipped = append(skipped, inUseSkip(t, users[t.ID]))
+					continue
+				}
 				current, err := st.GetRun(ctx, t.ID)
 				if err != nil {
 					failures = append(failures, fmt.Sprintf("task %s: could not re-check its status, checkpoints kept: %v", t.ID, err))
@@ -185,14 +188,16 @@ func deleteCheckpointsGuarded(ctx context.Context, st *store.Store, fsys rfs.FS,
 				jobs[t.FlowRunID] = true
 			}
 			if len(dirs) == 0 {
-				return nil
+				return
 			}
 			n, fails := deleteCheckpointContents(ctx, fsys, dirs)
 			cleaned += n
 			removed = append(removed, dirs...)
 			failures = append(failures, fails...)
-			return nil
 		})
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("could not re-check inputs, kept checkpoints of %s: %v", strings.Join(ids, ", "), err))
+		}
 	}
 	return cleaned, removed, len(jobs), skipped, failures
 }

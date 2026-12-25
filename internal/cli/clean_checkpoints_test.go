@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"io"
 	"os"
 	"strings"
@@ -8,7 +9,34 @@ import (
 
 	"github.com/gliese129/runq-lab/internal/backend"
 	"github.com/gliese129/runq-lab/internal/diskspace"
+	"github.com/spf13/cobra"
 )
+
+type blockedCleanBackend struct {
+	backend.Backend
+}
+
+func (blockedCleanBackend) Clean(context.Context, backend.CleanOptions) (*backend.CleanResult, error) {
+	return &backend.CleanResult{Skipped: []backend.CleanSkip{{
+		TaskID: "tk-source", JobID: "fr-origin", Reason: "still in use by tk-reader",
+	}}}, nil
+}
+
+func TestCleanCheckpointsReportsBlockedOnlySelection(t *testing.T) {
+	for _, show := range []bool{true, false} {
+		cmd := &cobra.Command{}
+		cmd.Flags().Bool("yes", !show, "")
+		out := captureStdout(t, func() {
+			err := runCleanCheckpoints(cmd, blockedCleanBackend{}, backend.CleanOptions{TaskID: "tk-source", Checkpoints: true, DryRun: show})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+		if !strings.Contains(out, "kept tk-source (fr-origin): still in use by tk-reader") {
+			t.Fatalf("missing blocker (show=%t): %s", show, out)
+		}
+	}
+}
 
 func captureStdout(t *testing.T, fn func()) string {
 	t.Helper()

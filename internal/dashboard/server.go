@@ -212,7 +212,7 @@ func (s *Server) registerRoutes() {
 
 	// ── §5.4 Jobs（提交只走草稿：POST /drafts → POST /drafts/{id}/submit）──
 	s.mux.HandleFunc("GET /api/v1/search", s.handleSearch)          // ?q=&limit=
-	s.mux.HandleFunc("GET /api/v1/flow-runs", s.handleListFlowRuns) // ?project=&archived=&status=&target=&limit=&offset=&steps=live|1
+	s.mux.HandleFunc("GET /api/v1/flow-runs", s.handleListFlowRuns) // ?project=&archived=&status=&target=&limit=&offset=&steps=live|1&include_active=1
 	s.mux.HandleFunc("GET /api/v1/flow-runs/{id}", s.handleGetFlowRun)
 	s.mux.HandleFunc("GET /api/v1/flow-runs/{id}/activity", s.handleFlowRunActivity)
 	s.mux.HandleFunc("GET /api/v1/flow-runs/{id}/log/search", s.handleFlowRunLogSearch)
@@ -663,7 +663,17 @@ func (s *Server) handleListFlowRuns(w http.ResponseWriter, r *http.Request) {
 	}
 
 	total := len(jobs)
-	jobs = paginate(jobs, q.Get("limit"), q.Get("offset"))
+	page := paginate(jobs, q.Get("limit"), q.Get("offset"))
+	// Monitoring asks for recent history plus every live flow run. Apply
+	// this after scoping, before graph hydration. Offset pages stay exact.
+	if !archived && !q.Has("offset") && q.Get("include_active") == "1" {
+		for _, older := range jobs[len(page):] {
+			if store.IsActiveStatus(older.Status) {
+				page = append(page, older)
+			}
+		}
+	}
+	jobs = page
 
 	// Per-job freshness (spec §6.1: jobs in one response may belong to
 	// DIFFERENT targets, so each row carries its own lane's timestamp).
@@ -1295,6 +1305,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 // writeError classifies an error into the v1 (status, code) pair (spec §2).
 // Handlers that already know the code should call writeErr directly.
 func writeError(w http.ResponseWriter, err error) {
+	recordErrorCause(w, err)
 	// Typed 409s carry structured payloads — handle before the string zoo.
 	var genChanged *backend.GenerationChangedError
 	if errors.As(err, &genChanged) {

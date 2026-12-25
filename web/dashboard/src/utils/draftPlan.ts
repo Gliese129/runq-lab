@@ -66,7 +66,8 @@ export function schedulerJobs(fresh: number, shards: number, pack: number, kept 
 
 /** flow.Decide's reasons → message keys (it words them in Chinese). */
 export const NOTE_KEYS: Record<string, string> = {
-  上一版失败: 'failed', 上一版被终止: 'killed', 命令变了: 'command', 上游变了: 'upstream', 上游新跑: 'upstream_new', 重跑: 'rerun', 有分片被删了: 'shard_gone',
+  上一版失败: 'failed', 上一版被终止: 'killed', 命令变了: 'command', 上游变了: 'upstream', 上游新跑: 'upstream_new', 重跑: 'rerun',
+  有分片被删了: 'shard_gone', 分片数变了: 'shard_changed',
 }
 
 /** "warning: …" lines the target side put in its preview (disk space …). */

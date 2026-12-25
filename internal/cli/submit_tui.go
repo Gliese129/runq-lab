@@ -114,6 +114,26 @@ func (t *submitTUI) take(res *backend.DraftResult) {
 	}
 }
 
+// A different revision needs its own keypress. Keep any pending editor
+// buffer separate so a reload neither loses it nor applies it silently.
+func (t *submitTUI) reloadConflict(err error) bool {
+	if !errors.Is(err, backend.ErrDraftConflict) {
+		return false
+	}
+	fmt.Fprintf(t.out, "%v\n", err)
+	res, readErr := t.d.GetDraft(t.ctx, t.draft.Draft.ID)
+	if readErr != nil {
+		fmt.Fprintf(t.out, "could not reload the changed draft: %v\n", readErr)
+		return true
+	}
+	if res.Source != t.req.Source {
+		t.req.Source, t.edited = res.Source, true
+	}
+	t.take(res)
+	fmt.Fprintln(t.out, "review the updated plan before submitting")
+	return true
+}
+
 func (t *submitTUI) render() {
 	fmt.Fprintln(t.out)
 	project := t.project
@@ -140,6 +160,8 @@ func (t *submitTUI) submit() (bool, error) {
 	case errors.Is(err, backend.ErrDraftGone):
 		fmt.Fprintln(t.out, "the draft sat idle too long and was planned again; look once more")
 		t.plan()
+		return false, nil
+	case t.reloadConflict(err):
 		return false, nil
 	case err != nil:
 		fmt.Fprintf(t.out, "not submitted: %v\n", err)
@@ -187,6 +209,9 @@ func (t *submitTUI) editFile() {
 		res, err := t.d.EditDraft(t.ctx, t.draft.Draft.ID, backend.DraftEdit{Rev: t.draft.Draft.Rev, Source: &text})
 		if errors.Is(err, backend.ErrDraftGone) {
 			t.draft = nil // plan the edits as a new draft below
+		} else if t.reloadConflict(err) {
+			fmt.Fprintln(t.out, "[e] reopens your edits")
+			return
 		} else if err != nil {
 			fmt.Fprintf(t.out, "the edited file does not plan, so the draft is as before:\n  %v\n[e] reopens your edits\n", err)
 			return
@@ -241,6 +266,9 @@ func (t *submitTUI) group() {
 		return
 	}
 	res, err := t.d.EditDraft(t.ctx, t.draft.Draft.ID, edit)
+	if t.reloadConflict(err) {
+		return
+	}
 	if errors.Is(err, backend.ErrDraftGone) {
 		t.req.Shards, t.req.Pack = edit.Shards, edit.Pack
 		t.plan()

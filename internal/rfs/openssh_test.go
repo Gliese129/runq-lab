@@ -244,6 +244,62 @@ func TestSystemSSHDeadMasterNeverFallsBack(t *testing.T) {
 	}
 }
 
+// A master may exit between operations before the quiet-time probe is due.
+// Replacement is safe at acquisition, never after starting the command.
+func TestSystemSSHReplaceExitedMasterBeforeUse(t *testing.T) {
+	f := newFaultSSH(t)
+	fs := NewSSHFS(systemTestConfig(t, f))
+	defer fs.Close()
+	if _, err := fs.Home(); err != nil {
+		t.Fatal(err)
+	}
+	old := currentTransport(fs)
+	if err := old.system.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	<-old.system.done
+	_, _, code, err := fs.Exec(t.Context(), "submit-once")
+	if err != nil || code != 0 || f.execRequests.Load() != 1 {
+		t.Fatalf("first command after master exit: code=%d err=%v executions=%d", code, err, f.execRequests.Load())
+	}
+	if currentTransport(fs) == old {
+		t.Fatal("exited master still in use")
+	}
+}
+
+func TestSystemSSHShareIdleProbeAcrossCallerDeadlines(t *testing.T) {
+	f := newFaultSSH(t)
+	fs := NewSSHFS(systemTestConfig(t, f))
+	defer fs.Close()
+	if _, err := fs.Home(); err != nil {
+		t.Fatal(err)
+	}
+	old := currentTransport(fs)
+	fs.conn.mu.Lock()
+	fs.conn.lastUsed = time.Now().Add(-livenessCheckAfter - time.Second)
+	fs.conn.mu.Unlock()
+	f.mode.Store(faultKeepalive)
+
+	// Two callers time out while the same remote "true" is blocked. Neither
+	// should wait for the probe's own deadline or terminate its master.
+	for range 2 {
+		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+		started := time.Now()
+		_, err := fs.WithContext(ctx).Home()
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) > time.Second {
+			t.Fatalf("deadline did not release caller: elapsed=%v err=%v", time.Since(started), err)
+		}
+	}
+	close(f.resumeKeepalive)
+	if _, err := fs.Home(); err != nil {
+		t.Fatal(err)
+	}
+	if currentTransport(fs) != old || f.keepaliveRequests.Load() != 1 {
+		t.Fatalf("expected a single shared probe on original master, got %d", f.keepaliveRequests.Load())
+	}
+}
+
 func TestSystemSSHFileTimeoutKeepsMaster(t *testing.T) {
 	f := newFaultSSH(t)
 	cfg := systemTestConfig(t, f)

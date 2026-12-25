@@ -80,6 +80,8 @@ const stateText = computed(() => {
   const sec = runSeconds(r, now.value)
   return [
     word,
+    r.status_source === 'inferred' ? t('run.inferred') : '',
+    r.provisional ? t('run.provisional') : '',
     sec == null ? '' : formatDuration(sec),
     r.status === 'running' && r.current_step != null ? `step ${r.current_step}` : '',
     r.finished_at ? relativeTime(r.finished_at) : '',

@@ -253,7 +253,7 @@ func showRun(cmd *cobra.Command, be backend.Backend, ref string) error {
 // printRun is one run for a person: what it is, how it stands, what it ran
 // with, why it failed.
 func printRun(w io.Writer, v *backend.TaskView, flowName string, maxWidth int) {
-	status := utils.StatusColor(v.Status)
+	status := runStatus(v.Status, v.StatusSource, v.Provisional)
 	if v.KillRequested && !store.IsTerminalTaskStatus(v.Status) {
 		status += utils.Dimf(" (kill asked)")
 	}
@@ -410,7 +410,7 @@ func printInputs(w io.Writer, v *backend.TaskView, ins []inputJSON) {
 	if v.Cell > 0 {
 		place = cellRange([]backend.TaskView{*v})
 	}
-	fmt.Fprintf(w, "%s  %s · %s · %s · %s\n", utils.IDColor(v.ID), v.Step, place, v.FlowRunID, utils.StatusColor(v.Status))
+	fmt.Fprintf(w, "%s  %s · %s · %s · %s\n", utils.IDColor(v.ID), v.Step, place, v.FlowRunID, runStatus(v.Status, v.StatusSource, v.Provisional))
 	if len(ins) == 0 {
 		fmt.Fprintln(w, "reads no other run")
 		return

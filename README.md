@@ -155,7 +155,7 @@ runq submit dr-… --note "first pass"   # → fr-…, the flow run
 ```
 
 ```
-dr-128e0d0f  unsorted/kl · project grpo → tsubame · 20 to run, 0 reused
+dr-128e0d0f rev 1  unsorted/kl · project grpo → tsubame · 20 to run, 0 reused
 
   cache ─▶ train ×6 ─▶ eval ×12 ─▶ report
 ```

@@ -353,7 +353,7 @@ func printRuns(w io.Writer, d *backend.FlowRunDetail, all bool) {
 		if n > 1 {
 			id = fmt.Sprintf("%d runs", n)
 		}
-		status := utils.StatusColor(t.Status)
+		status := runStatus(t.Status, t.StatusSource, t.Provisional)
 		if t.KillRequested {
 			status += utils.Dimf(" (kill asked)")
 		}
@@ -368,6 +368,17 @@ func printRuns(w io.Writer, d *backend.FlowRunDetail, all bool) {
 	}
 	_ = printRows(w, "", rows)
 	printRunFailures(w, runs, waits)
+}
+
+func runStatus(status, source string, provisional bool) string {
+	label := utils.StatusColor(status)
+	if source == "inferred" {
+		label += utils.Dimf(" (inferred)")
+	}
+	if provisional {
+		label += utils.Dimf(" (provisional)")
+	}
+	return label
 }
 
 // foldable: a run that has nothing of its own to show yet (a scheduler job

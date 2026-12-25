@@ -29,8 +29,9 @@ var cleanCmd = &cobra.Command{
 	Use:   "clean",
 	Short: "Delete runs and ALL their files (irreversible)",
 	Long: `Delete the runs the selectors match: the whole run directory, its log, its
-records, and flow runs left empty. THIS CANNOT BE UNDONE. Only runs that have
-ended are deleted.
+records, and flow runs left empty. THIS CANNOT BE UNDONE. Only settled runs
+are deleted. Runs still in use keep all files, including checkpoints.
+The preview lists what uses them.
 
 Selectors (at least one required):
   --older-than <dur>   Runs that finished longer ago than this
@@ -134,17 +135,12 @@ func runClean(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	if opts.Checkpoints {
-		return withBackend(cmd, func(be backend.Backend) error {
-			if err := resolveCleanRefs(cmd.Context(), be, &opts); err != nil {
-				return err
-			}
-			return runCleanCheckpoints(cmd, be, opts)
-		})
-	}
 	return withBackend(cmd, func(be backend.Backend) error {
 		if err := resolveCleanRefs(cmd.Context(), be, &opts); err != nil {
 			return err
+		}
+		if opts.Checkpoints {
+			return runCleanCheckpoints(cmd, be, opts)
 		}
 		// Always preview first — the ledger-backed dry run is cheap.
 		previewOpts := opts
@@ -154,6 +150,10 @@ func runClean(cmd *cobra.Command, args []string) error {
 			return err
 		}
 
+		yes, _ := cmd.Flags().GetBool("yes")
+		if !yes || opts.DryRun || len(result.Preview) == 0 {
+			printCleanSkipped(result.Skipped)
+		}
 		if len(result.Preview) == 0 {
 			fmt.Println("Nothing to clean.")
 			return nil
@@ -165,7 +165,6 @@ func runClean(cmd *cobra.Command, args []string) error {
 			return nil
 		}
 
-		yes, _ := cmd.Flags().GetBool("yes")
 		execOpts := opts
 		if !yes {
 			if term.IsTerminal(int(os.Stdin.Fd())) {
@@ -182,6 +181,7 @@ func runClean(cmd *cobra.Command, args []string) error {
 					fmt.Println("Aborted.")
 					return nil
 				}
+				execOpts = cleanSelection(opts, result.Preview)
 			}
 		}
 
@@ -190,6 +190,7 @@ func runClean(cmd *cobra.Command, args []string) error {
 			return err
 		}
 
+		printCleanSkipped(result.Skipped)
 		fmt.Printf("Deleted %d runs, %d flow runs", result.Tasks, result.Jobs)
 		if result.FreedBytes > 0 {
 			fmt.Printf(", freed %s", humanBytes(result.FreedBytes))
@@ -212,6 +213,7 @@ func runCleanCheckpoints(cmd *cobra.Command, be backend.Backend, opts backend.Cl
 		if err != nil {
 			return err
 		}
+		printCleanSkipped(result.Skipped)
 		if len(result.CheckpointJobs) == 0 {
 			fmt.Println("No checkpoints to clean.")
 			return nil
@@ -224,25 +226,35 @@ func runCleanCheckpoints(cmd *cobra.Command, be backend.Backend, opts backend.Cl
 			fmt.Println("Aborted.")
 			return nil
 		}
-		// Exact-set execute: only what was listed.
-		execOpts = backend.CleanOptions{Target: opts.Target, Checkpoints: true}
-		for _, p := range result.Preview {
-			execOpts.TaskIDs = append(execOpts.TaskIDs, p.TaskID)
-		}
+		execOpts = cleanSelection(opts, result.Preview)
 	}
 	result, err := be.Clean(cmd.Context(), execOpts)
 	if err != nil {
 		return err
 	}
-	for _, s := range result.Skipped {
-		fmt.Printf("  kept %s (%s): %s\n", s.TaskID, s.JobID, s.Reason)
-	}
+	printCleanSkipped(result.Skipped)
 	if result.Tasks == 0 && len(result.Failures) == 0 {
 		fmt.Println("No checkpoints to clean.")
 		return nil
 	}
 	fmt.Printf("Deleted checkpoints of %d runs in %d flow runs, freed %s\n", result.Tasks, result.Jobs, humanBytes(result.FreedBytes))
 	return cleanFailures(result)
+}
+
+// Confirming a listing must never add a previously protected run that
+// became cleanable while the prompt was open.
+func cleanSelection(opts backend.CleanOptions, preview []backend.CleanPreviewItem) backend.CleanOptions {
+	exec := backend.CleanOptions{Target: opts.Target, Checkpoints: opts.Checkpoints}
+	for _, p := range preview {
+		exec.TaskIDs = append(exec.TaskIDs, p.TaskID)
+	}
+	return exec
+}
+
+func printCleanSkipped(skipped []backend.CleanSkip) {
+	for _, s := range skipped {
+		fmt.Printf("  kept %s (%s): %s\n", s.TaskID, s.JobID, s.Reason)
+	}
 }
 
 // cleanFailures lists what a clean could not delete and fails the command:

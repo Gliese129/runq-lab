@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -30,14 +31,15 @@ type flowLane interface {
 // plannedFlow is a flow file expanded and decided for one project and
 // target: everything a preview shows and a submit writes.
 type plannedFlow struct {
-	file      *flow.File
-	plan      *flow.Plan
-	project   *project.Config
-	target    string
-	sectionID string
-	section   string
-	flowID    string // "" = the flow is new
-	warnings  []string
+	file       *flow.File
+	plan       *flow.Plan
+	project    *project.Config
+	target     string
+	generation string
+	sectionID  string
+	section    string
+	flowID     string // "" = the flow is new
+	warnings   []string
 }
 
 // flowRunSpec is what a flow run keeps of its submission (spec_json): the
@@ -63,6 +65,94 @@ func decodeFlowRunSpec(raw string) (*flowRunSpec, error) {
 	return &s, nil
 }
 
+// rerunShards translates IDs in the source submission into logical shard
+// selections. A later submission may already have superseded those IDs.
+func (s *flowRunSpec) rerunShards(selected map[string]bool) (map[flow.Identity][]bool, error) {
+	if len(selected) == 0 {
+		return nil, nil
+	}
+	if s.Plan == nil {
+		return nil, fmt.Errorf("no stored plan to locate the selected runs")
+	}
+	fresh := make(map[flow.Identity][]bool)
+	for _, run := range s.Plan.Runs {
+		if run == nil {
+			return nil, fmt.Errorf("missing run in the stored plan")
+		}
+		ids := s.Runs[run.Key]
+		for index, id := range ids {
+			if !selected[id] {
+				continue
+			}
+			key := flow.IdentityOf(run)
+			if fresh[key] == nil {
+				fresh[key] = make([]bool, len(ids))
+			} else if len(fresh[key]) != len(ids) {
+				return nil, fmt.Errorf("inconsistent shard counts for %s in the stored plan", run.Key)
+			}
+			fresh[key][index] = true
+			delete(selected, id)
+		}
+	}
+	for id := range selected {
+		return nil, fmt.Errorf("run %s is not a member", id)
+	}
+	return fresh, nil
+}
+
+// changeSincePreview allows additional reuse, but never swaps out an
+// already selected input or adds unreviewed work, even at equal totals.
+func (p *plannedFlow) changeSincePreview(next *plannedFlow) string {
+	if p.target != next.target {
+		return fmt.Sprintf("target changed from %s to %s", p.target, next.target)
+	}
+	if p.generation != next.generation {
+		return fmt.Sprintf("target %s configuration changed", p.target)
+	}
+	if p.sectionID != next.sectionID || p.project.ID != next.project.ID || (p.flowID != "" && p.flowID != next.flowID) {
+		return "project, section or flow changed"
+	}
+	before, _ := p.plan.Counts()
+	after, _ := next.plan.Counts()
+	if after > before {
+		return fmt.Sprintf("new runs increased from %d to %d", before, after)
+	}
+	if after > 0 && !reflect.DeepEqual(executionConfig(*p.project), executionConfig(*next.project)) {
+		return "project execution settings changed"
+	}
+	if len(p.plan.Runs) != len(next.plan.Runs) {
+		return "the set of runs changed"
+	}
+	for i, old := range p.plan.Runs {
+		run := next.plan.Runs[i]
+		if old.Key != run.Key || flow.IdentityOf(old) != flow.IdentityOf(run) || old.Template != run.Template ||
+			old.Command != run.Command || !slices.Equal(old.Upstreams, run.Upstreams) {
+			return fmt.Sprintf("command or inputs changed for %s", old.Key)
+		}
+		if old.Decision == flow.DecisionReuse && !slices.Equal(old.Reused, run.Reused) {
+			return fmt.Sprintf("reused runs changed for %s", old.Key)
+		}
+		ids := run.Kept
+		if run.Decision == flow.DecisionReuse {
+			ids = run.Reused
+		}
+		for j, id := range old.Kept {
+			if id != "" && (j >= len(ids) || ids[j] != id) {
+				return fmt.Sprintf("reused shard %d changed for %s", j+1, old.Key)
+			}
+		}
+	}
+	return ""
+}
+
+// Registration metadata and advisory checks cannot change a submission.
+// The selected target and actual command templates are compared above.
+func executionConfig(cfg project.Config) project.Config {
+	cfg.SourcePath, cfg.SourceSHA, cfg.CmdTemplate = "", "", ""
+	cfg.Targets, cfg.Preflight = nil, nil
+	return cfg
+}
+
 // planDraft parses, expands and decides a draft's flow file.
 func (m *MultiBackend) planDraft(ctx context.Context, d *draft) error {
 	f, err := flow.Parse([]byte(d.req.Source), d.req.SourcePath)
@@ -78,7 +168,7 @@ func (m *MultiBackend) planDraft(ctx context.Context, d *draft) error {
 	if d.req.Target != "" {
 		f.Target = d.req.Target
 	}
-	pf, err := m.planFlow(ctx, f, d.fresh, d.shards)
+	pf, err := m.planFlow(ctx, f, d.decide)
 	if err != nil {
 		return err
 	}
@@ -88,7 +178,7 @@ func (m *MultiBackend) planDraft(ctx context.Context, d *draft) error {
 
 // planFlow resolves the project, section and target of a flow file, then
 // expands it and decides which runs are reused.
-func (m *MultiBackend) planFlow(ctx context.Context, f *flow.File, fresh map[string]bool, shards map[string]int) (*plannedFlow, error) {
+func (m *MultiBackend) planFlow(ctx context.Context, f *flow.File, decide flow.DecideOptions) (*plannedFlow, error) {
 	if len(m.snapshot()) == 0 {
 		return nil, noTargetConfiguredError()
 	}
@@ -116,6 +206,9 @@ func (m *MultiBackend) planFlow(ctx context.Context, f *flow.File, fresh map[str
 		return nil, fmt.Errorf("target %s cannot run flows", target)
 	}
 	pf := &plannedFlow{file: f, project: proj, target: target}
+	if g, ok := be.(interface{ Generation() string }); ok {
+		pf.generation = g.Generation()
+	}
 	if strings.TrimSpace(f.Section) != "" {
 		if pf.sectionID, err = m.store.ResolveSection(ctx, proj.ProjectName, f.Section); err != nil {
 			return nil, err
@@ -160,7 +253,7 @@ func (m *MultiBackend) planFlow(ctx context.Context, f *flow.File, fresh map[str
 	if pf.flowID != "" {
 		h = flowHistory{ctx: ctx, st: m.store, flowID: pf.flowID}
 	}
-	if err := flow.Decide(plan, h, flow.DecideOptions{Fresh: fresh, Shards: shards}); err != nil {
+	if err := flow.Decide(plan, h, decide); err != nil {
 		return nil, err
 	}
 	pf.plan = plan
@@ -229,7 +322,7 @@ func (m *MultiBackend) assemble(ctx context.Context, d *draft, frID, root string
 			runIDs[r.Key] = r.Reused
 			continue
 		}
-		ids := make([]string, max(d.shards[r.Step], 1))
+		ids := make([]string, r.Shards)
 		copy(ids, r.Kept)
 		for i := range ids {
 			if ids[i] == "" {
@@ -382,7 +475,7 @@ func (m *MultiBackend) assemble(ctx context.Context, d *draft, frID, root string
 	}
 	sub.Packs = packRuns(sub.New, d.pack)
 	req.Packs = sub.Packs
-	spec := flowRunSpec{Source: d.req.Source, SourcePath: d.req.SourcePath, Plan: plan, Shards: d.shards, Pack: d.pack, Runs: runIDs}
+	spec := flowRunSpec{Source: d.req.Source, SourcePath: d.req.SourcePath, Plan: plan, Shards: d.decide.Shards, Pack: d.pack, Runs: runIDs}
 	raw, err := json.Marshal(spec)
 	if err != nil {
 		return nil, err
@@ -479,10 +572,8 @@ func (m *MultiBackend) previewPlanned(ctx context.Context, d *draft) (PreviewRes
 }
 
 // submitPlanned writes a draft's flow run and hands its new runs to the
-// target lane.
+// target lane. SubmitDraft holds the routing lease from replanning.
 func (m *MultiBackend) submitPlanned(ctx context.Context, d *draft, note string) (*DraftSubmitResult, error) {
-	m.routingMu.RLock()
-	defer m.routingMu.RUnlock()
 	pf := d.planned
 	lane, err := m.laneFor(pf)
 	if err != nil {

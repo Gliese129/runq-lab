@@ -81,7 +81,8 @@ steps:
 or a retry is this file drafted again: what succeeded or is on its way is reused, the
 rest runs. A different question is a new flow file.
 
-**Compare "N to run" with what you meant to add** before you submit. More than that means
+**Compare "N to run" with what you meant to add** before you submit, and submit the revision
+you read (`--rev N`, printed with the draft). More than that means
 the command text, an upstream or a shared param changed → `references/flows.md`, "What
 is reused". The same file explains how to plan the tables, and every field.
 
@@ -114,7 +115,7 @@ A worked example with the merge → `references/flows.md`, "Shards and packs".
 | Goal | Command |
 |---|---|
 | Plan (submits nothing) | `runq draft flow.yaml` → `dr-…`: the graph, what runs or is reused and why, checks |
-| Submit | `runq submit dr-… --note "<why>" --json` → `flow_run_id`, `new_runs`, `reused`, `tables`, `url` (repeat-safe) |
+| Submit | `runq submit dr-… --rev N --note "<why>" --json` → `flow_run_id`, `new_runs`, `reused`, `tables`, `url` (repeat-safe) |
 | Change a draft | edit the file and draft again, or `runq draft edit dr-… -f flow.yaml` |
 | Failed part again | `runq draft --from fr-…`: the failed and killed runs and what reads them, with the file as submitted (of a split run, the failed shards). `--run tk-…` adds a run that succeeded; `--all` takes everything |
 | Flow runs / the runs of one | `runq ps` · `runq ps fr-… --json` (`--fresh` looks at the cluster first, `--all` unfolds) |
@@ -159,6 +160,10 @@ project. `--json` is a compact summary, `--detail` the full payload. From a tool
 - A flow run ends as `done` (no run failed), `partial` (some succeeded, some failed),
   `failed` (none succeeded) or `killed` (someone stopped it, whatever had succeeded). A run
   that ends with `上游失败：tk-…` (upstream failed) never started: go to the run it names.
+- `inferred` next to a status is runq's guess: the scheduler no longer lists the run and it left
+  no verdict. `provisional` (`"provisional": true` in `--json`) means later evidence can still
+  correct it, for up to a day. Look at the log, and report it as unconfirmed, before you rerun
+  something expensive.
 - A pending run with something under `WAITS ON` waits for that run; with nothing there it is
   queued, by the cluster or by runq at `max_inflight`.
 - Take times from `queue_seconds` and `elapsed_seconds`; a missing value is unknown.
@@ -191,7 +196,8 @@ They read your reports between other work, so keep them to 3–5 lines.
    researcher before `--shared`, which also takes runs from another flow run. To change one
    queued run, weigh letting the rest finish first; what you stop loses its place in the queue.
 5. Preview `runq clean` with `--show` and confirm with the researcher: deletion is final,
-   and later flow runs may reuse or read those runs.
+   and later flow runs may reuse or read those runs. runq keeps the runs that unfinished work
+   still reads or reuses, and names what uses them.
 6. Leave runq's own files (status.json, run.sh, the database) to runq, and keep secrets in
    `<working_dir>/.env`.
 7. Look things up in this order: `runq <cmd> --help`, the references, runq's source.

@@ -289,7 +289,7 @@ func TestRerunDraftAndGrouping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if one.Draft.New != 1 || one.Draft.Reused != 6 {
+	if one.Draft.New != 1 || one.Draft.Reused != 7 { // including both prep shards
 		t.Fatalf("rerun-one draft = %+v", one.Draft)
 	}
 }
@@ -400,13 +400,34 @@ func TestDraftGroupingAtCreateAndRunPlaces(t *testing.T) {
 		t.Fatalf("%d runs, runs by scheduler job = %v", len(runs), jobs)
 	}
 	markAll(t, st, "success")
-	// The rerun keeps the grouping except where told otherwise.
+	// The same split keeps all eight runs.
+	same, err := m.RerunDraft(ctx, RerunRequest{FlowRun: sub.FlowRunID})
+	if err != nil || same.Draft.Reused != 8 || same.Plan.Run("prep#1").ReusedStatus != "success" {
+		t.Fatalf("same split = %+v, %v", same, err)
+	}
+	// So does another split, or a file drafted again without its flag:
+	// finished work is not repeated for how it was cut.
 	rr, err := m.RerunDraft(ctx, RerunRequest{FlowRun: sub.FlowRunID, Shards: map[string]int{"prep": 1}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rr.Draft.Shards != nil || rr.Draft.Pack["eval"] != 4 || rr.Plan.Run("prep#1").ReusedStatus != "success" {
+	if rr.Draft.Shards != nil || rr.Draft.Pack["eval"] != 4 || rr.Draft.New != 0 || rr.Draft.Reused != 8 {
 		t.Fatalf("rerun draft = %+v %+v", rr.Draft, rr.Plan.Run("prep#1"))
+	}
+	if more := previewDraft(t, m, draftFlow+"  probe: {command: echo}\n"); more.Draft.New != 1 || more.Draft.Reused != 8 {
+		t.Fatalf("one step added without the flag = %+v", more.Draft)
+	}
+	// With a shard to run again, another split runs all of prep, and its
+	// consumers.
+	if _, err := st.DB().Exec("UPDATE runs SET status='failed', status_source='wrapper' WHERE step='prep' AND shard_index=1"); err != nil {
+		t.Fatal(err)
+	}
+	rr, err = m.RerunDraft(ctx, RerunRequest{FlowRun: sub.FlowRunID, Shards: map[string]int{"prep": 3}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := rr.Plan.Run("prep#1"); rr.Draft.New != 9 || rr.Draft.Reused != 0 || r.Note != flow.NoteShardChanged || r.Kept != nil {
+		t.Fatalf("rerun draft = %+v %+v", rr.Draft, r)
 	}
 }
 

@@ -264,7 +264,9 @@
   "sections.new_placeholder": "セクション名",
   "sections.moved": "{section} に移動しました",
   "drafts.discard": "破棄",
-  "drafts.conflict": "下書きが別の場所で変わりました · 再読み込み済み",
+  "drafts.conflict": "計画が変わりました。送信前に第 {rev} 版を確認してください。",
+  "drafts.changed_runs": "新規実行数 {before} → {after}",
+  "drafts.changed_target": "ターゲット {from} → {to}",
   "views.default_views": "結果表ごと",
   "views.metric": "指標",
   "views.better_higher": "大きいほど良い",
@@ -450,6 +452,8 @@
   "run.tab_params": "パラメータとコマンド",
   "run.job_n": "ジョブ {n}",
   "run.sched_job": "スケジューラのジョブ",
+  "run.inferred": "推定結果",
+  "run.provisional": "確認待ち",
   "run.sched_name": "ジョブ名",
   "run.sched_state": "スケジューラの状態",
   "run.shard": "分割",
@@ -488,5 +492,6 @@
   "run.metrics_all": "すべての指標",
   "run.metrics_hint": "最新値 · クリックで描画",
   "drafts.note_shard_gone": "シャードが削除されています",
+  "drafts.note_shard_changed": "シャード数が変わりました",
   "drafts.shards_again": "{all} シャード中 {n} を再実行"
 }

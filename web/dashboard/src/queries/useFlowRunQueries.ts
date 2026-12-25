@@ -49,10 +49,11 @@ export function useFlowRunQuery(id: MaybeRefOrGetter<string>) {
     queryKey: computed(() => qk.flowRun(toValue(id))),
     queryFn: ({ signal }) => flowRunsApi.get(toValue(id), { silent: true, signal }),
     enabled: computed(() => !!toValue(id)),
-    // Live only while the graph is: a settled one stops polling.
+    // A provisional terminal can still be corrected by reconciliation.
     refetchInterval: (q) => {
       const d = q.state.data
-      if (!d || !isLive(d.flow_run)) return false
+      if (!d) return false
+      if (!isLive(d.flow_run)) return d.runs?.some(r => r.provisional) ? 30_000 : false
       const caps = d.capabilities ?? config.capabilitiesFor(d.flow_run.target)
       return caps.state_model === 'poll' ? 30_000 : 3_000
     },

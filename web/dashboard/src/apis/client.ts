@@ -65,6 +65,8 @@ async function request<T>(method: string, path: string, body?: unknown, opts?: R
     onApiSuccess()
     return res.data
   } catch (e: any) {
+    // A query may be superseded while the service is healthy.
+    if (axios.isCancel(e)) throw e
     if (axios.isAxiosError(e)) {
       const status = e.response?.status || 0
       const msg = e.response?.data?.error || e.message || 'Network error'

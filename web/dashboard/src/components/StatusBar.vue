@@ -107,7 +107,7 @@ const identityLabel = computed(() => {
 watch(
   () => conn.connected.value,
   (now, before) => {
-    if (now && before === false) void qc.invalidateQueries()
+    if (now && before === false) void qc.invalidateQueries({}, { cancelRefetch: false })
   },
 )
 </script>

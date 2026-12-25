@@ -68,7 +68,7 @@ for a new one when it is the same cell (for a step without a table: the same ste
 params), has the same command text and read the same runs, and it succeeded or is still
 on its way. A failed or killed run, or one being cancelled, is run again, and so is
 everything that reads a run that starts anew. Of a run split into shards only the shards
-that failed run again, while the split stays the same; the cell's new version is made of
+that failed run again, while the split stays the same (under another split the whole cell does); the cell's new version is made of
 the new shards and the ones that stand.
 
 So adding a value to a sweep runs only the new cells, and changing a walltime runs
@@ -84,6 +84,9 @@ A flow run that has ended is
 - `done` when no run failed;
 - `failed` when some failed and none succeeded;
 - `partial` when some succeeded and some failed.
+
+A run's end can be a guess: the scheduler stopped listing it and it left no verdict. It is shown as
+`inferred`, and as `provisional` as long as later evidence can still correct it, for up to a day.
 
 It reads all of its runs, the reused ones included; killed ones are counted on their
 own.

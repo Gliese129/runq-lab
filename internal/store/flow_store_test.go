@@ -131,6 +131,35 @@ func TestInsertFlowRunCellsVersionsReuse(t *testing.T) {
 	}
 }
 
+func TestInsertFlowRunRollsBackOnStatusFailure(t *testing.T) {
+	s, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := t.Context()
+	// Fail the final status update after all members have been written.
+	if _, err := s.DB().Exec(`CREATE TRIGGER fail_status BEFORE UPDATE OF status ON flow_runs
+		BEGIN SELECT RAISE(ABORT, 'status write failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	sub := &FlowRunSubmission{ProjectID: seedProject(t, s, "p"), ProjectName: "p", FlowName: "f",
+		FlowRun: FlowRun{ID: "fr-a", Target: "local", SpecJSON: "{}"},
+		New:     []NewRun{{Run: Run{ID: "tk-a", Step: "s", ProjectName: "p", Status: "pending"}}}}
+	if err := s.InsertFlowRun(ctx, sub); err == nil || !strings.Contains(err.Error(), "status write failed") {
+		t.Fatalf("initial status failure: %v", err)
+	}
+	if fr, err := s.GetFlowRun(ctx, "fr-a"); err != nil || fr != nil {
+		t.Fatalf("failed submission persisted a flow run: %+v, %v", fr, err)
+	}
+	if _, err := s.DB().Exec("DROP TRIGGER fail_status"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InsertFlowRun(ctx, sub); err != nil {
+		t.Fatalf("retry should succeed with the same IDs: %v", err)
+	}
+}
+
 func TestLegacyDatabaseIsRefused(t *testing.T) {
 	s, err := Open(":memory:")
 	if err != nil {

@@ -361,10 +361,7 @@ func (f *RemoteForward) session(ctx context.Context) error {
 		for {
 			select {
 			case <-ticker.C:
-				probe, cancel := context.WithTimeout(ctx, livenessTimeout)
-				_, err := sshCall(probe, client, func() (bool, error) { _, _, e := client.SendRequest("keepalive@runq", true, nil); return true, e })
-				cancel()
-				if err != nil {
+				if err := client.probe(ctx); err != nil {
 					keepaliveErr <- fmt.Errorf("keepalive: %w", err)
 					_ = client.Close()
 					return
@@ -392,12 +389,8 @@ func (f *RemoteForward) session(ctx context.Context) error {
 		return err
 	default:
 	}
-	if client.system != nil {
-		select {
-		case <-client.system.done:
-			return fmt.Errorf("OpenSSH transport ended: %v: %s", client.system.waitErr, client.system.stderr.String())
-		default:
-		}
+	if client.masterExited() {
+		return fmt.Errorf("OpenSSH transport ended: %v: %s", client.system.waitErr, client.system.stderr.String())
 	}
 	if serveErr != nil {
 		return fmt.Errorf("serve: %w", serveErr)

@@ -22,7 +22,7 @@ Errors say what is wrong and how to fix it, and exit non-zero.
 | `runq draft edit dr-… [-f flow.yaml] [--shard step=N] [--pack step=N] [--rev N]` | Replace a draft's file, or change its grouping (`N=1` undoes it) |
 | `runq draft discard dr-…` | Throw a draft away now |
 | `runq show dr-… [--yaml \| --preview]` | The draft again; its flow file; the submit line and run.sh of its first run |
-| `runq submit dr-… [--note "why"] [--rev N] [--json]` | Submit it → `flow_run_id`, `new_runs`, `reused`, `tables`, `url`. The same draft again returns the same flow run |
+| `runq submit dr-… [--note "why"] [--rev N] [--json]` | Submit it → `flow_run_id`, `new_runs`, `reused`, `tables`, `url`. The same draft again returns the same flow run. When the plan now starts more runs, reads other runs or uses changed settings, nothing is submitted: the draft gets a new rev to look at, and `--rev N` confirms it |
 | `runq submit <flow.yaml>` (at a terminal) | Show the plan, then one key: `s` submit, `e` edit the file, `g` group, `p` project, `q` quit. Outside a terminal use `runq draft` |
 | `runq kill fr-… [--shared]` | Stop a flow run: running runs are cancelled, pending ones never start. Runs another flow run needs go on, and the output names them; `--shared` stops those too |
 | `runq export fr-… [-o file]` | The flow file it was submitted with, comments included |
@@ -124,7 +124,7 @@ starts and serves history and the dashboard.
 
 | Command | What it does |
 |---|---|
-| `runq clean --run tk-… --show` | Preview what would be deleted |
+| `runq clean --run tk-… --show` | Preview what would be deleted. Runs that unfinished work still reads or reuses are kept, checkpoints too, and the preview names what uses them |
 | `runq clean --run tk-… --yes` | Delete the run's directory, log and records — **irreversible** |
 | `runq clean --flow-run fr-… --show` | Every run a flow run started, not the ones it reused |
 | `runq clean --checkpoints --older-than 7d --show` | Checkpoint bytes per run and the filesystems' free space; without `--show`, deletes `checkpoints/*` only |

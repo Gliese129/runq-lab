@@ -35,11 +35,13 @@ type faultSSH struct {
 	wg                sync.WaitGroup
 	keepaliveRequests atomic.Int32
 	execRequests      atomic.Int32
+	resumeKeepalive   chan struct{}
 }
 
 const (
-	testHangCommand = "RUNQ_TEST_HANG"
-	testSlowCommand = "RUNQ_TEST_SLOW"
+	testHangCommand   = "RUNQ_TEST_HANG"
+	testStreamCommand = "RUNQ_TEST_STREAM"
+	testSlowCommand   = "RUNQ_TEST_SLOW"
 )
 
 const (
@@ -51,6 +53,7 @@ const (
 	faultMaskedSocket = 6
 	faultKeepalive    = 7
 	faultOwnerWrite   = 8
+	faultExecAck      = 9
 )
 
 func newFaultSSH(t *testing.T, configure ...func(*ssh.ServerConfig)) *faultSSH {
@@ -71,6 +74,7 @@ func newFaultSSH(t *testing.T, configure ...func(*ssh.ServerConfig)) *faultSSH {
 		t.Fatal(err)
 	}
 	f := &faultSSH{hostKey: signer.PublicKey(), listener: ln, root: dir, sockets: map[string]net.Listener{}}
+	f.resumeKeepalive = make(chan struct{})
 	f.cfg = SSHConfig{Host: ln.Addr().String(), User: "test", OperationTimeout: 500 * time.Millisecond, HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
 		if string(key.Marshal()) != string(signer.PublicKey().Marshal()) {
 			return errors.New("wrong test host")
@@ -182,6 +186,9 @@ func newFaultSSH(t *testing.T, configure ...func(*ssh.ServerConfig)) *faultSSH {
 								return
 							case "exec":
 								f.execRequests.Add(1)
+								if f.mode.Load() == faultExecAck {
+									continue // received the command, lost its acknowledgement
+								}
 								_ = r.Reply(true, nil)
 								if f.mode.Load() == faultExec {
 									_ = server.Close()
@@ -190,8 +197,20 @@ func newFaultSSH(t *testing.T, configure ...func(*ssh.ServerConfig)) *faultSSH {
 								var code uint32
 								var command struct{ Command string }
 								_ = ssh.Unmarshal(r.Payload, &command)
+								if command.Command == "true" && f.mode.Load() == faultKeepalive {
+									f.keepaliveRequests.Add(1)
+									select {
+									case <-f.resumeKeepalive:
+									case <-req:
+										return
+									}
+								}
 								if strings.Contains(command.Command, testHangCommand) {
 									continue // runs until the client closes this session
+								}
+								if strings.Contains(command.Command, testStreamCommand) {
+									_, _ = channel.Write([]byte("log line\n"))
+									continue
 								}
 								if strings.Contains(command.Command, testSlowCommand) {
 									time.Sleep(400 * time.Millisecond)
@@ -345,6 +364,53 @@ func TestHandshakeAndSFTPTimeoutAndClose(t *testing.T) {
 		t.Fatal("Close did not cancel handshake")
 	}
 }
+
+// An outage should cause one failed handshake for a group of concurrent
+// callers. A later operation must still have a chance to reconnect.
+func TestConcurrentCallersShareHandshakeFailure(t *testing.T) {
+	f := newFaultSSH(t)
+	cfg := f.cfg
+	cfg.OperationTimeout = 3 * time.Second
+	var attempts atomic.Int32
+	reject := make(chan struct{})
+	badKey := errors.New("test host key mismatch")
+	cfg.HostKeyCallback = func(string, net.Addr, ssh.PublicKey) error {
+		attempts.Add(1)
+		<-reject
+		return badKey
+	}
+	fs := NewSSHFS(cfg)
+	defer fs.Close()
+
+	const batch = 8
+	results := make(chan error, batch)
+	for range batch {
+		go func() { _, err := fs.Home(); results <- err }()
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		fs.conn.mu.Lock()
+		active := fs.conn.active
+		fs.conn.mu.Unlock()
+		if active == batch && attempts.Load() > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(reject)
+	for range batch {
+		if err := <-results; !errors.Is(err, badKey) {
+			t.Fatalf("lost handshake failure: %v", err)
+		}
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("%d callers caused %d handshakes", batch, got)
+	}
+	if _, err := fs.Home(); !errors.Is(err, badKey) || attempts.Load() != 2 {
+		t.Fatalf("subsequent operation did not redial: %v", err)
+	}
+}
+
 func TestForwardCancellationDuringBind(t *testing.T) {
 	f := newFaultSSH(t)
 	f.mode.Store(faultBind)

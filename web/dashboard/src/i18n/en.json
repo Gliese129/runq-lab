@@ -264,7 +264,9 @@
   "sections.new_placeholder": "Section name",
   "sections.moved": "Moved to {section}",
   "drafts.discard": "Discard",
-  "drafts.conflict": "The draft changed elsewhere · reloaded",
+  "drafts.conflict": "The plan changed. Review revision {rev} before submitting.",
+  "drafts.changed_runs": "New runs {before} → {after}",
+  "drafts.changed_target": "Target {from} → {to}",
   "views.default_views": "By result table",
   "views.metric": "metric",
   "views.better_higher": "higher is better",
@@ -450,6 +452,8 @@
   "run.tab_params": "Params & command",
   "run.job_n": "job {n}",
   "run.sched_job": "Scheduler job",
+  "run.inferred": "Inferred",
+  "run.provisional": "Awaiting confirmation",
   "run.sched_name": "Job name",
   "run.sched_state": "Scheduler state",
   "run.shard": "Shard",
@@ -488,5 +492,6 @@
   "run.metrics_all": "All metrics",
   "run.metrics_hint": "latest value · click to draw",
   "drafts.note_shard_gone": "a shard was deleted",
+  "drafts.note_shard_changed": "the shard count changed",
   "drafts.shards_again": "{n} of {all} shards again"
 }
