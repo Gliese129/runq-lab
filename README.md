@@ -59,7 +59,7 @@ starting at login, and verifies checksums. After an upgrade, run `runq serve res
 | `RUNQ_START_DAEMON=1` | Start (or restart) the runq service after install |
 | `RUNQ_AUTOSTART=0\|1` | Start the runq service when you log in (asked at a terminal, default yes); `0` removes it |
 | `RUNQ_INSTALL_DIR=…` | Custom install path |
-| `RUNQ_VERSION=v…` | Pin a release, e.g. `v0.8.0` |
+| `RUNQ_VERSION=v…` | Pin a release, e.g. `v0.8.1` |
 
 Starting at login uses a LaunchAgent on macOS
 (`~/Library/LaunchAgents/io.github.gliese129.runq.plist`) and a systemd user
