@@ -23,7 +23,7 @@ setting visible in the draft's preview, and applies it the same way to every run
 | choosing `--resume` | a step that reads the earlier run: `--resume_from {{@tk-…}}/checkpoints/<name>` |
 | `qsub -hold_jid`, "wait for the job, then submit the next" | a ref: `{{@train}}` in the next step's command |
 | train → eval → report in one script, skipping what is done | one step per stage; a draft reuses the stages that succeeded |
-| splitting one job by index | `--shard step=N` on the draft; the script reads `RUNQ_SHARD`, `RUNQ_NUM_SHARDS` |
+| splitting one run by index | `--shard step=N` on the draft; the script reads `RUNQ_SHARD`, `RUNQ_NUM_SHARDS` |
 | rsync to another cluster | project `targets:` + `<working_dir>/.rsync` (mirrored on submit) |
 | waiting on `qstat` | `runq ps fr-… --json` when there is a reason to look |
 

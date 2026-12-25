@@ -16,9 +16,10 @@ step, then act or report; one retry is usually enough to tell a blip from a faul
 | `handshake failed` although `ssh <host>` works in your shell | the service started without your ssh-agent | `runq serve restart` from a shell with `SSH_AUTH_SOCK` |
 | `field fixed_params not found in type flow.File` (or `cells`, `name … sweep`) | the file is an old job.yaml | rewrite it: `references/migration.md` |
 | `command names unknown param(s) x` | `{{x}}` in the command, no value in this step | add `x` to `params:` or `sweep:` |
-| `template references unknown parameter(s): x` | the target's `submit_template` uses `{{param.x}}` and the run has none | add `x` to the flow's `params:` |
+| `param param.x not found` (`! preview: render submit_template` in a draft) | the target's `submit_template` uses `{{param.x}}` and the run has none | add `x` to the flow's `params:` |
 | `@train[…]: no run of train has kl=0.2 (values: …)` | the filter names a value the step does not sweep | use one of the values it lists |
 | `sweep kl is also a param of the runs sweep ckpt reads` | the ref already brings `kl` along | drop your `kl` axis, or rename it |
+| `--until "train.step>=1": "train" matches 9 watched runs` | a step name stands for a run only when the step has one | name the run, `tk-….step>=1`, or drop the name: `step>=1` |
 | `… are the same cell` | two sweep combinations have equal experiment params | drop one, or add the param that tells them apart |
 | `{{@ready}}: a join step has no directory` | a join is only for waiting | `after: ["@ready"]`, and name the step you read |
 | `no such run in project …` | `{{@tk-…}}` is in another project, or cleaned | pass a path as a param |
@@ -39,6 +40,8 @@ step, then act or report; one retry is usually enough to tell a blip from a faul
 
 ## State looks wrong
 
+- **`pending` although the log has output, or the run is over**: the service looks at a
+  cluster about every two minutes; `runq ps fr-… --fresh` looks now.
 - **Still `pending`**: `WAITS ON` in `runq ps fr-…` names an unfinished upstream;
   with nothing there the cluster is queueing it. `ssh <host> qstat -j <ext_id>`
   shows the reason/resources. Nothing to fix in runq.

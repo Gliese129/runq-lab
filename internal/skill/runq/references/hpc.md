@@ -112,11 +112,9 @@ A reservation is an external param, so moving a flow into one reuses what is don
   upstream on another target) runq submits the downstream run after its
   upstreams succeed, and the run shows "等 runq：…" meanwhile.
 - Packed runs (`--pack step=N`) share one scheduler job and one `max_inflight`
-  slot and go one after another. Set the time limit (`h_rt`, walltime) for all N
-  together; `{{timeout}}` is their sum. Each run keeps its own directory, log
-  and result, and one failing does not stop the next. Runs the job never got to
-  fail with "调度器作业在轮到它之前就结束了". Tested with a stand-in scheduler only so
-  far: start with a small pack on a real cluster.
+  slot. `{{timeout}}` is the sum of theirs; a `h_rt` param is yours to set for all N.
+  Runs the job never got to fail with "调度器作业在轮到它之前就结束了". More in
+  `references/flows.md`, "Shards and packs".
 
 ## Project home and cross-target sync
 
@@ -136,8 +134,10 @@ are never synced. A project without `targets` is pinned to its `target`.
 
 - Each run's `run.sh` writes `status.json` at start, exit, and on scheduler
   kill (signal trap). Reading it is a file read, not a scheduler query.
-- `status_template` probes only cover runs that died silently; probes are
-  rate-limited. `runq ps fr-… --fresh` forces one.
+- The service reads those files about every two minutes, and curves about every
+  five. `runq ps fr-… --fresh` reads them now (at most every 10 s).
+- `status_template` probes only cover runs that died silently. They cost the
+  login node more, so they run every 15 minutes, and at most every 5 with `--fresh`.
 - Every submit/kill is logged with the fully rendered command and raw
   scheduler output in `~/.runq/logs/runq.log`.
 - Each run starts in `working_dir`; stdout/stderr go to the run's log

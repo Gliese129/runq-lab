@@ -256,6 +256,19 @@ on the login node, set `hpc: preflight_local: false`: `env_activation` (and an
 `interpreter` lookup that needs the env) then report skipped; the file checks
 still run.
 
+## Connection problems
+
+runq uses the system OpenSSH with your own configuration and agent: use the same host alias as
+in `ssh <host>`. Jump hosts, known-hosts files and the choice of key stay in SSH config, and runq
+keeps no credentials of its own. Background connections cannot ask for a password
+(`BatchMode=yes`). A configuration change applies on the next connection; a changed
+`SSH_AUTH_SOCK` needs `runq serve restart` from the new environment.
+
+**Targets → SSH diagnostics** in the dashboard and `runq doctor` tell the SSH connection and the
+remote CLI tunnel apart. They show the phase that failed, the original error, the next retry, and
+a command that reproduces the login with `ssh -vvv`. `runq serve status` prints where the service
+log is. runq has its own control sockets and never closes the SSH sessions of your terminal.
+
 ## Debugging a failed submit
 
 1. Read the error — runq errors state the fix.

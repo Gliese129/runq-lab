@@ -1,24 +1,51 @@
-# Views: choose the shortest route
+# Results tables and views: choose the shortest route
 
-Often no view is needed: write results with `runq.stats` and the table's
-Results tab (and `runq view --experiment ex-…`) lays each section out from what
-the rows say. Declare a view when the researcher wants a different table.
-Declare a view once. At later checks read `runq view <name>`; inspect source
-freshness/attention, then fetch logs only for actionable IDs.
+1. **Nothing to do**: write rows with `runq.result` (and `runq.stats` for errors). The
+   table's Results tab and `runq view --experiment ex-…` lay them out.
+2. **Another arrangement of the same numbers**: the researcher does it on the Results tab,
+   where a line above the table sets the order of the grouping (drag), and shows or hides
+   errors, best / second best and a heat colouring; a column's edge sets its width. The browser
+   remembers it; files and exports stay as they are. Mention it rather than writing a view for it.
+3. **Other content** (a mean over seeds, a pivot, a baseline, chosen columns, a chart, a
+   LaTeX table): save a view. At later checks read `runq view <name>` instead of declaring it again.
+4. **A presentation of your own** → "Custom presentation" at the end. A script source
+   also takes the JSON of a summary script you already have.
 
-Name a view like a table: a `title:` of a few words saying what it shows,
-without the round or study the section already says (filed under F-round:
-`math-dev40 by update`, not `F round: math-dev40 by monitor update`), and
-`tags:` with the kind of table and the benchmark (`tags: [eval, math-dev40]`),
-reusing the project's words (`runq tag ls <project>`). A view file without
-`tags:` keeps the ones it has; `runq tag --view <name> <tag…>` changes them.
+A view that covers most needs — accuracy per setting and benchmark, averaged over seeds:
 
-1. Progress report → built-in table plus `progress` chart.
-2. Paper table → aggregate/pivot/baseline and `--format latex`; paper plot →
-   compare, sweep, heatmap, curves, progress or tradeoff.
-3. A different presentation → custom template. Use record/report sources when
-   runq already has the data; use a script source for other JSON data. An existing
-   JSON summary script can be reused without rewriting it at every check.
+```yaml
+# views/accuracy.yaml
+view: accuracy
+project: grpo
+title: Accuracy by KL weight
+tags: [eval]
+section: accuracy                             # the section= of runq.result
+rows: [param.kl, param.seed, param.bench]     # every axis, also those pivoted or averaged away
+columns:
+  - {name: acc, value: accuracy.acc, better: higher, format: pct1}
+pivot: {axis: param.bench, order: [math, code]}
+aggregate: {over: [param.seed], stat: mean_std}
+highlight: {best: bold, second: underline}
+charts:
+  - {template: compare, x: param.kl, y: acc, color: param.bench}
+```
+
+```bash
+runq view views/accuracy.yaml --experiment ex-…            # save and render
+runq section move "reward shaping" --view accuracy         # file it with its study
+runq view accuracy --experiment ex-… --format latex
+```
+
+```
+param.kl  math/acc      code/acc
+0         41.5% ± 2.8%  33.6% ± 3.8%
+0.05      60.4% ± 1.0%  51.8% ± 4.0%
+```
+
+Name a view like a table: a `title:` of a few words saying what it shows, without what
+its section already says, and `tags:` with the kind of table and the benchmark, reusing the
+project's words (`runq tag ls <project>`). A view file without `tags:` keeps the ones it
+has; `runq tag --view <name> <tag…>` changes them.
 
 ## Pick the SDK writer
 
@@ -232,6 +259,7 @@ To add scores to the scored runs' own table instead, write them back with
 ## Errors → corrections
 
 - Unknown/ambiguous field → read available fields; qualify the metric section.
+- `pivot.axis must be a row dimension` → list the pivoted (and the averaged) axis in `rows` too.
 - Rows missing identity / expect mismatch → include all axes in rows and expect.
 - Section key warning → fix the writer to emit every key, null when unknown.
 - No data yet → check the selected tables, section, expected axes; `runq ps fr-… --fresh` reads rows written back moments ago.

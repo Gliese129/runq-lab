@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Documentation
+
+- The runq skill is shorter and says what 0.8.0 does: how late `ps` and `wait` can be (about two
+  minutes for a start or an end, five for curves) and when to use `--fresh`, what the researcher
+  can arrange on a results table without a view, a complete view for a mean over seeds, the
+  message of a missing scheduler param as it reads now, and how to move an older database.
+- The README shows the dashboard, the way from 0.7, shards and packs, and the five everyday commands.
+
 ## v0.8.0 — 2026-12-22
 
 ### Breaking: flow files and the two-layer model

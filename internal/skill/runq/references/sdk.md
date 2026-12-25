@@ -1,5 +1,7 @@
 # runq Python SDK (runq-sdk) — write a run's curves and results, read other runs
 
+An older script that calls names not listed here: `references/migration.md`, "SDK".
+
 The SDK never imports wandb, never decides when training stops, and never
 manages checkpoints. Everything works without runq too (manual mode writes
 files to the current directory).
@@ -34,8 +36,6 @@ Two writers, two jobs:
   section; use null for unknown values. `step` orders snapshots but is not
   identity. The controller keeps the latest per source/section/axes; full history
   stays in `results.jsonl`. See `references/views.md`.
-- `runq.report` / `runq.record` / `.record()` are the older names; they still work
-  with a DeprecationWarning until the next release.
 - Checkpoints: write under `ctx.checkpoint_dir`. Every run has its own directory; to
   resume from an earlier one, pass it: `--resume {{@tk-…}}/checkpoints/<name>`.
 - `runq.utils.atomic_write(path)` — tmp + fsync + rename for any output file.
@@ -150,16 +150,6 @@ when `RANK > 0` (one W&B run per multi-GPU run; rank 0's system monitor covers
 every GPU on its node). Every key is a default you can override.
 `runq.link(name, url_or_run)` works with any run-id scheme; call it right after
 init. No URL (offline/disabled run) = no-op.
-
-## Gone from the SDK (use the replacements above)
-
-`safe_save`, `best_checkpoint`, `latest_checkpoint`, `early_stop`, `Decision`,
-`patience`, `threshold`, `convergence`, `runq.range`, `runq.loop`, `runq.epoch`,
-`is_preempted` / `runq.preempted`, `RunqDiskFullError`, `TransportError`,
-`ctx.job_tasks()`, `runq.params` / `runq.seed` (→ `ctx.params`), `latest_report_metrics`, and the `Context` / `ParamDict` / `get_ctx`
-exports. `ctx.link_wandb(run)` still works with a DeprecationWarning (→
-`runq.link("wandb", run)`). `runq.experiment()` takes a table's id; the experiment
-directory with `job.json` is gone.
 
 ## Directories and identity
 

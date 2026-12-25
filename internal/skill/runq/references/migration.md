@@ -71,9 +71,36 @@ train.py; write the flags out when the script refuses an extra one.
 | `rename ex…` | `into:` in the file names the table; a new name is a new table |
 | `section move <section> ex…` | `runq section move <section> fr-…` (moves the flow) |
 | `clean --experiment ex…` | `runq clean --flow-run fr-… --show`, or `--run tk-…` |
-| `runq.experiment("<experiment dir>")` | `runq.experiment("ex-…")`, or `runq.read_run(dir)` for a run's directory (`references/sdk.md`) |
 | ids without a hyphen (`ex57139a4d`) | `ex-57139a4d`; directories on disk keep their old names |
 | `daemon`, `sweep`, `run`, `status`, `best`, `collect`, `results`, `consumer`, `task`, `job` | `runq serve`, `runq draft`, `runq ps`, `runq view`, `runq show` |
+
+## SDK
+
+| Before | Now |
+|---|---|
+| `runq.report`, `runq.record`, `.record()` | `runq.log`, `runq.result`, `.result()` (the old names still work, with a DeprecationWarning) |
+| `ctx.link_wandb(run)`, `ctx.job_id`, `runq.job()` | `runq.link("wandb", run)`, `ctx.experiment_id`, `runq.experiment()` (same) |
+| `runq.params`, `runq.seed`, `get_ctx`, `Context`, `ParamDict` | `ctx = runq.context()`, then `ctx.params`, `ctx.seed` |
+| `runq.experiment("<experiment dir>")`, `ctx.job_tasks()` | `runq.experiment("ex-…")`, or `runq.read_run(dir)` for a run's directory |
+| `safe_save` | `runq.utils.atomic_write(path)` |
+| `best_checkpoint`, `latest_checkpoint`, `latest_report_metrics` | read `{{@step}}/checkpoints/…`, or the run's `metrics.jsonl` |
+| `early_stop`, `Decision`, `patience`, `threshold`, `convergence`, `is_preempted`, `runq.preempted` | in the training code |
+| `runq.range`, `runq.loop`, `runq.epoch` | plain Python loops with `runq.log(..., step=)` |
+
+## Moving the database
+
+runq 0.8 does not open a database of the older model; it says so when the service starts.
+Stop the service, move the old file away and let `runq-migrate` (a release asset) write the new
+one. Old runs keep their directories; the old file is never changed.
+
+```bash
+runq serve stop                                    # runq serve status prints the data dir
+mkdir -p ~/runq-0.7 && mv ~/.local/share/runq/runq.db* ~/runq-0.7/
+runq-migrate -from ~/runq-0.7/runq.db -to ~/.local/share/runq/runq.db
+runq serve -d
+```
+
+This is the researcher's data: agree on it with them first, best while nothing is running.
 
 ## Adding to a table moved from the older model
 
