@@ -106,7 +106,7 @@ runq draft edit dr-8f2b0a1c --pack eval=4      # or on a draft you have; 1 undoe
   directories.
 - Keep the shard number out of `sweep:` and out of a `for` loop in `command:`. As a param
   it turns every shard into a row of the researcher's table (the draft warns).
-- Packing is new on real clusters: start with a small pack, and say that you use it.
+- Packing has not run on a real cluster yet: start with a small pack, and say that you use it.
 
 A worked example with the merge → `references/flows.md`, "Shards and packs".
 
@@ -227,37 +227,11 @@ runq wait fr-3e2b91c0 --until 'tk-63b36ff5.step>=119' --until 'report.status==su
 
 ### While the researcher is away
 
-Agree on these once, before a long unattended stretch, and keep the answers with the
-live state (the project's notes, or the flow file's `description:`):
-
-- **Goal and stop**: what counts as done, the deadline, whether healthy runs go on after it.
-- **Exploration**: whether you may go beyond the plan (extra cells, other hyperparameters,
-  more resources). Without a yes, stay on the plan and keep the ideas for the report.
-- **Failed artifacts**: keep everything, small files only, or one report. That answer is the
-  confirmation `runq clean` needs for failed runs in this stretch.
-
-Then work by priority. **Compute first**: allocated GPUs and reservation hours are paid for
-whether they work or idle, so submit approved follow-ups ahead of time as steps, and plan
-saves and evaluation before the walltime ends. **The researcher's attention next**: notify on
-completion, a fault fixed, a deviation to decide, or compute you cannot keep busy. **Tokens
-last**: a quiet check is one `runq wait` or `runq ps fr-… --json`.
-
-- **Fault** — the plan cannot run as written (crash, OOM, quota, wrong weights, corrupted
-  outputs, a bug in the code or the evaluation). Fix it without asking: its own commit, a
-  small run to check, then draft again, resuming from the last clean checkpoint where the
-  code can. Stop a flow run that only burns hours. Record cause and evidence. If the same
-  fix fails twice, notify with what you tried.
-- **Deviation** — the run would answer a different question (recipe, data, model, metrics,
-  stop rule, other resources). Report and wait; meanwhile keep compute on what is approved. A
-  scientific stop rule that triggers is neither: stop as it says, and report.
-- **After a transition, read content.** After a checkpoint save, a resume, an eval switch or
-  a new stage, decode 2–3 samples and check language, reward and loss; counts alone let a
-  broken stage run on unnoticed.
-- **Keep your own commands bounded.** Hand long work (verification, statistics, data prep) to
-  a step, or to a detached command that writes a log. Where the site has free interactive
-  nodes, use their detached form (on TSUBAME: `iqrsh` with a command).
-- **Keep the service outside your shell.** On `connection refused`, run `runq serve -d` once; if
-  it does not stay up (sandboxes may reap it), ask the researcher to start it from a terminal.
+Before a long unattended stretch (overnight, a reservation, a study over days), read
+`references/unattended.md`: what to agree on first, and how to work once they are gone. Its
+main line: a **fault** (the plan cannot run as written: a crash, OOM, quota, a bug) you fix
+without asking and record; a **deviation** (the run would answer a different question) you
+report and wait on, with compute kept on what is approved.
 
 ## Curves and results
 
@@ -279,5 +253,6 @@ last**: a quiet check is one `runq wait` or `runq ps fr-… --json`.
 - `hpc.md` — targets, templates, SSH, reservations
 - `views.md` — results tables, saved views, paper tables, charts, scoring
 - `sdk.md` — params, `runq.log`, `runq.result`, `runq.stats`, directories, W&B
+- `unattended.md` — a long stretch without the researcher: what to agree on, faults and deviations, keeping compute busy
 - `troubleshooting.md` — error message → what to do
 - `migration.md` — job.yaml → flow.yaml, older command names, tables moved from the older model

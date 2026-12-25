@@ -2,20 +2,20 @@
 
 Run ablation studies on HPC clusters — built to be driven by AI agents.
 
-![runq overview poster](assets/poster-en.png)
+![One study from flow file to results: draft and submit, the run graph, a seed added and its runs reused, a saved view](assets/demo.gif)
+
+<sub>One minute, sped up, on a stand-in cluster with made-up data · [sharper as mp4](assets/demo.mp4)</sub>
 
 You (or your coding agent) describe a study in one file: the steps
 (prepare → train → eval → report), what each sweeps, and which table it fills.
 runq hands the whole chain to the cluster's scheduler in order, and keeps every run's
 log, params and outputs together. The agent drives the CLI; you watch the dashboard.
 
-![A flow run in the dashboard: the run graph, and the training cells by KL weight and seed](assets/dashboard-run.png)
-
 - **A table is the unit.** You say which table a step fills. runq keeps its cells,
   and for every number which run it came from and what that run read.
 - **Edit the file, submit it again.** A new seed, a missing baseline or a failed cell
-  is the same file: runq reuses what succeeded and runs the rest. Above, a third seed
-  was added: 19 runs are reused, 10 are new.
+  is the same file: runq reuses what succeeded and runs the rest. In the clip a third
+  seed is added: 19 runs are reused, 10 are new.
 - **References are dependencies.** `{{@train}}` in a command is that run's directory, and
   makes the step wait for it. The cluster holds the chain, so it moves on while your
   computer is off.
@@ -24,9 +24,17 @@ log, params and outputs together. The agent drives the CLI; you watch the dashbo
 - **Cheap for agents.** One way to do each thing, short `--json` everywhere, free previews,
   and a built-in skill that teaches the rules.
 
+![By hand, a wrapper script per run and a number nobody can trace; with runq, one file per study, an agent at the CLI, and a table that knows its runs](assets/poster-ablation-en.png)
+
 runq works on top of SGE/UGE, Slurm and PBS (presets for TSUBAME and ABCI); the cluster
 keeps scheduling, and nothing needs root. Local GPU machines work through a separately
 installed executor, [`runqd`](https://github.com/Gliese129/runq-executor).
+
+**What runq leaves to other tools.** A step is one scheduler job. A pipeline of files inside
+a job stays in your script, or in Snakemake run as one step. Curves are there to watch a run;
+for deeper analysis, link a W&B run and `runq.log` writes to it too. Versions of the data are
+DVC's or W&B Artifacts' to keep. A flow has no conditions and no loops, and a reference stays
+within one project.
 
 ## Install
 
@@ -184,7 +192,7 @@ LaTeX, or export the chart as SVG, PNG or PDF.
 ![A saved view: accuracy per KL weight on two benchmarks, with a bar chart](assets/dashboard-view.png)
 
 `runq dashboard` opens it all; on the project page and with ⌘K you find a table by the params of
-its cells (`kl=0.05`). (The pictures show made-up data.)
+its cells (`kl=0.05`). (The picture shows made-up data.)
 
 ## Commands
 

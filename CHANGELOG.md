@@ -30,8 +30,11 @@
 - The runq skill is shorter and says what 0.8.0 does: how late `ps` and `wait` can be (about two
   minutes for a start or an end, five for curves) and when to use `--fresh`, what the researcher
   can arrange on a results table without a view, a complete view for a mean over seeds, the
-  message of a missing scheduler param as it reads now, and how to move an older database.
-- The README shows the dashboard, the way from 0.7, shards and packs, and the five everyday commands.
+  message of a missing scheduler param as it reads now, and how to move an older database. Working
+  while the researcher is away is a reference of its own (`references/unattended.md`).
+- The README opens with a clip of one study, from the flow file to a saved view, has a new poster
+  for the model as it is now, and shows the way from 0.7, shards and packs, the five everyday
+  commands, and what runq leaves to other tools.
 
 ## v0.8.0 — 2026-12-22
 
